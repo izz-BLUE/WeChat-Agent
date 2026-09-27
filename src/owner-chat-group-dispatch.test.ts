@@ -25,6 +25,9 @@ const A: OwnerChatObservedGroup = {
 const B: OwnerChatObservedGroup = {
   groupToken: '82C400000002', conversationId: 'room-B@chatroom', displayName: '项目群', lastSeenAt: 200,
 }
+const C: OwnerChatObservedGroup = {
+  groupToken: 'F1A200000003', conversationId: 'room-C@chatroom', displayName: '挽风阁（奶龙版）', lastSeenAt: 300,
+}
 
 function wire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -160,6 +163,38 @@ async function testOrdinaryAndWritingStayChat(): Promise<void> {
   assert.equal(normal.calls, 2)
 }
 
+async function testExplicitSendToNamedGroupPhrases(): Promise<void> {
+  const exactSmokeRequest = `发到「${C.displayName}」：C2.2 smoke explicit target`
+  assert.equal(isOwnerChatGroupDispatchCandidate(exactSmokeRequest, [C]), true)
+  assert.equal(isOwnerChatGroupDispatchCandidate('发到摸鱼群：今晚九点发布', [A]), true)
+  assert.equal(isOwnerChatGroupDispatchCandidate('发送到摸鱼群：今晚九点发布', [A]), true)
+  assert.equal(isOwnerChatGroupDispatchCandidate('发给摸鱼群：今晚九点发布', [A]), true)
+
+  assert.equal(isOwnerChatGroupDispatchCandidate('你觉得摸鱼群怎么样', [A]), false)
+  assert.equal(isOwnerChatGroupDispatchCandidate('帮我写一句在摸鱼群活跃气氛的话', [A]), false)
+  assert.equal(isOwnerChatGroupDispatchCandidate('帮我写一条发到摸鱼群的文案', [A]), false)
+  assert.equal(isOwnerChatGroupDispatchCandidate('帮我发一句今晚九点发布', [A]), false)
+  assert.equal(isOwnerChatGroupDispatchCandidate('椰椰去群里发一句活跃下气氛', [A]), false)
+  assert.equal(isOwnerChatGroupDispatchCandidate('发到一个群：今晚九点发布', [A]), false)
+  assert.equal(isOwnerChatGroupDispatchCandidate('发到不存在的群：今晚九点发布', [A]), false)
+  assert.equal(isOwnerChatGroupDispatchCandidate('广播到所有群：今晚九点发布', [A, B]), false)
+  assert.equal(isOwnerChatGroupDispatchCandidate('同时发到摸鱼群和项目群：今晚九点发布', [A, B]), false)
+
+  const normal = chat()
+  const calls = { count: 0 }
+  const queue = new ProactiveGroupQueue()
+  const handler = new OwnerChatHandler(normal, '椰椰', {
+    planner: planner(dispatch(C.groupToken, '今晚九点发布'), calls), queue,
+  })
+  assert.match(await handler.handle(request({ text: exactSmokeRequest, observedGroups: [C] })), /已加入/u)
+  assert.equal(calls.count, 1)
+  assert.equal(queue.size, 1)
+  assert.equal(normal.calls, 0)
+  const queued = queue.claimReady()
+  assert.equal(queued?.conversationId, C.conversationId)
+  assert.equal(queued?.text, '今晚九点发布')
+}
+
 async function testSingleGroupRequiresOwnerTargetReference(): Promise<void> {
   const normal = chat()
   const calls = { count: 0 }
@@ -290,6 +325,7 @@ await testOldRequestAndStrictCatalog()
 await testPrivacyAndDispatch()
 await testCatalogIdentityNeverEntersProvider()
 await testOrdinaryAndWritingStayChat()
+await testExplicitSendToNamedGroupPhrases()
 await testSingleGroupRequiresOwnerTargetReference()
 await testProtocolFailClosed()
 await testDuplicateNamesAndMultipleGroups()
