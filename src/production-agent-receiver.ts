@@ -35,6 +35,7 @@ import {
 } from './canonical-user-text.js'
 import { GroupContext, type GroupMessage } from './context.js'
 import { ASSISTANT_LABEL, GroupAmbientContext, type AmbientLine } from './group-ambient-context.js'
+import { getOwnerGroupParticipationContext } from './owner-chat-group-participation-context.js'
 import {
   GroupConversationContextAssembler,
   stabilizeActiveAmbientLabels,
@@ -528,13 +529,6 @@ export class ProductionChatAgent implements AgentExecutor {
       maxEntries: options.proactiveQueueMaxEntries ?? DEFAULT_PROACTIVE_QUEUE_MAX_ENTRIES,
       ttlMs: options.proactiveQueueTtlMs ?? DEFAULT_PROACTIVE_QUEUE_TTL_MS,
     })
-    this.ownerChatHandler = new OwnerChatHandler(
-      this.chatService,
-      config.botDisplayName,
-      options.ownerChatGroupDispatchPlanner
-        ? { planner: options.ownerChatGroupDispatchPlanner, queue: this.proactiveQueue }
-        : undefined,
-    )
     this.context = new GroupContext(
       config.maxContextMessages,
       this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
@@ -547,6 +541,24 @@ export class ProductionChatAgent implements AgentExecutor {
         ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver')
         : undefined,
     })
+    this.ownerChatHandler = new OwnerChatHandler(
+      this.chatService,
+      config.botDisplayName,
+      options.ownerChatGroupDispatchPlanner
+        ? {
+            planner: options.ownerChatGroupDispatchPlanner,
+            queue: this.proactiveQueue,
+            getTargetGroupParticipationContext: (conversationId, forbiddenConversationIds) =>
+              getOwnerGroupParticipationContext(this.ambient, conversationId, forbiddenConversationIds),
+            diagnose: (event, fields) => emitDiagnostic(
+              (line: string) => console.log(line),
+              this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+              event,
+              fields,
+            ),
+          }
+        : undefined,
+    )
     this.requesterLocal = options.requesterLocalContext ?? new RequesterLocalContext({
       maxEntries: config.requesterLocalMaxEntries,
       ttlMs: config.requesterLocalTtlMs,
