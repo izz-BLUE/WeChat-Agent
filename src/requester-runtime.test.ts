@@ -2,7 +2,17 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildProviderControlRepairSystemPrompt, buildRewriteSystemPrompt, buildSystemPrompt } from './chat.js'
+import {
+  buildProviderControlRepairSystemPrompt,
+  buildRewriteSystemPrompt,
+  buildSystemPrompt,
+  ChatService,
+  WEB_SEARCH_FAILURE_DISCLOSURE,
+  WEB_SEARCH_GROUNDING_FAILURE_REPLY,
+  type ChatRequestContext,
+} from './chat.js'
+import { GROUP_SOCIAL_OUTPUT_BUDGETS, GROUP_REPLY_SIGNATURE_RESERVE_CHARS } from './chat-renderer.js'
+import { applyGroupRequesterAddress, resolveGroupRequesterAddress } from './group-requester-addressing.js'
 import { createTrustedAssistantRuntimeFacts } from './assistant-identity.js'
 import { MemoryExtractor } from './memory-extractor.js'
 import { MemoryService, memberScopeId } from './memory-service.js'
@@ -146,12 +156,150 @@ function testNoDisplayFailsClosed(): void {
   assert.doesNotMatch(facts, /BODY_NAME_SHOULD_NOT_BE_USED/u)
 }
 
+function chatRequest(overrides: Partial<ChatRequestContext> = {}): ChatRequestContext {
+  return {
+    botDisplayName: '椰椰',
+    conversationType: 'GROUP',
+    mention: 'MENTIONED',
+    requesterRole: 'MEMBER',
+    ownerConfigured: false,
+    requesterRuntime: runtime({ publicDisplayName: '泽' }),
+    ...overrides,
+  }
+}
+
+async function replyWithProvider(
+  answers: readonly string[],
+  request: ChatRequestContext = chatRequest(),
+): Promise<{ answer: string; calls: Array<{ system: string; user: string }> }> {
+  const calls: Array<{ system: string; user: string }> = []
+  const original = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ content: string }> }
+    calls.push({ system: body.messages[0]?.content ?? '', user: body.messages[1]?.content ?? '' })
+    const content = answers[Math.min(calls.length - 1, answers.length - 1)]
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) }
+  }) as unknown as typeof fetch
+  try {
+    const answer = await new ChatService('https://provider.invalid/v1', 'key', 'model').reply(
+      [],
+      { senderId: 'sender-secret', senderName: 'MEMBER_1', text: '@椰椰 椰椰在干嘛', timestamp: 1 },
+      request,
+      ['sender-secret', 'requester-secret', 'signature-secret'],
+    )
+    return { answer, calls }
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+async function testGroupRequesterAddressing(): Promise<void> {
+  const initial = await replyWithProvider(['我在群里待机。'])
+  assert.equal(initial.answer, '泽，我在群里待机。')
+  assert.equal(initial.calls.length, 1)
+  assert.match(initial.calls[0]!.system, /\[Current Group Requester Addressing\]/u)
+  assert.match(initial.calls[0]!.system, /CURRENT_GROUP_DISPLAY_NAME=泽/u)
+  assert.match(initial.calls[0]!.user, /CurrentBotMentioned=true/u)
+
+  for (const natural of ['泽，我在群里待机。', '泽：我在群里待机。', '泽！我在群里待机。']) {
+    assert.equal((await replyWithProvider([natural])).answer, natural)
+  }
+  assert.equal((await replyWithProvider(['@泽，我在群里待机。'])).answer, '泽，我在群里待机。')
+  assert.equal((await replyWithProvider(['@泽 我在群里待机。'])).answer, '泽，我在群里待机。')
+  assert.equal((await replyWithProvider(['我看泽也在群里。'])).answer, '泽，我看泽也在群里。')
+  assert.equal((await replyWithProvider(['我在群里待机。'], chatRequest({
+    requesterRuntime: runtime({ publicDisplayName: null, publicDisplayNameSource: 'NONE' }),
+  }))).answer, '我在群里待机。')
+  assert.equal((await replyWithProvider(['我在群里待机。'], chatRequest({ mention: 'NOT_MENTIONED' }))).answer, '我在群里待机。')
+  assert.equal((await replyWithProvider(['我在群里待机。'], chatRequest({ mention: 'NOT_MENTIONED', ownerAliasWake: true }))).answer, '我在群里待机。')
+  const mentionedAliasWake = chatRequest({ mention: 'MENTIONED', ownerAliasWake: true })
+  assert.equal(resolveGroupRequesterAddress(mentionedAliasWake), null)
+  assert.equal((await replyWithProvider(['我在群里待机。'], mentionedAliasWake)).answer, '我在群里待机。')
+  assert.equal((await replyWithProvider(['我在群里待机。'], chatRequest({ conversationType: 'DIRECT' }))).answer, '我在群里待机。')
+  assert.equal((await replyWithProvider(['我在群里待机。'], chatRequest({ surface: 'OWNER_CHAT' }))).answer, '我在群里待机。')
+
+  const request = chatRequest({ requesterRuntime: runtime({ requesterId: 'requester-secret', publicDisplayName: '泽' }) })
+  assert.equal(resolveGroupRequesterAddress(request), '泽')
+  assert.equal(request.requesterRole, 'MEMBER')
+  assert.equal(request.requesterRuntime?.requesterId, 'requester-secret')
+  assert.equal(memberScopeId('room-a', request.requesterRuntime!.requesterId), memberScopeId('room-a', 'requester-secret'))
+  assert.equal(resolveGroupRequesterAddress(chatRequest({ requesterRuntime: runtime({ publicDisplayName: null }) })), null)
+  assert.equal(applyGroupRequesterAddress('正文出现泽。', null).text, '正文出现泽。')
+  for (const forbidden of ['MEMBER_1', 'CurrentSpeakerLabel', 'requester-secret', 'sender-secret', 'signature-secret']) {
+    assert.doesNotMatch(initial.answer, new RegExp(forbidden, 'u'))
+  }
+  assert.doesNotMatch(initial.answer, /^@/u)
+}
+
+async function testRepairPathsKeepAddressing(): Promise<void> {
+  const guard = await replyWithProvider(['你就是 MEMBER_1。', '我在群里待机。'])
+  assert.equal(guard.answer, '泽，我在群里待机。')
+  assert.equal(guard.calls.length, 2)
+  assert.match(guard.calls[1]!.system, /\[Current Group Requester Addressing\]/u)
+
+  const provider = await replyWithProvider(['<|minimax|><tool_call>blocked</tool_call>', '我在群里待机。'])
+  assert.equal(provider.answer, '泽，我在群里待机。')
+  assert.equal(provider.calls.length, 2)
+  assert.match(provider.calls[1]!.system, /\[Current Group Requester Addressing\]/u)
+
+  const result = { sourceId: 'S1', title: '资料', url: 'https://example.com/source', snippet: '摘要' }
+  const repaired = await replyWithProvider(['查到资料了。', '资料显示可以这样做。[S1]'], chatRequest({
+    webSearch: { used: true, status: 'PASS', results: [result] },
+  }))
+  assert.match(repaired.answer, /^泽，/u)
+  assert.equal(repaired.calls.length, 2)
+  assert.match(repaired.calls[1]!.system, /\[Current Group Requester Addressing\]/u)
+  assert.doesNotMatch(repaired.answer, /\[S1\]|https:\/\/example.com\/source/u)
+
+  const failClosed = await replyWithProvider(['查到资料了。', '仍然没有引用。'], chatRequest({
+    webSearch: { used: true, status: 'PASS', results: [result] },
+  }))
+  assert.equal(failClosed.answer, `泽，${WEB_SEARCH_GROUNDING_FAILURE_REPLY}`)
+  const failed = await replyWithProvider(['我在群里待机。'], chatRequest({
+    webSearch: { used: true, status: 'FAILED', results: [] },
+  }))
+  assert.ok(failed.answer.startsWith('泽，我在群里待机。'))
+  assert.ok(failed.answer.endsWith(WEB_SEARCH_FAILURE_DISCLOSURE))
+  assert.equal(failed.calls.length, 1)
+  const recentFailed = await replyWithProvider(['我在群里待机。'], chatRequest({
+    webSearch: { used: true, status: 'FAILED', mode: 'NEWS_RECENT', results: [] },
+  }))
+  assert.match(recentFailed.answer, /^泽，当前没有查到足够近期信息/u)
+
+  const adaptive = await replyWithProvider(['先查一下。', '资料说了这件事。[S1]'], chatRequest({
+    adaptiveSearchRecovery: {
+      recover: async () => ({ used: true, status: 'PASS', results: [result] }),
+    },
+  }))
+  assert.match(adaptive.answer, /^泽，/u)
+  assert.equal(adaptive.calls.length, 2)
+  assert.match(adaptive.calls[1]!.system, /\[Current Group Requester Addressing\]/u)
+}
+
+async function testSocialCapIncludesAddress(): Promise<void> {
+  const long = await replyWithProvider(['长句。'.repeat(400)])
+  assert.match(long.answer, /^泽，/u)
+  assert.ok(long.answer.length + GROUP_REPLY_SIGNATURE_RESERVE_CHARS <= GROUP_SOCIAL_OUTPUT_BUDGETS.NORMAL.hardChars)
+  const structured = await replyWithProvider([`<svg>\n${'<path d="x" />\n'.repeat(150)}</svg>`])
+  assert.match(structured.answer, /^泽，/u)
+  assert.ok(structured.answer.length + GROUP_REPLY_SIGNATURE_RESERVE_CHARS <= GROUP_SOCIAL_OUTPUT_BUDGETS.NORMAL.hardChars)
+  const failedSearch = await replyWithProvider(['长句。'.repeat(400)], chatRequest({
+    webSearch: { used: true, status: 'FAILED', results: [] },
+  }))
+  assert.match(failedSearch.answer, /^泽，/u)
+  assert.ok(failedSearch.answer.endsWith(WEB_SEARCH_FAILURE_DISCLOSURE))
+  assert.ok(failedSearch.answer.length + GROUP_REPLY_SIGNATURE_RESERVE_CHARS <= GROUP_SOCIAL_OUTPUT_BUDGETS.NORMAL.hardChars)
+}
+
 async function main(): Promise<void> {
   testRuntimeSourceAndSpoofBoundary()
   testPromptAndRewriteKeepTheSameTrustedFacts()
   testNoDisplayFailsClosed()
   await testMemberMemoryIsRoomAndRequesterScoped()
-  console.log('[REQUESTER_RUNTIME_TEST] cases=4 result=PASS')
+  await testGroupRequesterAddressing()
+  await testRepairPathsKeepAddressing()
+  await testSocialCapIncludesAddress()
+  console.log('[REQUESTER_RUNTIME_TEST] cases=7 result=PASS')
 }
 
 void main().catch((error: unknown) => {
