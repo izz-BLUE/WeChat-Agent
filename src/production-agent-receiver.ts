@@ -9,6 +9,10 @@ import {
 } from './chat.js'
 import { OwnerChatHandler } from './owner-chat-handler.js'
 import {
+  OwnerChatGroupDispatchPlanner,
+  type OwnerChatGroupDispatchPlannerLike,
+} from './owner-chat-group-dispatch-planner.js'
+import {
   AdaptiveSearchRecoveryGate,
   isAdaptiveSearchCandidate,
 } from './adaptive-search.js'
@@ -397,6 +401,7 @@ export interface ProductionChatAgentOptions {
   pendingOutboundMaxEntries?: number
   pendingOutboundTtlMs?: number
   ownerDispatchPlanner?: OwnerDispatchPlannerLike | null
+  ownerChatGroupDispatchPlanner?: OwnerChatGroupDispatchPlannerLike | null
   ownerPrivateDispatchPlanner?: OwnerPrivateDispatchPlannerLike | null
   proactiveQueue?: ProactiveGroupQueue
   proactiveQueueMaxEntries?: number
@@ -461,7 +466,6 @@ export class ProductionChatAgent implements AgentExecutor {
     private readonly chatService: ChatService,
     options: ProductionChatAgentOptions = {},
   ) {
-    this.ownerChatHandler = new OwnerChatHandler(this.chatService, config.botDisplayName)
     this.speakerLabels = options.speakerLabels ?? new SpeakerLabelRegistry()
     this.memory = options.memory ?? null
     this.persistentLog = options.persistentLog ?? null
@@ -524,6 +528,13 @@ export class ProductionChatAgent implements AgentExecutor {
       maxEntries: options.proactiveQueueMaxEntries ?? DEFAULT_PROACTIVE_QUEUE_MAX_ENTRIES,
       ttlMs: options.proactiveQueueTtlMs ?? DEFAULT_PROACTIVE_QUEUE_TTL_MS,
     })
+    this.ownerChatHandler = new OwnerChatHandler(
+      this.chatService,
+      config.botDisplayName,
+      options.ownerChatGroupDispatchPlanner
+        ? { planner: options.ownerChatGroupDispatchPlanner, queue: this.proactiveQueue }
+        : undefined,
+    )
     this.context = new GroupContext(
       config.maxContextMessages,
       this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
@@ -2420,6 +2431,9 @@ export function createProductionAgent(options: ProductionReceiverOptions): Agent
     requestDeadlineMs: config.agentRequestDeadlineMs,
     runtimeTimeZone: config.agentTimeZone,
     ownerDispatchPlanner: new OwnerDispatchPlanner((system, user, deadline, msgIdToken, phase) => chatService.completeStructured(system, user, deadline, msgIdToken, phase)),
+    ownerChatGroupDispatchPlanner: new OwnerChatGroupDispatchPlanner(
+      (system, user, deadline, msgIdToken, phase) => chatService.completeStructured(system, user, deadline, msgIdToken, phase),
+    ),
     ownerPrivateDispatchPlanner: new OwnerPrivateDispatchPlanner(
       (system, user, deadline, msgIdToken, phase) => chatService.completeStructured(system, user, deadline, msgIdToken, phase),
     ),

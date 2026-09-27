@@ -4,6 +4,7 @@ export const OWNER_CHAT_CONVERSATION_ID = 'owner-chat:default-v1' as const
 export const OWNER_CHAT_MAX_TEXT_CHARS = 12_000
 export const OWNER_CHAT_MAX_CONTEXT_CHARS = 12_000
 export const OWNER_CHAT_MAX_CONTEXT_MESSAGES = 40
+export const OWNER_CHAT_MAX_OBSERVED_GROUPS = 128
 
 export type OwnerChatErrorCode =
   | 'INVALID_REQUEST'
@@ -26,6 +27,16 @@ export interface OwnerChatAuthority {
   creatorDisplayName: string | null
 }
 
+export interface OwnerChatObservedGroup {
+  /** Presentation-safe opaque token; the planner may select this value. */
+  groupToken: string
+  /** Canonical routing identity; Runtime only, never included in a provider prompt. */
+  conversationId: string
+  /** Presentation metadata, never a routing key. */
+  displayName: string
+  lastSeenAt: number
+}
+
 export interface OwnerChatRequest {
   kind: typeof OWNER_CHAT_REQUEST_KIND
   requestId: string
@@ -35,6 +46,7 @@ export interface OwnerChatRequest {
   text: string
   recentContext: OwnerChatRecentMessage[]
   attachments?: []
+  observedGroups?: OwnerChatObservedGroup[]
 }
 
 export interface OwnerChatResponse {
@@ -54,8 +66,10 @@ export type ParsedOwnerChatEnvelope =
   | { kind: typeof OWNER_CHAT_REQUEST_KIND; requestId: string; errorCode: OwnerChatErrorCode }
 
 const REQUEST_KEYS = new Set([
-  'kind', 'requestId', 'conversationId', 'timestamp', 'authority', 'text', 'recentContext', 'attachments',
+  'kind', 'requestId', 'conversationId', 'timestamp', 'authority', 'text', 'recentContext', 'attachments', 'observedGroups',
 ])
+const OBSERVED_GROUP_KEYS = new Set(['groupToken', 'conversationId', 'displayName', 'lastSeenAt'])
+const GROUP_TOKEN_PATTERN = /^[0-9A-F]{12}$/u
 const AUTHORITY_KEYS = new Set([
   'source', 'requesterRole', 'ownerConfigured', 'scope', 'ownerDisplayName', 'creatorDisplayName',
 ])
@@ -110,6 +124,37 @@ export function parseOwnerChatEnvelope(value: Record<string, unknown>): ParsedOw
     recentContext.push({ role: item.role, text: item.text })
   }
 
+  let observedGroups: OwnerChatObservedGroup[] | undefined
+  if (value.observedGroups !== undefined) {
+    if (!Array.isArray(value.observedGroups) || value.observedGroups.length > OWNER_CHAT_MAX_OBSERVED_GROUPS) {
+      return fail('INVALID_REQUEST')
+    }
+    observedGroups = []
+    const tokens = new Set<string>()
+    const conversationIds = new Set<string>()
+    for (const item of value.observedGroups) {
+      if (!isRecord(item) || Object.keys(item).length !== OBSERVED_GROUP_KEYS.size ||
+          Object.keys(item).some((key) => !OBSERVED_GROUP_KEYS.has(key)) ||
+          typeof item.groupToken !== 'string' || !GROUP_TOKEN_PATTERN.test(item.groupToken) ||
+          typeof item.conversationId !== 'string' || !item.conversationId.trim() || item.conversationId.length > 512 ||
+          /[\u0000-\u001F\u007F]/u.test(item.conversationId) ||
+          typeof item.displayName !== 'string' || !item.displayName.trim() || item.displayName.length > 120 ||
+          /[\u0000-\u001F\u007F]/u.test(item.displayName) ||
+          typeof item.lastSeenAt !== 'number' || !Number.isFinite(item.lastSeenAt) || item.lastSeenAt < 0 ||
+          tokens.has(item.groupToken) || conversationIds.has(item.conversationId)) {
+        return fail('INVALID_REQUEST')
+      }
+      tokens.add(item.groupToken)
+      conversationIds.add(item.conversationId)
+      observedGroups.push({
+        groupToken: item.groupToken,
+        conversationId: item.conversationId,
+        displayName: item.displayName,
+        lastSeenAt: item.lastSeenAt,
+      })
+    }
+  }
+
   return {
     kind: OWNER_CHAT_REQUEST_KIND,
     requestId,
@@ -129,6 +174,7 @@ export function parseOwnerChatEnvelope(value: Record<string, unknown>): ParsedOw
       text: value.text,
       recentContext,
       ...(Array.isArray(value.attachments) ? { attachments: [] } : {}),
+      ...(observedGroups !== undefined ? { observedGroups } : {}),
     },
   }
 }
