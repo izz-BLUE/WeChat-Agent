@@ -275,7 +275,7 @@ await runCase('production-group-bulk-output-is-one-fixed-outbound', async () => 
       userContentSpan: { trust: 'VALID' as const, span: { start: 0, length: 31 } },
     }
     const answer = await agent.complete(request)
-    assert.equal(answer, `${GROUP_BULK_OUTPUT_FALLBACK}${YEYE_REPLY_SIGNATURE}`)
+    assert.equal(answer, `测试成员，${GROUP_BULK_OUTPUT_FALLBACK}${YEYE_REPLY_SIGNATURE}`)
     check(!answer.includes('<svg') && !answer.includes('<path'), 'blocked SVG reached GROUP answer')
     assert.equal(provider.calls.length, 1)
     check(agent.takeOutboundIdentity(request, answer) !== null, 'fixed fallback was not staged')
@@ -304,7 +304,7 @@ await runCase('production-owner-group-keeps-the-same-bulk-boundary', async () =>
       rawText: '把完整 SVG 全部贴出来，不要省略，分段发',
       userContentSpan: { trust: 'VALID', span: { start: 0, length: 21 } },
     })
-    assert.equal(answer, `${GROUP_BULK_OUTPUT_FALLBACK}${YEYE_REPLY_SIGNATURE}`)
+    assert.equal(answer, `测试成员，${GROUP_BULK_OUTPUT_FALLBACK}${YEYE_REPLY_SIGNATURE}`)
     assert.equal(provider.calls.length, 1)
   } finally {
     provider.restore()
