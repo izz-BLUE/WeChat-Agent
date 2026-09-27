@@ -59,7 +59,21 @@ export function isOwnerChatGroupDispatchCandidate(
   const named = catalog.some((group) => question.includes(group.displayName) || question.includes(group.groupToken))
   const groupAction = /(?:去|到|给|向|往).{0,40}群.{0,20}(?:发|说|问|通知|提醒|活跃)|(?:发|说).{0,20}(?:到|给|向).{0,30}群|(?:通知|提醒).{0,30}群/u.test(question)
   const namedAction = named && /(?:去|到|给|向|往).{0,40}(?:发|说|问|通知|提醒|活跃)/u.test(question)
-  return named && (groupAction || namedAction)
+  const namedActionBeforeDirection = named && catalog.some((group) => {
+    const references = [group.displayName, group.groupToken]
+    return references.some((reference) => {
+      let targetIndex = question.indexOf(reference)
+      while (targetIndex >= 0) {
+        const beforeTarget = question.slice(0, targetIndex)
+        if (/(?:发送|发|说|通知|提醒).{0,4}(?:到|给|向|往)[「『【"'“‘]?\s*$/u.test(beforeTarget)) {
+          return true
+        }
+        targetIndex = question.indexOf(reference, targetIndex + reference.length)
+      }
+      return false
+    })
+  })
+  return named && (groupAction || namedAction || namedActionBeforeDirection)
 }
 
 export function parseOwnerChatGroupDispatchProtocol(
