@@ -6,6 +6,8 @@ import { observeGroupStyle, type GroupStyleProfile } from './group-style.js'
 
 export const OWNER_GROUP_PARTICIPATION_MAX_ENTRIES = 12
 export const OWNER_GROUP_PARTICIPATION_MAX_CHARS = 2400
+export const OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_ENTRIES = 4
+export const OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_CHARS = 600
 
 export type OwnerGroupParticipationContextMode = 'CONTEXTUAL' | 'CONTEXT_FREE'
 
@@ -41,8 +43,10 @@ export function getOwnerGroupParticipationContext(
 ): OwnerGroupParticipationContext {
   const entries = ambient.entries(conversationId)
   const selection = ambient.select(conversationId, {
-    limit: OWNER_GROUP_PARTICIPATION_MAX_ENTRIES,
-    maxChars: OWNER_GROUP_PARTICIPATION_MAX_CHARS,
+    // Select across the store's existing bounded window first. The C2.3
+    // projection below applies its own smaller two-channel budgets.
+    limit: Number.MAX_SAFE_INTEGER,
+    maxChars: Number.MAX_SAFE_INTEGER,
   })
   const entryById = new Map(entries.map((entry) => [entry.messageId, entry]))
   const selectedLineById = new Map(selection.lines
@@ -56,62 +60,83 @@ export function getOwnerGroupParticipationContext(
   ].filter((value) => value.length > 0))]
     .sort((left, right) => right.length - left.length)
 
-  const candidateIds: string[] = []
-  const candidateIdSet = new Set<string>()
-  const addCandidate = (messageId: string): void => {
-    if (!candidateIdSet.has(messageId) && entryById.has(messageId)) {
-      candidateIdSet.add(messageId)
-      candidateIds.push(messageId)
-    }
-  }
-  // Keep the latest few SENT assistant messages even when the general
-  // information-quality selector spends its budget on member messages.
-  for (const entry of entries.filter((item) => item.speakerType === 'ASSISTANT').slice(-4).reverse()) {
-    addCandidate(entry.messageId)
-  }
-  // The Ambient selector ranks useful recent lines; add selected member lines
-  // newest first so assistant history cannot crowd out the current topic.
-  for (const line of [...selection.lines].reverse()) {
-    if (line.messageId === undefined) continue
-    if (entryById.get(line.messageId)?.speakerType === 'MEMBER') addCandidate(line.messageId)
-  }
-
-  const selected: Array<{ line: OwnerGroupParticipationLine; sourceIndex: number }> = []
-  let ambientChars = 0
-  for (const messageId of candidateIds) {
+  const projectEntry = (messageId: string): OwnerGroupParticipationLine | undefined => {
     const entry = entryById.get(messageId)
-    if (entry === undefined) continue
-
+    if (entry === undefined) return undefined
     const text = redactKnownIdentities(entry.text, forbiddenValues).trim()
-    if (!text || INTERNAL_IDENTITY_MARKER.test(text) || INTERNAL_ALIAS_MARKER.test(text)) continue
+    if (!text || INTERNAL_IDENTITY_MARKER.test(text) || INTERNAL_ALIAS_MARKER.test(text)) return undefined
 
     const isAssistant = entry.speakerType === 'ASSISTANT'
     const selectedLine = selectedLineById.get(messageId)
-    if (!isAssistant && selectedLine === undefined) continue
+    if (!isAssistant && selectedLine === undefined) return undefined
     const publicDisplayName = isAssistant
       ? undefined
       : safePresentationName(selectedLine?.publicDisplayName, forbiddenValues)
     const speakerLabel = isAssistant
       ? ASSISTANT_LABEL
       : publicDisplayName ?? selectedLine!.label
-    if (INTERNAL_IDENTITY_MARKER.test(speakerLabel)) continue
-
-    const lineChars = speakerLabel.length + text.length + 2
-    if (lineChars > OWNER_GROUP_PARTICIPATION_MAX_CHARS ||
-        ambientChars + lineChars > OWNER_GROUP_PARTICIPATION_MAX_CHARS) continue
-    selected.push({
-      line: {
-        speakerType: entry.speakerType,
-        speakerLabel,
-        text,
-        alias: !isAssistant && publicDisplayName === undefined,
-      },
-      sourceIndex: entryIndexById.get(messageId) ?? 0,
-    })
-    ambientChars += lineChars
+    if (INTERNAL_IDENTITY_MARKER.test(speakerLabel)) return undefined
+    return {
+      speakerType: entry.speakerType,
+      speakerLabel,
+      text,
+      alias: !isAssistant && publicDisplayName === undefined,
+    }
   }
-  selected.sort((left, right) => left.sourceIndex - right.sourceIndex)
-  const recentAmbient = selected.map((item) => item.line)
+
+  const selected: Array<{ line: OwnerGroupParticipationLine; sourceIndex: number; chars: number }> = []
+  let assistantCount = 0
+  let assistantChars = 0
+  const recentAssistantEntries = entries
+    .filter((entry) => entry.speakerType === 'ASSISTANT')
+    .slice(-OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_ENTRIES)
+    .reverse()
+  for (const entry of recentAssistantEntries) {
+    const line = projectEntry(entry.messageId)
+    if (line === undefined) continue
+    const chars = line.speakerLabel.length + line.text.length + 2
+    if (assistantCount >= OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_ENTRIES ||
+        chars > OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_CHARS ||
+        assistantChars + chars > OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_CHARS) continue
+    selected.push({ line, sourceIndex: entryIndexById.get(entry.messageId) ?? 0, chars })
+    assistantCount += 1
+    assistantChars += chars
+  }
+
+  let selectedChars = assistantChars
+  for (const line of [...selection.lines].reverse()) {
+    if (line.messageId === undefined || entryById.get(line.messageId)?.speakerType !== 'MEMBER') continue
+    if (selected.length >= OWNER_GROUP_PARTICIPATION_MAX_ENTRIES) break
+    const projected = projectEntry(line.messageId)
+    if (projected === undefined) continue
+    const chars = projected.speakerLabel.length + projected.text.length + 2
+    if (chars > OWNER_GROUP_PARTICIPATION_MAX_CHARS ||
+        selectedChars + chars > OWNER_GROUP_PARTICIPATION_MAX_CHARS) continue
+    selected.push({ line: projected, sourceIndex: entryIndexById.get(line.messageId) ?? 0, chars })
+    selectedChars += chars
+  }
+
+  // Reapply the total hard bounds at the final presentation projection. If a
+  // whole line does not fit, omit it; never truncate text used by duplicate guards.
+  const bounded: typeof selected = []
+  let boundedChars = 0
+  let boundedAssistantCount = 0
+  let boundedAssistantChars = 0
+  for (const item of [...selected].sort((left, right) => right.sourceIndex - left.sourceIndex)) {
+    if (bounded.length >= OWNER_GROUP_PARTICIPATION_MAX_ENTRIES) continue
+    if (boundedChars + item.chars > OWNER_GROUP_PARTICIPATION_MAX_CHARS) continue
+    if (item.line.speakerType === 'ASSISTANT' &&
+        (boundedAssistantCount >= OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_ENTRIES ||
+          boundedAssistantChars + item.chars > OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_CHARS)) continue
+    bounded.push(item)
+    boundedChars += item.chars
+    if (item.line.speakerType === 'ASSISTANT') {
+      boundedAssistantCount += 1
+      boundedAssistantChars += item.chars
+    }
+  }
+  bounded.sort((left, right) => left.sourceIndex - right.sourceIndex)
+  const recentAmbient = bounded.map((item) => item.line)
 
   const groupStyle = observeGroupStyle({
     recentGroupContext: [],

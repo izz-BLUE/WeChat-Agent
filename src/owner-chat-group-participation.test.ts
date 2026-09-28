@@ -16,8 +16,11 @@ import {
 } from './owner-chat-group-dispatch-planner.js'
 import {
   getOwnerGroupParticipationContext,
+  ownerGroupParticipationAmbientChars,
   OWNER_GROUP_PARTICIPATION_MAX_CHARS,
   OWNER_GROUP_PARTICIPATION_MAX_ENTRIES,
+  OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_CHARS,
+  OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_ENTRIES,
 } from './owner-chat-group-participation-context.js'
 import { observeGroupStyle } from './group-style.js'
 import { ChatService } from './chat.js'
@@ -211,6 +214,77 @@ async function testBoundedContextAndPrivacyProjection(): Promise<void> {
   assert.equal(payload.includes('speakerId'), false)
 }
 
+async function testFinalProjectionEnforcesEntryBoundForMixedSpeakers(): Promise<void> {
+  const oneAssistantStore = ambient()
+  append(oneAssistantStore, A, 'assistant-one', 'ASSISTANT', 'ASSISTANT', '椰椰之前说过的话')
+  for (let index = 0; index < 12; index += 1) {
+    append(oneAssistantStore, A, `member-one-${index}`, `member-${index}`, 'MEMBER', `短话题${index}`, `成员${index}`)
+  }
+  const oneAssistant = getOwnerGroupParticipationContext(oneAssistantStore, RAW_A)
+  assert.ok(oneAssistant.selectedCount <= OWNER_GROUP_PARTICIPATION_MAX_ENTRIES)
+  assert.ok(oneAssistant.recentAmbient.length <= OWNER_GROUP_PARTICIPATION_MAX_ENTRIES)
+  assert.ok(ownerGroupParticipationAmbientChars(oneAssistant) <= OWNER_GROUP_PARTICIPATION_MAX_CHARS)
+  assert.equal(oneAssistant.recentAmbient.filter((line) => line.speakerType === 'ASSISTANT').length, 1)
+
+  const fourAssistantStore = ambient()
+  for (let index = 0; index < 4; index += 1) {
+    append(fourAssistantStore, A, `assistant-four-${index}`, 'ASSISTANT', 'ASSISTANT', `椰椰历史${index}`)
+  }
+  for (let index = 0; index < 12; index += 1) {
+    append(fourAssistantStore, A, `member-four-${index}`, `member-${index}`, 'MEMBER', `话题${index}`, `成员${index}`)
+  }
+  const fourAssistants = getOwnerGroupParticipationContext(fourAssistantStore, RAW_A)
+  const assistantLines = fourAssistants.recentAmbient.filter((line) => line.speakerType === 'ASSISTANT')
+  assert.ok(fourAssistants.selectedCount <= OWNER_GROUP_PARTICIPATION_MAX_ENTRIES)
+  assert.ok(fourAssistants.recentAmbient.length <= OWNER_GROUP_PARTICIPATION_MAX_ENTRIES)
+  assert.ok(ownerGroupParticipationAmbientChars(fourAssistants) <= OWNER_GROUP_PARTICIPATION_MAX_CHARS)
+  assert.ok(assistantLines.length <= OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_ENTRIES)
+  assert.ok(assistantLines.length > 0)
+}
+
+async function testLongAssistantHistoryCannotCrowdOutMemberTopic(): Promise<void> {
+  const store = ambient()
+  const assistantSource = new Set<string>()
+  for (let index = 0; index < 4; index += 1) {
+    const text = `${'历史'.repeat(240)}${index}`
+    assistantSource.add(text)
+    append(store, A, `assistant-long-${index}`, 'ASSISTANT', 'ASSISTANT', text)
+  }
+  for (let index = 0; index < 12; index += 1) {
+    append(store, A, `member-topic-${index}`, `member-${index}`, 'MEMBER', `群里短话题${index}`, `成员${index}`)
+  }
+
+  const context = getOwnerGroupParticipationContext(store, RAW_A)
+  const assistants = context.recentAmbient.filter((line) => line.speakerType === 'ASSISTANT')
+  const members = context.recentAmbient.filter((line) => line.speakerType === 'MEMBER')
+  const chars = ownerGroupParticipationAmbientChars(context)
+  assert.ok(members.some((line) => line.text === '群里短话题11'))
+  assert.ok(assistants.length > 0)
+  assert.ok(assistants.length <= OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_ENTRIES)
+  assert.ok(assistants.reduce((total, line) => total + line.speakerLabel.length + line.text.length + 2, 0)
+    <= OWNER_GROUP_PARTICIPATION_MAX_ASSISTANT_CHARS)
+  assert.ok(context.recentAmbient.length <= OWNER_GROUP_PARTICIPATION_MAX_ENTRIES)
+  assert.ok(context.selectedCount <= OWNER_GROUP_PARTICIPATION_MAX_ENTRIES)
+  assert.ok(chars <= OWNER_GROUP_PARTICIPATION_MAX_CHARS)
+  assert.ok(assistantSource.has(assistants[0]!.text), 'assistant history must remain whole, not truncated')
+  assert.ok(context.recentAmbient.findIndex((line) => line.speakerType === 'ASSISTANT')
+    < context.recentAmbient.findIndex((line) => line.text === '群里短话题11'),
+  'the final projection must restore source chronological order')
+}
+
+async function testPlannerSystemPromptNamesChatAndTopicContinuation(): Promise<void> {
+  let systemPrompt = ''
+  const planner = new OwnerChatGroupDispatchPlanner(async (system) => {
+    systemPrompt = system
+    return 'ACTION=CHAT\nTARGET_TOKEN=\nMESSAGE='
+  })
+  const catalog = [{ groupToken: A.groupToken, displayName: A.displayName }]
+  await planner.plan('去「摸鱼群」聊两句', catalog)
+  assert.match(systemPrompt, /聊两句/u)
+  assert.match(systemPrompt, /接一下当前话题/u)
+  assert.match(systemPrompt, /“帮我写一句\/一条”但没有要求发送，仍然选择 CHAT/u)
+}
+
 async function testContextFreeDispatchStillWorks(): Promise<void> {
   const store = ambient()
   let prompt = ''
@@ -380,6 +454,9 @@ assert.equal(getOwnerGroupParticipationContext(ambient(), RAW_A).contextMode, 'C
 await testTargetContextInjectedBeforeProviderAndGroupIsolated()
 await testAssistantHistoryAndMemberOnlyStyle()
 await testBoundedContextAndPrivacyProjection()
+await testFinalProjectionEnforcesEntryBoundForMixedSpeakers()
+await testLongAssistantHistoryCannotCrowdOutMemberTopic()
+await testPlannerSystemPromptNamesChatAndTopicContinuation()
 await testContextFreeDispatchStillWorks()
 await testOneBoundedDuplicateRepairAndFailClosed()
 await testTargetIsAuthoritativelyRecheckedAndAliasesStayInternal()
