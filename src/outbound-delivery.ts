@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import type { AssistantMessageOrigin } from './assistant-message-origin.js'
 
 export const OUTBOUND_DELIVERY_ACK_KIND = 'OUTBOUND_DELIVERY_ACK' as const
 export const DEFAULT_PENDING_OUTBOUND_MAX = 256
@@ -31,6 +32,8 @@ export interface PendingOutboundReply extends OutboundIdentity {
    * ACKs and diagnostics never carry or render this value.
    */
   replyToSpeakerId?: string
+  /** Runtime-stamped provenance; optional only for legacy/test staging paths. */
+  assistantOrigin?: AssistantMessageOrigin
 }
 
 export type DeliveryAckRejectReason =
@@ -58,7 +61,7 @@ interface PendingState extends PendingOutboundReply {
 
 export type PendingOutboundReplyInput = Pick<
   PendingOutboundReply,
-  'conversationType' | 'conversationId' | 'requestMessageId' | 'text' | 'timestamp' | 'replyToSpeakerId'
+  'conversationType' | 'conversationId' | 'requestMessageId' | 'text' | 'timestamp' | 'replyToSpeakerId' | 'assistantOrigin'
 >
 
 /** SHA-256 of the exact UTF-8 text crossing the Agent outbound boundary. */

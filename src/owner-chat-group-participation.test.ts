@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { GroupAmbientContext } from './group-ambient-context.js'
+import type { AssistantMessageOrigin } from './assistant-message-origin.js'
 import {
   OWNER_CHAT_CONVERSATION_ID,
   OWNER_CHAT_REQUEST_KIND,
@@ -76,6 +77,7 @@ function append(
   speakerType: 'MEMBER' | 'ASSISTANT',
   text: string,
   publicDisplayName?: string,
+  assistantOrigin?: AssistantMessageOrigin,
 ): void {
   store.append(group.conversationId, {
     messageId,
@@ -84,6 +86,7 @@ function append(
     text,
     timestamp: NOW - 100 + Number(messageId.replace(/\D/gu, '') || 0),
     ...(publicDisplayName === undefined ? {} : { publicDisplayName }),
+    ...(speakerType === 'ASSISTANT' && assistantOrigin !== undefined ? { assistantOrigin } : {}),
   })
 }
 
@@ -156,6 +159,14 @@ async function testTargetContextInjectedBeforeProviderAndGroupIsolated(): Promis
 
 async function testAssistantHistoryAndMemberOnlyStyle(): Promise<void> {
   const store = ambient()
+  store.append(RAW_A, {
+    messageId: 'assistant-origin-owner-dispatch',
+    speakerId: 'ASSISTANT',
+    speakerType: 'ASSISTANT',
+    assistantOrigin: 'OWNER_COMMANDED_DISPATCH',
+    text: 'owner-dispatched-history',
+    timestamp: NOW,
+  })
   append(store, A, 'm1', 'member-a1', 'MEMBER', '吃啥呀', '甲')
   append(store, A, 'm2', 'member-a2', 'MEMBER', '火锅', '乙')
   append(store, A, 'a1', 'ASSISTANT', 'ASSISTANT', '大家还在吗？😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀')
@@ -169,7 +180,9 @@ async function testAssistantHistoryAndMemberOnlyStyle(): Promise<void> {
     })),
   })
   const prompts: string[] = []
-  const { handler, queue } = ownerHandler(store, async (_system, user) => {
+  let plannerSystem = ''
+  const { handler, queue } = ownerHandler(store, async (system, user) => {
+    plannerSystem = system
     prompts.push(user)
     return dispatch(A.groupToken, '火锅+1')
   })
@@ -177,7 +190,12 @@ async function testAssistantHistoryAndMemberOnlyStyle(): Promise<void> {
   assert.match(await handler.handle(request('去「摸鱼群」接一下现在的话题')), /已加入/u)
   assert.equal(context.contextMode, 'CONTEXTUAL')
   assert.equal(context.recentAmbient.at(-1)?.speakerType, 'ASSISTANT')
+  assert.equal(context.recentAmbient.find((line) => line.text === 'owner-dispatched-history')?.assistantOrigin, 'OWNER_COMMANDED_DISPATCH')
+  assert.equal(context.recentAmbient.filter((line) => line.speakerType === 'MEMBER').every((line) => line.assistantOrigin === undefined), true)
   assert.match(prompts[0] ?? '', /ASSISTANT/u)
+  assert.match(prompts[0] ?? '', /"assistantOrigin":"OWNER_COMMANDED_DISPATCH"/u)
+  assert.match(prompts[0] ?? '', /assistantOrigin is trusted Runtime provenance/u)
+  assert.match(plannerSystem, /ASSISTANT_ORIGIN is stamped by Runtime only after a real SENT ACK/u)
   assert.match(prompts[0] ?? '', /大家还在吗/u)
   assert.match(prompts[0] ?? '', new RegExp(`SAMPLE_COUNT=${expectedStyle.sampleCount}`))
   assert.match(prompts[0] ?? '', new RegExp(`MESSAGE_LENGTH=${expectedStyle.messageLength}`))
@@ -375,6 +393,8 @@ async function testOwnerDispatchDeliveryAckControlsAmbientCommit(): Promise<void
   })
   assert.equal(sentAck.reason, 'SENT_COMMITTED')
   assert.equal(sentAmbient.entries(RAW_A).at(-1)?.speakerType, 'ASSISTANT')
+  assert.equal(sentAmbient.entries(RAW_A).at(-1)?.assistantOrigin, 'OWNER_COMMANDED_DISPATCH')
+  assert.equal(sentAmbient.select(RAW_A, {}).lines.at(-1)?.replyTarget, 'NONE')
   assert.equal(sentAmbient.entries(RAW_A).at(-1)?.text, '火锅+1')
 
   const failedAmbient = ambient()

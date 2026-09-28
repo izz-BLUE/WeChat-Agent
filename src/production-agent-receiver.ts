@@ -122,6 +122,7 @@ import { isGroupConversationId, isVerifiedOwnerDirect, SUPPORTED_TEXT_MESSAGE_TY
 import { isRequestDeadlineExceeded, RequestDeadline, withRequestDeadline } from './request-deadline.js'
 import { identityToken } from './identity-observer.js'
 import { createTrustedAssistantRuntimeFacts } from './assistant-identity.js'
+import type { AssistantMessageOrigin } from './assistant-message-origin.js'
 import { renderOwnerEscalationHint } from './owner-escalation.js'
 import {
   DEFAULT_OWNER_ALIAS_WAKE_COOLDOWN_MS,
@@ -135,6 +136,19 @@ import {
   ProactiveGroupQueue,
   type ProactiveOutboundIntent,
 } from './proactive-group-queue.js'
+
+function assistantOriginForIntent(intent: ProactiveOutboundIntent): AssistantMessageOrigin {
+  switch (intent) {
+    case AMBIENT_NAME_TRIGGERED_REPLY:
+      return 'AMBIENT_NAME_TRIGGERED_REPLY'
+    case OWNER_COMMANDED_DISPATCH:
+      return 'OWNER_COMMANDED_DISPATCH'
+    case 'PROACTIVE_MESSAGE':
+      return 'PROACTIVE_MESSAGE'
+    default:
+      throw new Error('unsupported proactive outbound intent')
+  }
+}
 
 function finalizeYeyeReply(
   answer: string,
@@ -757,6 +771,7 @@ export class ProductionChatAgent implements AgentExecutor {
         conversationId: item.conversationId,
         text: item.text,
         timestamp: item.createdAt,
+        assistantOrigin: assistantOriginForIntent(item.intent),
       })
       this.proactiveQueue.finalize(item.taskId)
       this.logProactiveQueue('FINALIZE', 'PASS', this.proactiveQueue.size)
@@ -784,14 +799,17 @@ export class ProductionChatAgent implements AgentExecutor {
   public observeOutboundDelivery(ack: OutboundDeliveryAck): DeliveryAckResult {
     const result = this.pendingOutbound.settle(ack, (pending) => {
       if (pending.conversationType === 'GROUP') {
-        this.ambient.append(pending.conversationId, {
-          messageId: `assistant:${pending.requestMessageId}`,
-          speakerId: 'ASSISTANT',
-          speakerType: 'ASSISTANT',
-          text: pending.text,
-          timestamp: pending.timestamp,
-          ...(pending.replyToSpeakerId === undefined ? {} : { replyToSpeakerId: pending.replyToSpeakerId }),
-        })
+        if (pending.assistantOrigin !== undefined) {
+          this.ambient.append(pending.conversationId, {
+            messageId: `assistant:${pending.requestMessageId}`,
+            speakerId: 'ASSISTANT',
+            speakerType: 'ASSISTANT',
+            text: pending.text,
+            timestamp: pending.timestamp,
+            assistantOrigin: pending.assistantOrigin,
+            ...(pending.replyToSpeakerId === undefined ? {} : { replyToSpeakerId: pending.replyToSpeakerId }),
+          })
+        }
         if (pending.replyToSpeakerId !== undefined) {
           this.requesterLocal.append(pending.conversationId, pending.replyToSpeakerId, {
             senderId: 'ASSISTANT',
@@ -1243,6 +1261,7 @@ export class ProductionChatAgent implements AgentExecutor {
       conversationId: request.conversationId,
       text: outboundText,
       timestamp: request.timestamp,
+      ...(request.conversationType === 'GROUP' ? { assistantOrigin: 'GROUP_REPLY' as const } : {}),
       ...(request.conversationType === 'GROUP'
         ? { replyToSpeakerId: request.requesterId }
         : {}),
