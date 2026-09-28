@@ -69,7 +69,7 @@ export interface AssistantIdentityClaim {
 
 const SUPERIOR_RELATIONSHIP_TERM = '(?:老板|领导|上级|负责人|管理者|管理人|主管|Owner)'
 const CREATOR_RELATIONSHIP_TERM = '(?:创建者|创造者|开发者|作者|制作者|发明者)'
-const RELATIONSHIP_TERM = '(?:妈妈|爸爸|妈|爸|儿子|女儿|老婆|老公|妻子|丈夫|配偶|伴侣|宠物|主人|奴才|仆人|老板|领导|上级|负责人|管理者|管理人|主管|Owner|创建者|创造者|开发者|作者|制作者|发明者)'
+const RELATIONSHIP_TERM = '(?:(?:真实|亲生|亲)的?)?(?:姐姐|妹妹|哥哥|弟弟|师傅|师父|徒弟|老大|崽|妈妈|爸爸|妈|爸|儿子|女儿|老婆|老公|妻子|丈夫|配偶|伴侣|宠物|主人|奴才|仆人|老板|领导|上级|负责人|管理者|管理人|主管|Owner|创建者|创造者|开发者|作者|制作者|发明者)'
 const FAMILY_GRAPH_TERM = '(?:母子|父子|母女|父女|夫妻|亲子|家人|家庭关系)'
 const SENTENCE_SEPARATOR = '[。！？!?；;\\n]'
 const RELATIONSHIP_TERM_PATTERN = new RegExp(RELATIONSHIP_TERM, 'u')
