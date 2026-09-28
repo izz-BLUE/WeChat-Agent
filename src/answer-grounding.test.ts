@@ -383,8 +383,8 @@ async function testMemoryZeroForbidsLongTermClaims(): Promise<void> {
       'the system prompt allows a long-term claim without retrieved memory',
     )
     assert(
-      systemPrompt.includes('当前提供给我的信息里没有找到'),
-      'the system prompt states no conservative answer for missing information',
+      systemPrompt.includes('自然索要线索，只有明确核实时才说明缺乏依据'),
+      'the system prompt must request clues without inventing missing information',
     )
     assert(fixture.service?.recordCount === 0, 'the turn wrote memory')
   } finally {

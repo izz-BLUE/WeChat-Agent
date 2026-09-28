@@ -30,5 +30,6 @@ export function applyGroupRequesterAddress(text: string, displayName: string | n
   const rest = start.startsWith(displayName) ? start.slice(displayName.length) : ''
   const alreadyAddressed = /^[\s]*[，,:：!！、]/u.test(rest)
   if (alreadyAddressed) return { text, alreadyAddressed: true, fallbackApplied: false }
-  return { text: `${displayName}，${text}`, alreadyAddressed: false, fallbackApplied: true }
+  // The name is available to generation, never a mandatory final-output prefix.
+  return { text, alreadyAddressed: false, fallbackApplied: false }
 }

@@ -525,7 +525,7 @@ async function testFieldShapeGroundingForbidsPersistenceClaim(): Promise<void> {
       'the final chat contract does not forbid claiming a persistence side effect',
     )
     assert(
-      prompt.system.includes('如果本轮走的是普通聊天，就说明本轮没有任何成功的显式记忆变更'),
+      prompt.system.includes('普通聊天内部按没有成功显式记忆变更处理，只有用户明确核实时才说明'),
       'the final chat contract does not state the runtime truth about this turn',
     )
     assert(

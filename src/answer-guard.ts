@@ -45,6 +45,7 @@ export type InternalLeakKind =
   | 'UNSUPPORTED_RELATIONSHIP_RECIPROCITY'
   | 'UNSUPPORTED_IDENTITY_PROVENANCE'
   | 'UNSUPPORTED_MEMORY_MUTATION_CLAIM'
+  | 'UNSUPPORTED_RECOGNITION_CLAIM'
   | 'INTERNAL_VALUE'
 
 export interface InternalLeakCount {
@@ -77,6 +78,10 @@ export interface AnswerGuardFacts {
   publicDisplayAliases?: readonly PublicDisplayAlias[]
   /** Runtime-only memory side-effect fact; absent for legacy direct callers. */
   memoryMutationThisTurn?: MemoryMutationThisTurn
+  /** Current question asks whether the Assistant recognises this requester. */
+  recognitionQuery?: boolean
+  /** Requester-scoped context or authorised personal memory, never a nickname. */
+  recognitionEvidencePresent?: boolean
 }
 
 /** A generated duplicate-name label and the safe public name it may collapse to. */
@@ -160,6 +165,7 @@ const UNGROUNDED_IDENTITY_CLAIM_PATTERN = /主人|群主|管理员|老板/gu
  * and code discussions are removed/skipped before these patterns run.
  */
 const MEMORY_MUTATION_CLAIM_PATTERNS: readonly RegExp[] = [
+  /(?:我)?(?:已经|已)?(?:永久|永远)(?:记住|记得)(?:你|您)(?:了)?/u,
   /(?<!不)(?<!没)(?<!未)记(?:住|下|好)了(?:吧|呢|哦|啦)?/u,
   /(?:已经|已)帮你保存(?:好|下来)?了/u,
   /(?:已经|已)(?:帮你)?(?:存进|存到)(?:长期)?记忆了/u,
@@ -208,6 +214,7 @@ const DETECTION_ORDER: readonly InternalLeakKind[] = [
   'UNSUPPORTED_RELATIONSHIP_RECIPROCITY',
   'UNSUPPORTED_IDENTITY_PROVENANCE',
   'UNSUPPORTED_MEMORY_MUTATION_CLAIM',
+  'UNSUPPORTED_RECOGNITION_CLAIM',
   'INTERNAL_VALUE',
 ]
 
@@ -457,6 +464,19 @@ export function guardFinalAnswer(input: string, facts: AnswerGuardFacts = {}): A
     const claims = countUnsupportedMemoryMutationClaims(text)
     if (claims > 0) {
       bump('UNSUPPORTED_MEMORY_MUTATION_CLAIM', claims)
+      blocked = true
+    }
+  }
+
+  if (facts.recognitionQuery === true) {
+    const clauses = withoutQuotedOrCodeText(text).split(/[。！？!?；;，,\n]+/u)
+    if (clauses.some((clause) =>
+      (/(?:认识|记得)(?:你|您)|(?:你|您)(?:很|挺|有点)?眼熟/u.test(clause) ||
+        /^(?:我)?(?:当然|肯定|确实|还)?(?:认识|记得)(?:啊|呀|呢|啦|哦)?$/u.test(clause.trim())) &&
+      (facts.recognitionEvidencePresent !== true ||
+        (facts.retrievedPersonalMemoryCount === 0 && /(?:一直|长期|早就).{0,8}(?:认识|记得)/u.test(clause))) &&
+      !/(?:不|没|无法|不能|不敢).{0,10}(?:认识|记得|眼熟)/u.test(clause))) {
+      bump('UNSUPPORTED_RECOGNITION_CLAIM', 1)
       blocked = true
     }
   }
