@@ -37,6 +37,7 @@
  * carry enums and counts only.
  */
 import { formatDiagnosticLine, type PersistentRuntimeLogSink } from './persistent-runtime-log.js'
+import { isAssistantMessageOrigin, type AssistantMessageOrigin } from './assistant-message-origin.js'
 import { sanitizePublicDisplayName } from './public-display-name.js'
 import { topicSourceEventId, type GroupTopicCompactionEvent } from './group-topic-capsule.js'
 
@@ -76,6 +77,8 @@ export interface AmbientEntryInput {
    * correlation state only: it is never rendered, logged or persisted.
    */
   replyToSpeakerId?: string
+  /** Runtime provenance for assistant speech; MEMBER entries must not carry it. */
+  assistantOrigin?: AssistantMessageOrigin
   text: string
   timestamp: number
 }
@@ -95,6 +98,8 @@ export interface AmbientLine {
   messageId?: string
   /** Provider-safe assistant ownership relation; never a raw identity. */
   replyTarget?: AmbientReplyTarget
+  /** Provider-safe runtime provenance; never inferred from text. */
+  assistantOrigin?: AssistantMessageOrigin
 }
 
 export interface AmbientRenderRequest {
@@ -367,7 +372,10 @@ export class GroupAmbientContext {
         text: entry.text,
         messageId: entry.messageId,
         ...(entry.speakerType === 'ASSISTANT'
-          ? { replyTarget: resolveReplyTarget(entry.replyToSpeakerId, request.currentRequesterId) }
+          ? {
+              ...(entry.assistantOrigin === undefined ? {} : { assistantOrigin: entry.assistantOrigin }),
+              replyTarget: resolveReplyTarget(entry.replyToSpeakerId, request.currentRequesterId, entry.assistantOrigin),
+            }
           : {}),
       }
     })
@@ -566,11 +574,18 @@ function isUsableEntry(entry: AmbientEntryInput): boolean {
     entry.timestamp > 0 &&
     (entry.replyToSpeakerId === undefined || (
       typeof entry.replyToSpeakerId === 'string' && entry.replyToSpeakerId.trim().length > 0
-    ))
+    )) &&
+    (entry.assistantOrigin === undefined || isAssistantMessageOrigin(entry.assistantOrigin)) &&
+    !(entry.speakerType === 'MEMBER' && entry.assistantOrigin !== undefined)
   )
 }
 
-function resolveReplyTarget(replyToSpeakerId: string | undefined, currentRequesterId: string | undefined): AmbientReplyTarget {
+function resolveReplyTarget(
+  replyToSpeakerId: string | undefined,
+  currentRequesterId: string | undefined,
+  assistantOrigin?: AssistantMessageOrigin,
+): AmbientReplyTarget {
+  if (assistantOrigin !== undefined && assistantOrigin !== 'GROUP_REPLY') return 'NONE'
   if (replyToSpeakerId === undefined || replyToSpeakerId.trim().length === 0) {
     return 'UNKNOWN'
   }

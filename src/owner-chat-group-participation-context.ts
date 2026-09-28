@@ -2,6 +2,7 @@ import {
   ASSISTANT_LABEL,
   GroupAmbientContext,
 } from './group-ambient-context.js'
+import type { AssistantMessageOrigin } from './assistant-message-origin.js'
 import { observeGroupStyle, type GroupStyleProfile } from './group-style.js'
 
 export const OWNER_GROUP_PARTICIPATION_MAX_ENTRIES = 12
@@ -15,6 +16,8 @@ export interface OwnerGroupParticipationLine {
   speakerType: 'MEMBER' | 'ASSISTANT'
   speakerLabel: string
   text: string
+  /** Trusted provenance for prior assistant speech; absent only for legacy Ambient. */
+  assistantOrigin?: AssistantMessageOrigin
   /** True only for a generated, provider-safe member alias. */
   alias: boolean
 }
@@ -80,6 +83,9 @@ export function getOwnerGroupParticipationContext(
       speakerType: entry.speakerType,
       speakerLabel,
       text,
+      ...(isAssistant && entry.assistantOrigin !== undefined
+        ? { assistantOrigin: entry.assistantOrigin }
+        : {}),
       alias: !isAssistant && publicDisplayName === undefined,
     }
   }

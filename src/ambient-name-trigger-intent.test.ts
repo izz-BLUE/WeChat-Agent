@@ -150,12 +150,13 @@ function makeMemory(counters: { selfAddress: number; explicit: number; observe: 
 function makeAgent(options: {
   provider?: ProviderStub
   proactiveQueue?: ProactiveGroupQueue
+  ambientContext?: GroupAmbientContext
 } = {}): ProductionChatAgent {
   const provider = options.provider ?? stubProvider()
   const counters = { selfAddress: 0, explicit: 0, observe: 0, retrieve: 0 }
   const chat = new ChatService('https://provider.invalid/v1', 'key', 'model')
   return new ProductionChatAgent(chat, {
-    ambientContext: new GroupAmbientContext(),
+    ambientContext: options.ambientContext ?? new GroupAmbientContext(),
     requesterLocalContext: new RequesterLocalContext(),
     memory: makeMemory(counters),
     runtimeClock: { now: () => new Date(BASE_TIME) },
@@ -225,7 +226,8 @@ async function main(): Promise<void> {
     const provider = stubProvider()
     const queue = new ProactiveGroupQueue()
     try {
-      const agent = makeAgent({ provider, proactiveQueue: queue })
+      const ambient = new GroupAmbientContext()
+      const agent = makeAgent({ provider, proactiveQueue: queue, ambientContext: ambient })
       await captureThenAliasWake(agent, realPassiveWire(content, { msgId: messageId }))
       assert.equal(provider.calls.length, 1)
       assert.equal(queue.size, 1)
@@ -235,6 +237,15 @@ async function main(): Promise<void> {
       assert.equal(command.conversationType, 'GROUP')
       assert.equal(command.conversationId, GROUP)
       assert.equal(command.requestMessageId.startsWith('proactive:'), true)
+      assert.equal(agent.observeOutboundDelivery({
+        outboundId: command.outboundId,
+        requestMessageId: command.requestMessageId,
+        contentSha256: command.contentSha256,
+        status: 'SENT',
+        errorCode: '',
+      }).reason, 'SENT_COMMITTED')
+      assert.equal(ambient.entries(GROUP).at(-1)?.assistantOrigin, 'AMBIENT_NAME_TRIGGERED_REPLY')
+      assert.equal(ambient.select(GROUP, {}).lines.at(-1)?.replyTarget, 'NONE')
       // One command only: the wake is consumed by the first poll.
       assert.equal(agent.pollProactiveOutbound(), null)
     } finally {
@@ -392,12 +403,39 @@ async function main(): Promise<void> {
     // enum definition in the queue module. Every producer stamps its own
     // intent; none may claim the autonomous semantics. Paths run from the
     // compiled dist back to the sibling src tree of the repository layout.
-    for (const file of ['production-agent-receiver.ts', 'production-agent-transport.ts', 'agent-adapter.ts']) {
+    for (const file of ['production-agent-transport.ts', 'agent-adapter.ts']) {
       const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
       assert.equal(!source.includes('PROACTIVE_MESSAGE'), true, `${file} must not reference the reserved intent`)
     }
+    const receiverSource = readFileSync(new URL('../src/production-agent-receiver.ts', import.meta.url), 'utf8')
+    assert.equal(receiverSource.includes("case 'PROACTIVE_MESSAGE':"), true, 'reserved origin mapping is missing')
+    assert.equal(receiverSource.includes('intent: PROACTIVE_MESSAGE'), false, 'the reserved intent gained a producer')
     const queueSource = readFileSync(new URL('../src/proactive-group-queue.ts', import.meta.url), 'utf8')
     assert.equal(queueSource.includes("export const PROACTIVE_MESSAGE: ProactiveOutboundIntent = 'PROACTIVE_MESSAGE'"), true)
+  })
+
+  await check('reserved-proactive-intent-maps-only-after-sent', () => {
+    const queue = new ProactiveGroupQueue()
+    const ambient = new GroupAmbientContext()
+    assert.equal(queue.enqueue({
+      conversationType: 'GROUP',
+      conversationId: GROUP,
+      text: 'reserved future speech',
+      intent: PROACTIVE_MESSAGE,
+    }).accepted, true)
+    const agent = makeAgent({ proactiveQueue: queue, ambientContext: ambient })
+    const command = agent.pollProactiveOutbound()
+    assert(command)
+    assert.equal(command.outboundIntent, PROACTIVE_MESSAGE)
+    assert.equal(agent.observeOutboundDelivery({
+      outboundId: command.outboundId,
+      requestMessageId: command.requestMessageId,
+      contentSha256: command.contentSha256,
+      status: 'SENT',
+      errorCode: '',
+    }).reason, 'SENT_COMMITTED')
+    assert.equal(ambient.entries(GROUP).at(-1)?.assistantOrigin, 'PROACTIVE_MESSAGE')
+    assert.equal(ambient.select(GROUP, {}).lines.at(-1)?.replyTarget, 'NONE')
   })
 
   await check('poll-wire-serializes-the-declared-intent', async () => {
