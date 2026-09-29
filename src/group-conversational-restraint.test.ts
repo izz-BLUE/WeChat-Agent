@@ -405,10 +405,19 @@ await test('r-guard-regeneration-keeps-the-restraint-rules', async () => {
     const answer = await new ChatService('https://provider.invalid/v1', 'key', 'model').reply(
       [],
       question('哈哈'),
-      { ...REQUEST, conversationType: 'GROUP', memoryMutationThisTurn: 'NONE' },
+      {
+        ...REQUEST,
+        conversationType: 'GROUP',
+        currentSpeakerLabel: 'MEMBER_1',
+        currentRequesterActiveContext: [],
+        otherMemberActiveContext: [member('MEMBER_2', '我在伦敦')],
+        memoryMutationThisTurn: 'NONE',
+      },
     )
     assert.equal(provider.calls.length, 2)
     check(provider.calls[1]?.system.includes('[GROUP Conversational Restraint]'), 'rewrite system prompt lost the restraint rules')
+    check(provider.calls[1]?.user.includes('speakerToken=MEMBER_2 isCurrentRequester=false'), 'answer guard rewrite lost the other speaker token')
+    check(provider.calls[1]?.user.includes('text="我在伦敦"'), 'answer guard rewrite lost the attributed context text')
     check(answer === '好的，收到～', 'regenerated answer was not used')
   } finally {
     provider.restore()
@@ -421,10 +430,18 @@ await test('provider-control-repair-keeps-the-restraint-rules', async () => {
     await new ChatService('https://provider.invalid/v1', 'key', 'model').reply(
       [],
       question('哈哈'),
-      { ...REQUEST, conversationType: 'GROUP' },
+      {
+        ...REQUEST,
+        conversationType: 'GROUP',
+        currentSpeakerLabel: 'MEMBER_1',
+        currentRequesterActiveContext: [],
+        otherMemberActiveContext: [member('MEMBER_2', '我在伦敦')],
+      },
     )
     assert.equal(provider.calls.length, 2)
     check(provider.calls[1]?.system.includes('[GROUP Conversational Restraint]'), 'provider-control repair prompt lost the restraint rules')
+    check(provider.calls[1]?.system.includes('[Group Context Speaker Attribution]'), 'provider-control repair lost attribution rules')
+    check(provider.calls[1]?.user.includes('speakerToken=MEMBER_2 isCurrentRequester=false'), 'provider-control repair lost the other speaker token')
   } finally {
     provider.restore()
   }
@@ -445,11 +462,17 @@ await test('s-grounding-repair-carries-the-restraint-boundary', async () => {
       {
         ...REQUEST,
         conversationType: 'GROUP',
+        currentSpeakerLabel: 'MEMBER_1',
+        currentRequesterActiveContext: [],
+        otherMemberActiveContext: [member('MEMBER_2', '我在伦敦')],
         webSearch: { used: true, status: 'PASS', results: [{ sourceId: 'S1', title: '资料', url: 'https://example.com/source', snippet: '摘要' }] },
       },
     )
     assert.equal(provider.calls.length, 2)
     check(provider.calls[1]?.system.includes('不要借机扩大任务范围、不要追加主动 CTA'), 'grounding repair prompt lost the restraint boundary')
+    check(provider.calls[1]?.system.includes('[Group Context Speaker Attribution]'), 'grounding repair lost attribution rules')
+    check(provider.calls[1]?.user.includes('[Group Speaker Attribution Context: UNTRUSTED_CONVERSATION_DATA]'), 'grounding repair lost the attributed context section')
+    check(provider.calls[1]?.user.includes('speakerToken=MEMBER_2 isCurrentRequester=false'), 'grounding repair lost the other speaker token')
     check(!answer.includes('[S1]'), 'source markers leaked into the outbound')
   } finally {
     provider.restore()
@@ -631,6 +654,9 @@ await test('j-grounding-repair-uses-the-converged-effective-depth', async () => 
       {
         ...REQUEST,
         conversationType: 'GROUP',
+        currentSpeakerLabel: 'MEMBER_1',
+        currentRequesterActiveContext: [],
+        otherMemberActiveContext: [member('MEMBER_2', '我在伦敦')],
         memberInteractionProfile: DETAILED_PROFILE,
         webSearch: { used: true, status: 'PASS', results: [{ sourceId: 'S1', title: '资料', url: 'https://example.com/source', snippet: '摘要' }] },
       },

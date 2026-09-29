@@ -34,7 +34,7 @@ import {
   describeUserText,
 } from './canonical-user-text.js'
 import { GroupContext, type GroupMessage } from './context.js'
-import { ASSISTANT_LABEL, GroupAmbientContext, type AmbientLine } from './group-ambient-context.js'
+import { ASSISTANT_LABEL, CURRENT_REQUESTER_LABEL, GroupAmbientContext, type AmbientLine } from './group-ambient-context.js'
 import { getOwnerGroupParticipationContext } from './owner-chat-group-participation-context.js'
 import {
   GroupConversationContextAssembler,
@@ -65,7 +65,7 @@ import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { MemoryExtractor } from './memory-extractor.js'
 import { GROUP_SCOPE_KEYWORDS, isExplicitMemoryCommand, MemoryService } from './memory-service.js'
 import { MemoryStore } from './memory-store.js'
-import { SpeakerLabelRegistry } from './speaker-labels.js'
+import { isInternalSpeakerLabel, SpeakerLabelRegistry } from './speaker-labels.js'
 import {
   buildWebSearchContext,
   enrichWebSearchResultsWithPageEvidence,
@@ -985,6 +985,30 @@ export class ProductionChatAgent implements AgentExecutor {
         'GROUP_CONTEXT_ASSEMBLY',
         { ...mixedGroupContext.diagnostics },
       )
+      if (!aliasWake) {
+        const ambientSpeakerTokens = mixedGroupContext.recentGroupAmbient.map((line) =>
+          line.label === CURRENT_REQUESTER_LABEL ? label : line.label,
+        )
+        const requesterRecentSpeakerTokens = mixedGroupContext.requesterLocalContext.map((message) => message.senderName)
+        const speakerTokens = new Set([label, ...requesterRecentSpeakerTokens, ...ambientSpeakerTokens])
+        const speakerAttributionComplete = isInternalSpeakerLabel(label) &&
+          requesterRecentSpeakerTokens.every(isInternalSpeakerLabel) &&
+          mixedGroupContext.recentGroupAmbient.every((line) => isInternalSpeakerLabel(line.label))
+        emitDiagnostic(
+          (line: string) => console.log(line),
+          this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+          'GROUP_CONTEXT_RENDER',
+          {
+            currentRequesterToken: identityToken(request.requesterId),
+            currentRequesterRecentCount: mixedGroupContext.requesterLocalContext.length,
+            ambientCount: mixedGroupContext.recentGroupAmbient.length,
+            distinctSpeakerCount: speakerTokens.size,
+            speakerAttributionComplete,
+            result: speakerAttributionComplete ? 'PASS' : 'FAIL_CLOSED',
+          },
+        )
+        if (!speakerAttributionComplete) return ''
+      }
     }
 
     const groupStyle = request.conversationType === 'GROUP'

@@ -289,7 +289,8 @@ async function testCurrentSpeakerIsDescribedNotLabelled(): Promise<void> {
     assert(isInternalSpeakerLabel(currentLabel), `the label is not an internal pseudonym: ${currentLabel}`)
     assert(firstLabel === currentLabel, 'the same requester changed label between turns')
     assert(
-      second.user.includes(`${currentLabel}：@椰椰 我给你取名叫笨笨`),
+      second.user.includes(`speakerToken=${currentLabel} isCurrentRequester=true`) &&
+        second.user.includes('text="@椰椰 我给你取名叫笨笨"'),
       'the prompt lost the turn where the requester named the bot',
     )
 
@@ -337,7 +338,8 @@ async function testAnotherMemberIsNeverTheCurrentSpeaker(): Promise<void> {
     assert(otherLabel.length > 0 && currentLabel.length > 0, 'the prompt declared no speaker labels')
     assert(otherLabel !== currentLabel, 'two members share one speaker label')
     assert(
-      second.user.includes(`${otherLabel}：@椰椰 我给你取名叫笨笨`),
+      second.user.includes(`speakerToken=${otherLabel} isCurrentRequester=false`) &&
+        second.user.includes('text="@椰椰 我给你取名叫笨笨"'),
       'the second member lost the earlier turn of the conversation',
     )
     assert(

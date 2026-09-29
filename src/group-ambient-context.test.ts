@@ -28,7 +28,6 @@ import { buildSystemPrompt, ChatService } from './chat.js'
 import {
   AMBIENT_SPEAKER_PREFIX,
   ASSISTANT_LABEL,
-  CURRENT_REQUESTER_LABEL,
   DEFAULT_AMBIENT_MAX_ENTRIES,
   DEFAULT_AMBIENT_TTL_MS,
   GroupAmbientContext,
@@ -467,11 +466,15 @@ async function caseEightCurrentRequesterLabelAndNoRawIdentity(): Promise<void> {
     const prompt = harness.provider.calls[0].user
     const section = ambientSection(prompt)
     assert(
-      section.includes(`${CURRENT_REQUESTER_LABEL}：earlier from C`),
-      'the current requester was not rendered as CURRENT_REQUESTER',
+      /speakerToken=MEMBER_\d+ isCurrentRequester=true origin=GROUP_AMBIENT speakerType=MEMBER displayName=null\n\s*text="earlier from C"/u.test(section),
+      'the current requester ambient line was not linked to the current speaker token',
     )
     assert(
-      section.includes(`${AMBIENT_SPEAKER_PREFIX}1：earlier from A`),
+      section.includes(`speakerToken=${AMBIENT_SPEAKER_PREFIX}1 isCurrentRequester=false origin=GROUP_AMBIENT`),
+      'another member was not rendered with an ambient speaker token',
+    )
+    assert(
+      section.includes('text="earlier from A"'),
       'another member was not rendered with an ambient speaker label',
     )
 
