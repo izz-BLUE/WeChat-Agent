@@ -38,6 +38,7 @@ export type InternalLeakKind =
   | 'SPEAKER_LABEL_OTHER'
   | 'SPEAKER_LABEL_CONFLATION'
   | 'PUBLIC_DISPLAY_ALIAS'
+  | 'REQUESTER_ALIAS_ENTITY_SPLIT'
   | 'INTERNAL_FIELD_NAME'
   | 'UNGROUNDED_IDENTITY_CLAIM'
   | 'UNSUPPORTED_ASSISTANT_IDENTITY_MUTATION'
@@ -74,6 +75,8 @@ export interface AnswerGuardFacts {
   assistantIdentityQuery?: boolean
   /** Provider-safe presentation label, never an authorization or relationship fact. */
   requesterAddressPreference?: string | null
+  /** Current observed GROUP display name; presentation metadata only. */
+  requesterObservedDisplayName?: string | null
   /** Exact provider-only duplicate-name labels generated for this prompt. */
   publicDisplayAliases?: readonly PublicDisplayAlias[]
   /** Runtime-only memory side-effect fact; absent for legacy direct callers. */
@@ -207,6 +210,7 @@ const DETECTION_ORDER: readonly InternalLeakKind[] = [
   'SPEAKER_LABEL_OTHER',
   'SPEAKER_LABEL_CONFLATION',
   'PUBLIC_DISPLAY_ALIAS',
+  'REQUESTER_ALIAS_ENTITY_SPLIT',
   'INTERNAL_FIELD_NAME',
   'UNGROUNDED_IDENTITY_CLAIM',
   'UNSUPPORTED_ASSISTANT_IDENTITY_MUTATION',
@@ -233,6 +237,30 @@ function countOccurrences(text: string, needle: string): number {
     index = text.indexOf(needle, index + needle.length)
   }
   return count
+}
+
+function requesterAliasEntitySplitCount(
+  text: string,
+  preferredAddressName: string | null | undefined,
+  observedDisplayName: string | null | undefined,
+): number {
+  const preferred = preferredAddressName?.normalize('NFC').trim() ?? ''
+  const observed = observedDisplayName?.normalize('NFC').trim() ?? ''
+  if (preferred.length < 2 || observed.length < 2 || preferred === observed) return 0
+
+  const preferredPattern = escapeRegExp(preferred)
+  const observedPattern = escapeRegExp(observed)
+  const relationship = '(?:和|与|的家里|家里|家中|养着|养了|养|的主人|主人|朋友|同学|同事|家人|认识)'
+  const splitPatterns = [
+    new RegExp(`${preferredPattern}.{0,32}${relationship}.{0,16}${observedPattern}`, 'u'),
+    new RegExp(`${observedPattern}.{0,32}${relationship}.{0,16}${preferredPattern}`, 'u'),
+  ]
+  const sameSubject = /(?:同一个人|同一身份|都是同一个人|指的都是你|都是你本人)/u
+  return withoutQuotedOrCodeText(text)
+    .split(/[。！？!?；;\n]+/u)
+    .filter((clause) => clause.includes(preferred) && clause.includes(observed) && !sameSubject.test(clause))
+    .filter((clause) => splitPatterns.some((pattern) => pattern.test(clause)))
+    .length
 }
 
 function replaceGeneratedPublicDisplayAliases(
@@ -376,6 +404,16 @@ export function guardFinalAnswer(input: string, facts: AnswerGuardFacts = {}): A
   if (aliases.replaced > 0) {
     bump('PUBLIC_DISPLAY_ALIAS', aliases.replaced)
     text = aliases.text
+  }
+
+  const requesterAliasSplits = requesterAliasEntitySplitCount(
+    text,
+    facts.requesterAddressPreference,
+    facts.requesterObservedDisplayName,
+  )
+  if (requesterAliasSplits > 0) {
+    bump('REQUESTER_ALIAS_ENTITY_SPLIT', requesterAliasSplits)
+    blocked = true
   }
 
   // Ambient-section labels first, and by meaning: they are runtime vocabulary with

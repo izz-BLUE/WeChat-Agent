@@ -289,7 +289,8 @@ async function testCurrentSpeakerIsDescribedNotLabelled(): Promise<void> {
     assert(isInternalSpeakerLabel(currentLabel), `the label is not an internal pseudonym: ${currentLabel}`)
     assert(firstLabel === currentLabel, 'the same requester changed label between turns')
     assert(
-      second.user.includes(`${currentLabel}：@椰椰 我给你取名叫笨笨`),
+      second.user.includes(`speakerToken=${currentLabel} isCurrentRequester=true`) &&
+        second.user.includes('text="@椰椰 我给你取名叫笨笨"'),
       'the prompt lost the turn where the requester named the bot',
     )
 
@@ -337,7 +338,8 @@ async function testAnotherMemberIsNeverTheCurrentSpeaker(): Promise<void> {
     assert(otherLabel.length > 0 && currentLabel.length > 0, 'the prompt declared no speaker labels')
     assert(otherLabel !== currentLabel, 'two members share one speaker label')
     assert(
-      second.user.includes(`${otherLabel}：@椰椰 我给你取名叫笨笨`),
+      second.user.includes(`speakerToken=${otherLabel} isCurrentRequester=false`) &&
+        second.user.includes('text="@椰椰 我给你取名叫笨笨"'),
       'the second member lost the earlier turn of the conversation',
     )
     assert(
@@ -531,6 +533,21 @@ async function testInternalLabelIsNeverSentVerbatim(): Promise<void> {
   assert(ordinary.outcome === 'CLEAN' && ordinary.text === '你好，我是椰椰。', 'ordinary text was altered')
   const empty = guardFinalAnswer('')
   assert(empty.outcome === 'BLOCKED' && empty.text === '', 'an empty draft was reported as sendable')
+
+  const requesterAliases = {
+    requesterAddressPreference: '咪宝',
+    requesterObservedDisplayName: '小耳朵',
+  }
+  const splitRequester = guardFinalAnswer('咪宝——家里养着小耳朵那茬的。', requesterAliases)
+  assert(splitRequester.outcome === 'BLOCKED' && splitRequester.text === '', 'the requester preferred address and observed name were rendered as two people')
+  assert(
+    splitRequester.detections.some((entry) => entry.kind === 'REQUESTER_ALIAS_ENTITY_SPLIT'),
+    'the requester alias entity split was not diagnosed',
+  )
+  const sameRequester = guardFinalAnswer('你是小耳朵呀，之前还让我叫你咪宝。', requesterAliases)
+  assert(sameRequester.outcome === 'CLEAN', 'a correct same-requester alias explanation was blocked')
+  const preferredGreeting = guardFinalAnswer('咪宝早上好。', requesterAliases)
+  assert(preferredGreeting.outcome === 'CLEAN', 'using the preferred address was blocked')
 }
 
 /** The FINAL_ANSWER boundary keeps working underneath the new guard. */

@@ -1124,7 +1124,7 @@ async function main(): Promise<void> {
     }
   })
 
-  await test('grounding repair prompt is limited to question, time, bounded evidence, and draft', async () => {
+  await test('grounding repair keeps speaker attribution without memory or raw identity', async () => {
     const final = scriptedFinalChat(['原始搜索事实', '可靠结论[S1]'])
     const context: GroupMessage[] = [{
       senderId: 'recent-sender-secret',
@@ -1192,11 +1192,16 @@ async function main(): Promise<void> {
       check(repairUser.includes('[S1]') && repairUser.includes('PublishedAt: 2026-09-11') && repairUser.includes('Title: bounded title') && repairUser.includes('Snippet: 来源摘要'), 'repair prompt omitted bounded search evidence')
       check(repairUser.includes('[Runtime Time: TRUSTED_RUNTIME_FACT]') && repairUser.includes('CURRENT_LOCAL_DATE=2026-09-11'), 'repair prompt omitted runtime time')
       check(repairUser.includes('[Current Final Answer: UNTRUSTED_DRAFT]\n原始搜索事实'), 'repair prompt omitted untrusted current draft')
-      for (const forbidden of ['personal-memory-secret', 'group-memory-secret', 'ambient-context-secret', 'recent-context-secret', 'MEMBER_1', 'CURRENT_REQUESTER', REQUESTER_ID, CONVERSATION_ID, 'current-sender-secret', 'target-secret', 'https://example.com/bounded']) {
+      check(repairUser.includes('[Group Speaker Attribution Context: UNTRUSTED_CONVERSATION_DATA]'), 'repair prompt omitted the speaker-attributed context')
+      check(repairUser.includes('speakerToken=MEMBER_1 isCurrentRequester=true'), 'repair prompt omitted current-requester speaker ownership')
+      check(repairUser.includes('text="recent-context-secret"'), 'repair prompt omitted requester recent context')
+      check(repairUser.includes('speakerToken=AMBIENT_SPEAKER_1 isCurrentRequester=false'), 'repair prompt omitted ambient speaker ownership')
+      check(repairUser.includes('text="ambient-context-secret"'), 'repair prompt omitted attributed ambient content')
+      for (const forbidden of ['personal-memory-secret', 'group-memory-secret', 'CURRENT_REQUESTER', REQUESTER_ID, CONVERSATION_ID, 'current-sender-secret', 'target-secret', 'https://example.com/bounded']) {
         check(!repairUser.includes(forbidden), `repair prompt leaked excluded value: ${forbidden}`)
       }
       check(!repairUser.includes('CurrentSpeakerLabel') && !repairUser.includes('[Runtime Facts]') && !repairUser.includes('Group Conversation Style'), 'repair prompt leaked runtime/context sections')
-      check(repairSystem.includes('Only Web Search Results may justify a [Sx]') && repairSystem.includes('Memory / conversation context are intentionally unavailable'), 'repair system evidence-only boundary is missing')
+      check(repairSystem.includes('Only Web Search Results may justify a [Sx]') && repairSystem.includes('Group Speaker Attribution Context only identifies'), 'repair system attribution-only evidence boundary is missing')
       check(!answer.includes('来源：') && !answer.includes('https://example.com/bounded') && !/\[S\d+\]/u.test(answer), 'repair boundary changed final grounding presentation')
     } finally {
       final.restore()

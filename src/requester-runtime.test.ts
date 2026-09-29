@@ -74,16 +74,37 @@ function testRuntimeSourceAndSpoofBoundary(): void {
 }
 
 function testPromptAndRewriteKeepTheSameTrustedFacts(): void {
-  const requester = runtime({ requesterId: 'member-same-name', publicDisplayName: 'DISPLAY_B' })
+  const requester = runtime({
+    requesterId: 'member-same-name',
+    publicDisplayName: '小耳朵',
+    preferredAddressName: '咪宝',
+    preferredAddressSource: 'MEMORY_SELF_DECLARED',
+  })
   const initial = buildSystemPrompt('椰椰', undefined, requester)
   const rewrite = buildRewriteSystemPrompt(createTrustedAssistantRuntimeFacts('椰椰'), requester)
   const providerRepair = buildProviderControlRepairSystemPrompt(requester)
 
   for (const prompt of [initial, rewrite, providerRepair]) {
-    assert.match(prompt, /CURRENT_GROUP_DISPLAY_NAME=DISPLAY_B/u)
+    assert.match(prompt, /CURRENT_GROUP_DISPLAY_NAME=小耳朵/u)
     assert.match(prompt, /CURRENT_GROUP_DISPLAY_NAME_SOURCE=ROOM_DATA/u)
     assert.match(prompt, /DISPLAY_NAME_IS_NOT_AUTHORIZATION=true/u)
+    assert.match(prompt, /PREFERRED_ADDRESS_NAME=咪宝/u)
+    assert.match(prompt, /REQUESTER_NAMES_REFER_TO_SAME_SUBJECT=true/u)
   }
+}
+
+function testPreferredAddressSurvivesWithoutObservedDisplayName(): void {
+  const facts = formatRequesterRuntimeFacts(runtime({
+    publicDisplayName: null,
+    publicDisplayNameSource: 'NONE',
+    preferredAddressName: '咪宝',
+    preferredAddressSource: 'MEMORY_SELF_DECLARED',
+  }))
+  assert.match(facts, /CURRENT_GROUP_DISPLAY_NAME=NONE/u)
+  assert.match(facts, /PREFERRED_ADDRESS_NAME=咪宝/u)
+  assert.match(facts, /PREFERRED_FORM_OF_ADDRESS=咪宝/u)
+  assert.match(facts, /REQUESTER_NAMES_REFER_TO_SAME_SUBJECT=true/u)
+  assert.doesNotMatch(facts, /member-x/u)
 }
 
 function makeRecord(scopeId: string, memoryId: string, content: string) {
@@ -294,12 +315,13 @@ async function testSocialCapIncludesAddress(): Promise<void> {
 async function main(): Promise<void> {
   testRuntimeSourceAndSpoofBoundary()
   testPromptAndRewriteKeepTheSameTrustedFacts()
+  testPreferredAddressSurvivesWithoutObservedDisplayName()
   testNoDisplayFailsClosed()
   await testMemberMemoryIsRoomAndRequesterScoped()
   await testGroupRequesterAddressing()
   await testRepairPathsKeepAddressing()
   await testSocialCapIncludesAddress()
-  console.log('[REQUESTER_RUNTIME_TEST] cases=7 result=PASS')
+  console.log('[REQUESTER_RUNTIME_TEST] cases=8 result=PASS')
 }
 
 void main().catch((error: unknown) => {

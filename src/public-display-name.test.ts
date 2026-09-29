@@ -105,7 +105,7 @@ function promptRequest(publicDisplayName: string | null = null) {
     mention: 'MENTIONED' as const,
     requesterRole: 'MEMBER' as const,
     ownerConfigured: false,
-    currentSpeakerLabel: 'AMBIENT_SPEAKER_1',
+    currentSpeakerLabel: 'MEMBER_1',
     ambient: [{ label: 'AMBIENT_SPEAKER_1', publicDisplayName, text: '前文', messageId: 'a1' }],
     item,
   }
@@ -115,12 +115,14 @@ function testPromptUsesPublicName(): void {
   const { item, ...context } = promptRequest('Liya')
   const prompt = buildUserPrompt([], {
     senderId: item.senderId,
-    senderName: 'AMBIENT_SPEAKER_1',
+    senderName: 'MEMBER_1',
     publicDisplayName: item.publicDisplayName,
     text: 'hello',
     timestamp: item.timestamp,
   }, context)
-  assert.match(prompt, /Liya：hello/u)
+  assert.match(prompt, /speakerToken=AMBIENT_SPEAKER_1 isCurrentRequester=false/u)
+  assert.match(prompt, /observedDisplayName="Liya"/u)
+  assert.match(prompt, /text="hello"/u)
   assert.match(buildSystemPrompt('椰椰'), /公开显示名称/u)
 }
 
@@ -131,7 +133,7 @@ function testDuplicateNamesGetStableNeutralMarkers(): void {
     { senderId: 'b', senderName: 'AMBIENT_SPEAKER_2', publicDisplayName: 'Liya', text: 'b', timestamp: 2 },
   ], {
     senderId: item.senderId,
-    senderName: 'AMBIENT_SPEAKER_1',
+    senderName: 'MEMBER_1',
     publicDisplayName: 'Liya',
     text: 'hello',
     timestamp: item.timestamp,
@@ -144,7 +146,7 @@ function testPromptFallbackRemainsPseudonymous(): void {
   const { item, ...context } = promptRequest(null)
   const prompt = buildUserPrompt([], {
     senderId: item.senderId,
-    senderName: 'AMBIENT_SPEAKER_1',
+    senderName: 'MEMBER_1',
     publicDisplayName: null,
     text: 'hello',
     timestamp: item.timestamp,

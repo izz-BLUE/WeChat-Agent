@@ -1,11 +1,18 @@
 import { strict as assert } from 'node:assert'
-import { buildUserPrompt, type ChatRequestContext } from './chat.js'
+import {
+  buildProviderControlRepairSystemPrompt,
+  buildRewriteSystemPrompt,
+  buildSystemPrompt,
+  buildUserPrompt,
+  type ChatRequestContext,
+} from './chat.js'
 import type { GroupMessage } from './context.js'
 import { GroupAmbientContext } from './group-ambient-context.js'
 import { GroupConversationContextAssembler } from './group-conversation-context.js'
 import { runRawPassiveContextPipeline } from './agent-adapter.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
 import { RequesterLocalContext } from './requester-local-context.js'
+import { createTrustedAssistantRuntimeFacts } from './assistant-identity.js'
 import type { ChatService } from './chat.js'
 import type { RawHookMessage } from './message-contract.js'
 
@@ -35,8 +42,9 @@ function message(
   text: string,
   timestamp = NOW,
   senderName = senderId,
+  publicDisplayName: string | null = null,
 ): GroupMessage {
-  return { messageId, senderId, senderName, text, timestamp }
+  return { messageId, senderId, senderName, publicDisplayName, text, timestamp }
 }
 
 function baseRequest(overrides: Partial<ChatRequestContext> = {}): ChatRequestContext {
@@ -207,9 +215,76 @@ async function main(): Promise<void> {
     assert(prompt.includes('[REQUESTER_LOCAL_CONTEXT]'))
     assert(prompt.includes('[GROUP_RECENT_CONTEXT]'))
     assert(prompt.includes('[GROUP_TOPIC_CONTEXT]'))
+    assert(prompt.includes('[Current Requester]'))
+    assert(prompt.includes('[Current Requester Recent Context]'))
+    assert(prompt.includes('speakerToken=MEMBER_1 isCurrentRequester=true'))
     assert.equal(prompt.split('当前问题').length - 1, 1)
     assert(prompt.includes('请求者前文'))
     assert(prompt.includes('其他成员公开话'))
+  })
+
+  await check('speaker tokens keep first person facts with their requester while shared ambient remains visible', () => {
+    const s = stores()
+    appendBoth(s, GROUP_A, REQUESTER_A, message('a-london', REQUESTER_A, '我在伦敦', NOW, 'MEMBER_1', '小耳朵'))
+    appendBoth(s, GROUP_A, REQUESTER_B, message('b-mars', REQUESTER_B, '我在火星', NOW + 1, 'MEMBER_2', '梨子'))
+    appendBoth(s, GROUP_A, REQUESTER_A, message('a-time', REQUESTER_A, '伦敦现在七点', NOW + 2, 'MEMBER_1', '小耳朵'))
+    const current = message('b-current', REQUESTER_B, '我在哪', NOW + 3, 'MEMBER_2', '梨子')
+    const mixed = assemble(s, GROUP_A, REQUESTER_B, current, 'MEMBER_2')
+    const prompt = buildUserPrompt([], current, baseRequest({
+      currentSpeakerLabel: 'MEMBER_2',
+      groupConversationContext: mixed,
+      ambient: mixed.recentGroupAmbient,
+    }))
+
+    assert(prompt.includes('speakerToken=AMBIENT_SPEAKER_1 isCurrentRequester=false'))
+    assert(prompt.includes('speakerToken=MEMBER_2 isCurrentRequester=true'))
+    assert(prompt.includes('text="我在伦敦"'))
+    assert(prompt.includes('text="我在火星"'))
+    assert(prompt.includes('text="伦敦现在七点"'))
+    assert(prompt.includes('speakerToken=MEMBER_2 isCurrentRequester=true text="我在哪"'))
+
+    const rewriteRules = buildRewriteSystemPrompt(createTrustedAssistantRuntimeFacts('椰椰'))
+    const providerRepairRules = buildProviderControlRepairSystemPrompt()
+    assert(rewriteRules.includes('[Group Context Speaker Attribution]'))
+    assert(providerRepairRules.includes('[Group Context Speaker Attribution]'))
+    assert(buildSystemPrompt('椰椰').includes('[Group Context Speaker Attribution]'))
+  })
+
+  await check('same public display names do not merge distinct requester tokens', () => {
+    const s = stores()
+    appendBoth(s, GROUP_A, REQUESTER_A, message('same-a', REQUESTER_A, '我不吃香菜', NOW, 'MEMBER_1', '小耳朵'))
+    appendBoth(s, GROUP_A, REQUESTER_B, message('same-b', REQUESTER_B, '我今天上班', NOW + 1, 'MEMBER_2', '小耳朵'))
+    const current = message('same-current', REQUESTER_B, '推荐我吃什么', NOW + 2, 'MEMBER_2', '小耳朵')
+    const mixed = assemble(s, GROUP_A, REQUESTER_B, current, 'MEMBER_2')
+    const prompt = buildUserPrompt([], current, baseRequest({
+      currentSpeakerLabel: 'MEMBER_2',
+      groupConversationContext: mixed,
+      ambient: mixed.recentGroupAmbient,
+    }))
+    assert(prompt.includes('speakerToken=AMBIENT_SPEAKER_1 isCurrentRequester=false'))
+    assert(prompt.includes('speakerToken=MEMBER_2 isCurrentRequester=true'))
+    assert(prompt.includes('text="我不吃香菜"'))
+    assert(prompt.includes('text="我今天上班"'))
+    assert(!prompt.includes(REQUESTER_A))
+    assert(!prompt.includes(REQUESTER_B))
+  })
+
+  await check('missing display names keep requester identity and attribution tokens', () => {
+    const s = stores()
+    appendBoth(s, GROUP_A, REQUESTER_A, message('nameless-a', REQUESTER_A, '我今天请假', NOW, 'MEMBER_1'))
+    appendBoth(s, GROUP_A, REQUESTER_B, message('nameless-b', REQUESTER_B, '我今天上班', NOW + 1, 'MEMBER_2'))
+    const current = message('nameless-current', REQUESTER_B, '我现在干嘛呢', NOW + 2, 'MEMBER_2')
+    const mixed = assemble(s, GROUP_A, REQUESTER_B, current, 'MEMBER_2')
+    const prompt = buildUserPrompt([], current, baseRequest({
+      currentSpeakerLabel: 'MEMBER_2',
+      groupConversationContext: mixed,
+      ambient: mixed.recentGroupAmbient,
+    }))
+    assert(prompt.includes('observedDisplayName=null'))
+    assert(prompt.includes('speakerToken=AMBIENT_SPEAKER_1 isCurrentRequester=false'))
+    assert(prompt.includes('speakerToken=MEMBER_2 isCurrentRequester=true'))
+    assert(prompt.includes('text="我今天请假"'))
+    assert(prompt.includes('text="我今天上班"'))
   })
 
   await check('ambient identity or preference text is not requester-local', () => {
@@ -254,6 +329,88 @@ async function main(): Promise<void> {
     assert.equal(calls, 0)
     assert.equal(local.count(GROUP_A, REQUESTER_A), 1)
     assert.equal(ambient.count(GROUP_A), 1)
+  })
+
+  await check('group context render diagnostics are token-only and fail closed on missing speaker attribution', async () => {
+    const ambient = new GroupAmbientContext({ now: () => NOW })
+    const local = new RequesterLocalContext({ now: () => NOW })
+    let providerCalls = 0
+    const chat = { reply: async () => { providerCalls += 1; return '回复' } } as unknown as ChatService
+    const agent = new ProductionChatAgent(chat, { ambientContext: ambient, requesterLocalContext: local })
+    agent.observePassiveContext({
+      conversationKey: `group:${GROUP_A}`,
+      messageId: 'diag-a',
+      conversationType: 'GROUP',
+      conversationId: GROUP_A,
+      senderId: REQUESTER_A,
+      requesterId: REQUESTER_A,
+      publicDisplayName: '小耳朵',
+      text: '我在伦敦',
+      timestamp: NOW,
+    })
+    agent.observePassiveContext({
+      conversationKey: `group:${GROUP_A}`,
+      messageId: 'diag-b',
+      conversationType: 'GROUP',
+      conversationId: GROUP_A,
+      senderId: REQUESTER_B,
+      requesterId: REQUESTER_B,
+      publicDisplayName: '梨子',
+      text: '我在火星',
+      timestamp: NOW + 1,
+    })
+
+    const logs: string[] = []
+    const originalLog = console.log
+    console.log = (...values: unknown[]): void => { logs.push(values.map(String).join(' ')) }
+    try {
+      await agent.complete(activeRequest('diag-current', REQUESTER_B, GROUP_A))
+    } finally {
+      console.log = originalLog
+    }
+
+    const diagnostic = logs.find((line) => line.includes('[GROUP_CONTEXT_RENDER]')) ?? ''
+    assert(diagnostic.includes('currentRequesterToken='))
+    assert(diagnostic.includes('currentRequesterRecentCount=1'))
+    assert(diagnostic.includes('ambientCount=2'))
+    assert(diagnostic.includes('distinctSpeakerCount=2'))
+    assert(diagnostic.includes('speakerAttributionComplete=true result=PASS'))
+    assert(!diagnostic.includes(REQUESTER_A) && !diagnostic.includes(REQUESTER_B))
+    assert.equal(providerCalls, 1)
+
+    const brokenAmbient = new GroupAmbientContext({ now: () => NOW })
+    brokenAmbient.select = (() => ({
+      lines: [{ label: '', text: 'unattributed line' }],
+      availableCount: 1,
+      selectedCount: 1,
+      expiredDropped: 0,
+      crossContextDropped: 0,
+      currentEventDropped: 0,
+      compactedDropped: 0,
+      highSelected: 0,
+      normalSelected: 1,
+      lowSelected: 0,
+      adjacencyAdded: 0,
+      duplicateDropped: 0,
+    })) as GroupAmbientContext['select']
+    let blockedProviderCalls = 0
+    const blockedChat = { reply: async () => { blockedProviderCalls += 1; return '不应生成' } } as unknown as ChatService
+    const blockedAgent = new ProductionChatAgent(blockedChat, { ambientContext: brokenAmbient })
+    const blockedLogs: string[] = []
+    const restoreLog = console.log
+    console.log = (...values: unknown[]): void => { blockedLogs.push(values.map(String).join(' ')) }
+    let blockedAnswer = ''
+    try {
+      blockedAnswer = await blockedAgent.complete(activeRequest('diag-blocked', REQUESTER_B, GROUP_A))
+    } finally {
+      console.log = restoreLog
+    }
+    const blockedDiagnostic = blockedLogs.find((line) => line.includes('[GROUP_CONTEXT_RENDER]')) ?? ''
+    assert.equal(blockedAnswer, '')
+    assert.equal(blockedProviderCalls, 0)
+    assert(blockedDiagnostic.includes('speakerAttributionComplete=false result=FAIL_CLOSED'))
+    assert(!blockedDiagnostic.includes('unattributed line'))
+    assert(!blockedDiagnostic.includes(REQUESTER_B))
   })
 
   await check('successful SENT ACK adds assistant only to target requester local', async () => {

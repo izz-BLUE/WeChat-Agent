@@ -112,7 +112,8 @@ function testReactionAndExplicitQuestionStayWithTheFinalLlm(): void {
       ...BASE_REQUEST,
       conversationDynamics: profile('MULTI_PARTY', 'HIGH'),
     })
-    assertIncludes(prompt, `当前提问：\nMEMBER_2：${text}`, `reaction ${text} was not passed to the final prompt`)
+    assertIncludes(prompt, '[CURRENT_REQUEST]', `reaction ${text} lost the current-request boundary`)
+    assertIncludes(prompt, `speakerToken=MEMBER_2 isCurrentRequester=true text=${JSON.stringify(text)}`, `reaction ${text} was not passed to the final prompt`)
     assertIncludes(prompt, 'GROUP_REPLY_PRESSURE=HIGH', `reaction ${text} lost reply pressure`)
   }
 

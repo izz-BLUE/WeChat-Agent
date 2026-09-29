@@ -84,7 +84,7 @@ async function feedThree(
       requesterId,
       requesterRole,
       speakerLabel: requesterRole === 'OWNER' ? 'OWNER' : 'MEMBER_1',
-      text: `记住我的回答偏好 ${index}`,
+      text: index === 0 ? '以后叫我老王' : `记住我的回答偏好 ${index}`,
       timestamp: 1_757_000_000_000 + index,
       chatTriggered: true,
     })

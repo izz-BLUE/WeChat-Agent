@@ -73,6 +73,54 @@ export function parseSelfAddressPreference(text: string): SelfAddressPreferenceP
   return { outcome: 'MATCH', nickname }
 }
 
+/**
+ * Reads a stored requester-scoped address preference into its canonical value.
+ * New records contain only the nickname; older records may contain one of the
+ * narrow self-address sentences. Ambiguous prose is deliberately not bound.
+ */
+export function normalizeStoredSelfAddressPreference(content: string): string | null {
+  const canonical = content.normalize('NFC').trim().replace(/[。！？!?]+$/u, '').trim()
+  if (canonical.length === 0) return null
+
+  const parsed = parseSelfAddressPreference(canonical)
+  if (parsed.outcome === 'MATCH') return parsed.nickname
+  if (parsed.outcome === 'REJECT') return null
+
+  const legacyPatterns: readonly RegExp[] = [
+    /^(?:我)?(?:的)?昵称(?:是|叫|为)?(?<nickname>[\s\S]+)$/u,
+    /^(?:记住)?我叫(?<nickname>[\s\S]+)$/u,
+    /^(?:我)?喜欢(?:被)?(?:(?:叫|喊|称呼)我|(?:叫|喊|称呼))(?<nickname>[\s\S]+)$/u,
+  ]
+  for (const pattern of legacyPatterns) {
+    const match = pattern.exec(canonical)
+    if (match === null) continue
+    const nickname = (match.groups?.nickname ?? '').replace(/[。！？!?]+$/u, '').trim()
+    return isSafeStoredNickname(nickname) ? nickname : null
+  }
+
+  // These markers make a bare value look like a third-party claim or ordinary
+  // sentence. Keep the record for compatibility, but do not bind it as an alias.
+  if (/(?:其实|朋友|同学|同事|家人|家里|叫|喊|称呼)/u.test(canonical)) return null
+  return isSafeStoredNickname(canonical) ? canonical : null
+}
+
+/** Explicit self-name evidence for an automatic ADDRESS_PREFERENCE candidate. */
+export function isExplicitSelfAddressEvidence(text: string): boolean {
+  const parsed = parseSelfAddressPreference(text)
+  if (parsed.outcome === 'MATCH') return true
+  if (parsed.outcome === 'REJECT') return false
+  const canonical = text.normalize('NFC').trim().replace(/[。！？!?]+$/u, '').trim()
+  const match = /^(?:记住)?我叫(?<nickname>[\s\S]+)$/u.exec(canonical)
+  const nickname = (match?.groups?.nickname ?? '').trim()
+  return match !== null && isSafeStoredNickname(nickname)
+}
+
+function isSafeStoredNickname(nickname: string): boolean {
+  return !/(?:和|与)/u.test(nickname) &&
+    validateNicknameStructure(nickname) === null &&
+    AddressPreferenceSafetyPolicy.evaluate(nickname).safe
+}
+
 function validateNicknameStructure(nickname: string): 'INVALID_NICKNAME' | null {
   const codePointCount = Array.from(nickname).length
   if (codePointCount < 1 || codePointCount > 16) {
