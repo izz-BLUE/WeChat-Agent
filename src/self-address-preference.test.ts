@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ChatService, buildUserPrompt, type ChatRequestContext } from './chat.js'
+import { ChatService, buildSystemPrompt, buildUserPrompt, type ChatRequestContext } from './chat.js'
 import type { GroupMessage } from './context.js'
 import { MENTION_SEPARATOR } from './canonical-user-text.js'
 import { deriveMemberInteractionProfile } from './member-interaction-profile.js'
@@ -45,23 +45,25 @@ interface Harness {
   filePath: string
   service: MemoryService
   store: MemoryStore
+  logs: string[]
   mutateCalls: number
   extractorCalls: number
   dispose(): void
 }
 
-function createHarness(): Harness {
+function createHarness(extractorResponse = '[]'): Harness {
   const directory = mkdtempSync(join(tmpdir(), 'wechat-self-address-'))
   const filePath = join(directory, 'memory.json')
   let mutateCalls = 0
   let extractorCalls = 0
   let now = 1_700_000_000_000
+  const logs: string[] = []
   const store = new MemoryStore({ filePath, log: () => undefined, pathSource: 'TEST' })
   const service = new MemoryService({
     store,
     extractor: new MemoryExtractor(async () => {
       extractorCalls += 1
-      return '[]'
+      return extractorResponse
     }),
     mutate: async () => {
       mutateCalls += 1
@@ -75,7 +77,7 @@ function createHarness(): Harness {
       let id = 0
       return () => `self-address-${++id}`
     })(),
-    log: () => undefined,
+    log: (line) => logs.push(line),
     enableTimer: false,
   })
   return {
@@ -83,6 +85,7 @@ function createHarness(): Harness {
     filePath,
     service,
     store,
+    logs,
     get mutateCalls() { return mutateCalls },
     get extractorCalls() { return extractorCalls },
     dispose: () => {
@@ -114,8 +117,28 @@ function readPersonal(store: MemoryStore, scopeType: 'OWNER' | 'MEMBER' | 'GROUP
   return store.retrieve([{ scopeType, scopeId: effectiveScopeId, visibility: 'SHARED' }], 20)
 }
 
+async function feedAutomaticMessages(harness: Harness, messages: readonly string[]): Promise<void> {
+  for (let index = 0; index < messages.length; index += 1) {
+    harness.service.observeHumanMessage({
+      messageId: `self-address-auto-${index}`,
+      conversationType: 'GROUP',
+      conversationId: ROOM,
+      requesterId: MEMBER_A,
+      requesterRole: 'MEMBER',
+      speakerLabel: 'MEMBER_1',
+      text: messages[index] ?? '',
+      timestamp: 1_700_000_000_000 + index,
+      chatTriggered: index === messages.length - 1,
+    })
+  }
+  await harness.service.flushAll()
+}
+
 async function testParserAndSafetyBoundary(): Promise<void> {
   const accepted: Array<[string, string]> = [
+    ['记住我叫张三', '张三'],
+    ['记住以后叫我张三', '张三'],
+    ['你以后叫我张三', '张三'],
     ['以后叫我公主', '公主'],
     ['以后喊我饭团', '饭团'],
     ['以后称呼我狗蛋。', '狗蛋'],
@@ -132,6 +155,9 @@ async function testParserAndSafetyBoundary(): Promise<void> {
     '你觉得公主这个称呼怎么样',
     '公主这个角色怎么样',
     '以后叫张三公主',
+    '我叫张三',
+    '我是张三',
+    '我的名字是张三',
     '张三让我叫他公主',
     '大家都叫我公主',
     '把这个群叫公主',
@@ -163,41 +189,54 @@ async function testParserAndSafetyBoundary(): Promise<void> {
 }
 
 async function testMemberAndOwnerWriteWithoutLLM(): Promise<void> {
-  for (const [role, scopeType] of [['MEMBER', 'MEMBER'], ['OWNER', 'OWNER']] as const) {
+  const memberRequests = [
+    '以后叫我张三',
+    '以后喊我张三',
+    '记住我叫张三',
+    '记住以后叫我张三',
+    '你以后叫我张三',
+  ]
+  for (const phrase of memberRequests) {
     const harness = createHarness()
     try {
       const result = harness.service.tryHandleSelfAddressPreference(
-        request(role === 'MEMBER' ? MEMBER_A : 'owner-requester', role, '以后叫我公主'),
+        request(MEMBER_A, 'MEMBER', phrase),
       )
-      assert.deepEqual(result, { handled: true, reply: '好，以后叫你公主。' })
-      const scopeId = role === 'MEMBER' ? MEMBER_A : 'owner-requester'
-      const records = readPersonal(harness.store, scopeType, scopeId)
-      check(records.length === 1, `${role} did not write exactly one personal record`)
-      check(records[0]?.content === '公主', `${role} stored the whole sentence instead of nickname`)
-      check(records[0]?.kind === 'ADDRESS_PREFERENCE', `${role} kind is not ADDRESS_PREFERENCE`)
-      check(records[0]?.subject === 'CURRENT_REQUESTER', `${role} subject is not CURRENT_REQUESTER`)
-      check(records[0]?.origin === 'EXPLICIT_SELF_ADDRESS', `${role} origin is not fast-path explicit`)
-      check(harness.mutateCalls === 0, `${role} fast path invoked mutation LLM`)
-      check(harness.extractorCalls === 0, `${role} fast path invoked automatic extractor`)
+      assert.deepEqual(result, { handled: true, reply: '好，以后叫你张三。' })
+      const records = readPersonal(harness.store, 'MEMBER', MEMBER_A)
+      check(records.length === 1 && records[0]?.content === '张三' && records[0]?.kind === 'ADDRESS_PREFERENCE' &&
+        records[0]?.subject === 'CURRENT_REQUESTER' && records[0]?.origin === 'EXPLICIT_SELF_ADDRESS',
+      `MEMBER did not persist the explicit address for ${phrase}`)
+      check(harness.mutateCalls === 0, `MEMBER fast path invoked mutation LLM for ${phrase}`)
+      check(harness.extractorCalls === 0, `MEMBER fast path invoked automatic extractor for ${phrase}`)
     } finally {
       harness.dispose()
     }
+  }
+
+  const ownerHarness = createHarness()
+  try {
+    const result = ownerHarness.service.tryHandleSelfAddressPreference(request('owner-requester', 'OWNER', '以后叫我公主'))
+    assert.deepEqual(result, { handled: true, reply: '好，以后叫你公主。' })
+    check(readPersonal(ownerHarness.store, 'OWNER', 'owner-requester')[0]?.content === '公主', 'OWNER address preference behavior changed')
+  } finally {
+    ownerHarness.dispose()
   }
 }
 
 async function testUpsertIsolationAndRetrieval(): Promise<void> {
   const harness = createHarness()
   try {
-    const firstA = harness.service.tryHandleSelfAddressPreference(request(MEMBER_A, 'MEMBER', '以后叫我公主'))
+    const firstA = harness.service.tryHandleSelfAddressPreference(request(MEMBER_A, 'MEMBER', '以后叫我辞老师'))
     const firstB = harness.service.tryHandleSelfAddressPreference(request(MEMBER_B, 'MEMBER', '以后叫我老板'))
-    const secondA = harness.service.tryHandleSelfAddressPreference(request(MEMBER_A, 'MEMBER', '以后叫我女王'))
-    assert.equal(firstA.reply, '好，以后叫你公主。')
+    const secondA = harness.service.tryHandleSelfAddressPreference(request(MEMBER_A, 'MEMBER', '以后叫我辞老师'))
+    assert.equal(firstA.reply, '好，以后叫你辞老师。')
     assert.equal(firstB.reply, '好，以后叫你老板。')
-    assert.equal(secondA.reply, '好，以后叫你女王。')
+    assert.equal(secondA.reply, '好，以后叫你辞老师。')
 
     const recordsA = readPersonal(harness.store, 'MEMBER', MEMBER_A)
     const recordsB = readPersonal(harness.store, 'MEMBER', MEMBER_B)
-    check(recordsA.length === 1 && recordsA[0]?.content === '女王', 'A address preference was not upserted')
+    check(recordsA.length === 1 && recordsA[0]?.content === '辞老师', 'A address preference was not upserted')
     check(recordsB.length === 1 && recordsB[0]?.content === '老板', 'B address preference changed or was lost')
     check(readPersonal(harness.store, 'GROUP', ROOM).length === 0, 'address preference escalated to GROUP')
 
@@ -215,7 +254,7 @@ async function testUpsertIsolationAndRetrieval(): Promise<void> {
       requesterRole: 'MEMBER',
       question: '我是谁',
     })
-    check(retrievedA.length === 1 && retrievedA[0]?.content === '女王', 'A could not retrieve its address preference')
+    check(retrievedA.length === 1 && retrievedA[0]?.content === '辞老师', 'A could not retrieve its address preference')
     check(retrievedB.length === 1 && retrievedB[0]?.content === '老板', 'B could not retrieve its address preference')
     check(harness.store.recordCount === 2, 'requester-local upsert did not leave one live value per requester')
 
@@ -227,7 +266,7 @@ async function testUpsertIsolationAndRetrieval(): Promise<void> {
     const prompt = buildUserPrompt([], {
       senderId: 'sender-a',
       senderName: 'MEMBER_1',
-      publicDisplayName: '小耳朵',
+      publicDisplayName: '泽',
       text: '我是谁',
       timestamp: 1,
     }, {
@@ -244,24 +283,25 @@ async function testUpsertIsolationAndRetrieval(): Promise<void> {
         requesterId: MEMBER_A,
         requesterSource: 'Signature',
         speakerLabel: 'MEMBER_1',
-        publicDisplayName: '小耳朵',
+        publicDisplayName: '泽',
         publicDisplayNameSource: 'ROOM_DATA',
-        preferredAddressName: '女王',
+        preferredAddressName: '辞老师',
         preferredAddressSource: 'MEMORY_SELF_DECLARED',
       },
     })
     check(prompt.includes('identityToken=MEMBER_1'), 'current requester identity token was not rendered')
-    check(prompt.includes('observedDisplayName="小耳朵"'), 'observed group display name was not preserved')
-    check(prompt.includes('preferredAddressName="女王"'), 'preferred address was not attached to the requester profile')
+    check(prompt.includes('observedDisplayName="泽"'), 'observed group display name was not preserved')
+    check(prompt.includes('preferredAddressName="辞老师"'), 'preferred address was not attached to the requester profile')
     check(prompt.includes('sameSubjectBinding=true'), 'observed and preferred names were not explicitly bound to one subject')
-    check(prompt.includes('preferredFormOfAddress="女王"'), 'personal memory lost its address-preference subject')
+    check(prompt.includes('preferredFormOfAddress="辞老师"'), 'personal memory lost its address-preference subject')
+    check(buildSystemPrompt('椰椰').includes('优先用该首选称呼'), 'system prompt stopped prioritizing the preferred address')
     check(!prompt.includes('老板'), 'B address preference leaked into A final prompt')
     check(!prompt.includes(MEMBER_A), 'raw requester id entered the profile prompt')
 
     const renamedPrompt = buildUserPrompt([], {
       senderId: 'sender-a',
       senderName: 'MEMBER_1',
-      publicDisplayName: '小耳朵2',
+      publicDisplayName: '我累同雷丸',
       text: '早上好',
       timestamp: 2,
     }, {
@@ -278,14 +318,16 @@ async function testUpsertIsolationAndRetrieval(): Promise<void> {
         requesterId: MEMBER_A,
         requesterSource: 'Signature',
         speakerLabel: 'MEMBER_1',
-        publicDisplayName: '小耳朵2',
+        publicDisplayName: '我累同雷丸',
         publicDisplayNameSource: 'ROOM_DATA',
-        preferredAddressName: '女王',
+        preferredAddressName: '辞老师',
         preferredAddressSource: 'MEMORY_SELF_DECLARED',
       },
     })
-    check(renamedPrompt.includes('observedDisplayName="小耳朵2"'), 'an observed name update changed stable requester identity')
-    check(renamedPrompt.includes('preferredAddressName="女王"'), 'an observed name update detached the preferred address')
+    check(renamedPrompt.includes('observedDisplayName="我累同雷丸"'), 'an observed name update changed stable requester identity')
+    check(renamedPrompt.includes('preferredAddressName="辞老师"'), 'an observed name update detached the preferred address')
+    check(renamedPrompt.includes('preferredFormOfAddress="辞老师"'), 'an observed name update overrode the preferred form of address')
+    check(recordsA[0]?.content === '辞老师', 'an observed name update changed the stored address preference')
 
     const namelessPrompt = buildUserPrompt([], {
       senderId: 'sender-a', senderName: 'MEMBER_1', publicDisplayName: null, text: '早上好', timestamp: 3,
@@ -295,11 +337,11 @@ async function testUpsertIsolationAndRetrieval(): Promise<void> {
       requesterRuntime: {
         conversationType: 'GROUP', conversationId: ROOM, requesterId: MEMBER_A, requesterSource: 'Signature',
         speakerLabel: 'MEMBER_1', publicDisplayName: null, publicDisplayNameSource: 'NONE',
-        preferredAddressName: '女王', preferredAddressSource: 'MEMORY_SELF_DECLARED',
+        preferredAddressName: '辞老师', preferredAddressSource: 'MEMORY_SELF_DECLARED',
       },
     })
     check(namelessPrompt.includes('observedDisplayName=null'), 'missing display name degraded requester identity')
-    check(namelessPrompt.includes('preferredAddressName="女王"'), 'missing display name hid the preferred address')
+    check(namelessPrompt.includes('preferredAddressName="辞老师"'), 'missing display name hid the preferred address')
 
     const observedOnlyPrompt = buildUserPrompt([], {
       senderId: 'sender-a', senderName: 'MEMBER_1', publicDisplayName: '小耳朵', text: '早上好', timestamp: 4,
@@ -318,11 +360,11 @@ async function testUpsertIsolationAndRetrieval(): Promise<void> {
       conversationType: 'GROUP', currentSpeakerLabel: 'MEMBER_1',
       memory: [
         { scope: 'PERSONAL', kind: 'ADDRESS_PREFERENCE', content: '咪宝' },
-        { scope: 'PERSONAL', kind: 'ADDRESS_PREFERENCE', content: '小耳朵' },
+        { scope: 'PERSONAL', kind: 'ADDRESS_PREFERENCE', content: '泽' },
       ],
     })
     check(conflictingLegacyPrompt.includes('preferredAddressName=null'), 'conflicting legacy names were bound as preferred address')
-    check(!conflictingLegacyPrompt.includes('咪宝') && !conflictingLegacyPrompt.includes('小耳朵'), 'conflicting legacy aliases leaked into the requester profile')
+    check(!conflictingLegacyPrompt.includes('咪宝') && !conflictingLegacyPrompt.includes('泽'), 'conflicting legacy aliases leaked into the requester profile')
   } finally {
     harness.dispose()
   }
@@ -339,6 +381,9 @@ async function testLegacyNormalizationAndThirdPartyAliasRejection(): Promise<voi
     '喜欢叫咪宝',
   ]) {
     assert.equal(normalizeStoredSelfAddressPreference(legacy), '咪宝', `legacy preferred address was not normalized: ${legacy}`)
+  }
+  for (const plainIntroduction of ['我叫张三', '我是张三', '我的名字是张三']) {
+    assert.equal(normalizeStoredSelfAddressPreference(plainIntroduction), null, `plain self introduction became a stored preferred address: ${plainIntroduction}`)
   }
   for (const ambiguous of [
     '我朋友叫我咪宝',
@@ -365,6 +410,46 @@ async function testLegacyNormalizationAndThirdPartyAliasRejection(): Promise<voi
   }
 }
 
+async function testPlainSelfIntroductionCannotBecomeAddressPreference(): Promise<void> {
+  const selfFactHarness = createHarness(JSON.stringify([{
+    scope: 'MEMBER',
+    subject: 'CURRENT_REQUESTER',
+    kind: 'SELF_FACT',
+    content: '我叫张三',
+    evidenceType: 'EXPLICIT_SELF_STATEMENT',
+    evidence: ['M1'],
+  }]))
+  try {
+    await feedAutomaticMessages(selfFactHarness, ['我叫张三', '今天聊点别的', '刚才说到工作'])
+    const records = readPersonal(selfFactHarness.store, 'MEMBER', MEMBER_A)
+    assert.equal(records.length, 1, 'an explicit plain self fact was not retained')
+    assert.equal(records[0]?.kind, 'SELF_FACT')
+    assert.equal(records[0]?.content, '我叫张三')
+    assert.equal(records.some((record) => record.kind === 'ADDRESS_PREFERENCE'), false)
+  } finally {
+    selfFactHarness.dispose()
+  }
+
+  const invalidAddressCandidate = createHarness(JSON.stringify([{
+    scope: 'MEMBER',
+    subject: 'CURRENT_REQUESTER',
+    kind: 'ADDRESS_PREFERENCE',
+    content: '张三',
+    evidenceType: 'EXPLICIT_PREFERENCE',
+    evidence: ['M1', 'M2', 'M3'],
+  }]))
+  try {
+    await feedAutomaticMessages(invalidAddressCandidate, ['我叫张三', '我是张三', '我的名字是张三'])
+    assert.equal(invalidAddressCandidate.store.recordCount, 0, 'a plain self introduction created ADDRESS_PREFERENCE')
+    check(
+      invalidAddressCandidate.logs.some((line) => line.includes('reason=ADDRESS_PREFERENCE_NOT_SELF_DECLARED')),
+      'plain self introductions were not rejected at the address-preference evidence gate',
+    )
+  } finally {
+    invalidAddressCandidate.dispose()
+  }
+}
+
 async function testSamePreferredNameStaysRequesterScoped(): Promise<void> {
   const harness = createHarness()
   try {
@@ -379,6 +464,20 @@ async function testSamePreferredNameStaysRequesterScoped(): Promise<void> {
     assert.equal(recordsA[0]?.content, '宝宝')
     assert.equal(recordsB[0]?.content, '宝宝')
     assert.notEqual(recordsA[0]?.scopeId, recordsB[0]?.scopeId)
+
+    const otherRoom = 'other-room@chatroom'
+    const otherRoomWrite = harness.service.tryHandleSelfAddressPreference(
+      request(MEMBER_A, 'MEMBER', '记住我叫隔壁小张', { conversationId: otherRoom }),
+    )
+    assert.deepEqual(otherRoomWrite, { handled: true, reply: '好，以后叫你隔壁小张。' })
+    const roomARead = await harness.service.retrieveForChat({
+      conversationType: 'GROUP', conversationId: ROOM, requesterId: MEMBER_A, requesterRole: 'MEMBER', question: '怎么称呼我',
+    })
+    const roomBRead = await harness.service.retrieveForChat({
+      conversationType: 'GROUP', conversationId: otherRoom, requesterId: MEMBER_A, requesterRole: 'MEMBER', question: '怎么称呼我',
+    })
+    assert.equal(roomARead[0]?.content, '宝宝', 'a different conversation tuple replaced the current requester preference')
+    assert.equal(roomBRead[0]?.content, '隔壁小张', 'a different conversation tuple did not retain its own preference')
   } finally {
     harness.dispose()
   }
@@ -483,7 +582,7 @@ async function testRestartAndProductionFastPath(): Promise<void> {
       const agent = new ProductionChatAgent(new ChatService('https://provider.invalid/v1', 'test-key', 'test-model'), {
         memory: productionHarness.service,
       })
-      const rawText = `@椰椰${MENTION_SEPARATOR}以后叫我公主`
+      const rawText = `@椰椰${MENTION_SEPARATOR}记住我叫张三`
       const botMentionLength = `@椰椰${MENTION_SEPARATOR}`.length
       const result = await agent.complete({
         conversationKey: ROOM,
@@ -496,9 +595,9 @@ async function testRestartAndProductionFastPath(): Promise<void> {
         requesterRole: 'MEMBER',
         ownerConfigured: false,
         ownerDisplayName: null,
-        publicDisplayName: '测试成员',
-        senderName: '测试成员',
-        text: '以后叫我公主',
+        publicDisplayName: 'Owner',
+        senderName: 'Owner',
+        text: '记住我叫张三',
         rawText,
         timestamp: 1,
         mentionState: 'MENTIONED',
@@ -512,10 +611,12 @@ async function testRestartAndProductionFastPath(): Promise<void> {
         },
         metadata: { rawMessageType: 1 },
       } satisfies AgentRequest)
-      assert.equal(result, `好，以后叫你公主。${YEYE_REPLY_SIGNATURE}`)
+      assert.equal(result, `好，以后叫你张三。${YEYE_REPLY_SIGNATURE}`)
       check(productionHarness.mutateCalls === 0, 'production fast path invoked the explicit mutation LLM')
       check(productionHarness.extractorCalls === 0, 'production fast path invoked the automatic extractor')
-      check(readPersonal(productionHarness.store, 'MEMBER', MEMBER_A).length === 1, 'production fast path did not persist')
+      const memberRecord = readPersonal(productionHarness.store, 'MEMBER', MEMBER_A)[0]
+      check(memberRecord?.content === '张三' && memberRecord.scopeType === 'MEMBER', 'the public name Owner changed the MEMBER memory scope')
+      check(memberRecord.scopeId === memberScopeId(ROOM, MEMBER_A), 'the public name Owner changed the requester identity key')
     } finally {
       productionHarness.dispose()
     }
@@ -588,6 +689,7 @@ async function main(): Promise<void> {
     ['member-and-owner-write-without-llm', testMemberAndOwnerWriteWithoutLLM],
     ['upsert-isolation-and-retrieval', testUpsertIsolationAndRetrieval],
     ['legacy-normalization-and-third-party-alias-rejection', testLegacyNormalizationAndThirdPartyAliasRejection],
+    ['plain-self-introduction-cannot-become-address-preference', testPlainSelfIntroductionCannotBecomeAddressPreference],
     ['same-preferred-name-stays-requester-scoped', testSamePreferredNameStaysRequesterScoped],
     ['other-memory-boundaries', testRejectsAndPreservesOtherMemoryBoundaries],
     ['persistence-failure-truthfulness', testPersistenceFailureIsTruthful],

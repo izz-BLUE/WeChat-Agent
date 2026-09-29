@@ -65,13 +65,13 @@ DEFAULT_EMOJI_USAGE=对椰椰的全局默认 emoji 使用偏好，如“以后�
 工作角色、雇主、求职/就业状态不是单值 slot：如“我做 Java 后端”“我也做 AI Agent 开发”以及“我在 A 公司上班，同时给 B 公司做项目”“我现在还在职，但也在找工作”必须作为可并存的普通 SELF_FACT，不得互相 supersede。
 只有明确陈述当前主要居住地变化，或明确提出全局可复用回答偏好时才给相应 slot；兴趣、技能、项目、历史经历、老家、可并存事实、条件化偏好、一次性或临时状态不得给 slot。不确定时省略。ADDRESS_PREFERENCE 不使用 memorySlot。
 evidenceType 判定（区分事实与推断）：
-EXPLICIT_SELF_STATEMENT=用户明确陈述自己的稳定事实，如“我是 Java 后端”“我叫某名”；
-EXPLICIT_PREFERENCE=用户明确表达长期或可复用的交流/内容偏好，如“以后回答短一点”“别讲太多理论”“以后叫我某名”；
+EXPLICIT_SELF_STATEMENT=用户明确陈述自己的稳定事实，如“我是 Java 后端”“我叫某名”；普通自我介绍属于 SELF_FACT，不是 ADDRESS_PREFERENCE；
+EXPLICIT_PREFERENCE=用户明确表达长期或可复用的交流/内容偏好，如“以后回答短一点”“别讲太多理论”“以后叫我某名”“记住我叫某名”；
 REPEATED_BEHAVIOR=至少两条不同消息共同支持同一稳定偏好，但用户没有直接说“我喜欢/以后请”，如 M1“别讲这么长”、M3“直接说重点”；
 INFERRED_PATTERN=只有模型推测，或只有弱单次行为证据，如仅一句“这也太啰嗦了”就推测用户一直喜欢简短。运行时不会保存推断，拿不准一律标 INFERRED_PATTERN。
 scope 只能是 OWNER、MEMBER、GROUP。没有合适内容时输出 []。
 subject 表达事实主体；CURRENT_REQUESTER、OTHER_MEMBER、GROUP、ASSISTANT 必须与内容一致。
-kind 表达候选的语义用途：当前请求者的称呼请求只能是 ADDRESS_PREFERENCE，不代表 Assistant 的关系事实。
+kind 表达候选的语义用途：只有明确要求椰椰以后如何称呼自己的语句（如“以后叫我某名”“记住我叫某名”）才能是 ADDRESS_PREFERENCE；“我叫某名”“我是某名”“我的名字是某名”一律是 SELF_FACT，不能升级为称呼偏好。称呼请求不代表 Assistant 的关系事实。
 automatic durable memory 只提取当前 requester 自己的稳定事实和个人偏好；这些候选必须写入该请求者的 OWNER/MEMBER 个人 scope。
 不要生成 GROUP scope durable candidate；群体事实、群体规则、临时约定不通过 automatic extraction 持久化。
 需要 durable GROUP memory 时，只能走显式授权 Memory command。GROUP 仍保留在 schema 中用于兼容解析，但 Runtime 会拒绝 automatic GROUP candidate。
