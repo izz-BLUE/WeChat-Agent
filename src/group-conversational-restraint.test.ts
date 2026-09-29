@@ -436,12 +436,66 @@ await test('provider-control-repair-keeps-the-restraint-rules', async () => {
         currentSpeakerLabel: 'MEMBER_1',
         currentRequesterActiveContext: [],
         otherMemberActiveContext: [member('MEMBER_2', '我在伦敦')],
+        requesterRuntime: {
+          conversationType: 'GROUP',
+          conversationId: 'room-profile',
+          requesterId: 'requester-profile',
+          requesterSource: 'Signature',
+          speakerLabel: 'MEMBER_1',
+          publicDisplayName: '小耳朵',
+          publicDisplayNameSource: 'ROOM_DATA',
+          preferredAddressName: '咪宝',
+          preferredAddressSource: 'MEMORY_SELF_DECLARED',
+        },
+        memory: [{ scope: 'PERSONAL', kind: 'ADDRESS_PREFERENCE', content: '咪宝' }],
       },
     )
     assert.equal(provider.calls.length, 2)
     check(provider.calls[1]?.system.includes('[GROUP Conversational Restraint]'), 'provider-control repair prompt lost the restraint rules')
     check(provider.calls[1]?.system.includes('[Group Context Speaker Attribution]'), 'provider-control repair lost attribution rules')
+    check(provider.calls[1]?.system.includes('[Current Requester Profile]'), 'provider-control repair lost requester profile rules')
     check(provider.calls[1]?.user.includes('speakerToken=MEMBER_2 isCurrentRequester=false'), 'provider-control repair lost the other speaker token')
+    check(provider.calls[1]?.user.includes('observedDisplayName="小耳朵"'), 'provider-control repair lost observed display')
+    check(provider.calls[1]?.user.includes('preferredAddressName="咪宝"'), 'provider-control repair lost preferred address')
+  } finally {
+    provider.restore()
+  }
+})
+
+await test('requester alias split is blocked and profile binding survives answer guard rewrite', async () => {
+  const provider = stubProvider([
+    '咪宝——家里养着小耳朵那茬的。',
+    '小耳朵早上好，我会叫你咪宝。',
+  ])
+  try {
+    const answer = await new ChatService('https://provider.invalid/v1', 'key', 'model').reply(
+      [],
+      { senderId: 'sender', senderName: 'MEMBER_1', publicDisplayName: '小耳朵', text: '早上好', timestamp: 1 },
+      {
+        ...REQUEST,
+        conversationType: 'GROUP',
+        currentSpeakerLabel: 'MEMBER_1',
+        requesterRuntime: {
+          conversationType: 'GROUP',
+          conversationId: 'room-profile',
+          requesterId: 'requester-profile',
+          requesterSource: 'Signature',
+          speakerLabel: 'MEMBER_1',
+          publicDisplayName: '小耳朵',
+          publicDisplayNameSource: 'ROOM_DATA',
+          preferredAddressName: '咪宝',
+          preferredAddressSource: 'MEMORY_SELF_DECLARED',
+        },
+        memory: [{ scope: 'PERSONAL', kind: 'ADDRESS_PREFERENCE', content: '咪宝' }],
+      },
+    )
+    assert.equal(provider.calls.length, 2)
+    assert(provider.calls[1]?.system.includes('[Current Requester Profile]'))
+    assert(provider.calls[1]?.system.includes('REQUESTER_NAMES_REFER_TO_SAME_SUBJECT=true'))
+    assert(provider.calls[1]?.user.includes('observedDisplayName="小耳朵"'))
+    assert(provider.calls[1]?.user.includes('preferredAddressName="咪宝"'))
+    assert(provider.calls[1]?.user.includes('sameSubjectBinding=true'))
+    assert(answer.includes('我会叫你咪宝'))
   } finally {
     provider.restore()
   }
@@ -465,6 +519,18 @@ await test('s-grounding-repair-carries-the-restraint-boundary', async () => {
         currentSpeakerLabel: 'MEMBER_1',
         currentRequesterActiveContext: [],
         otherMemberActiveContext: [member('MEMBER_2', '我在伦敦')],
+        requesterRuntime: {
+          conversationType: 'GROUP',
+          conversationId: 'room-profile',
+          requesterId: 'requester-profile',
+          requesterSource: 'Signature',
+          speakerLabel: 'MEMBER_1',
+          publicDisplayName: '小耳朵',
+          publicDisplayNameSource: 'ROOM_DATA',
+          preferredAddressName: '咪宝',
+          preferredAddressSource: 'MEMORY_SELF_DECLARED',
+        },
+        memory: [{ scope: 'PERSONAL', kind: 'ADDRESS_PREFERENCE', content: '咪宝' }],
         webSearch: { used: true, status: 'PASS', results: [{ sourceId: 'S1', title: '资料', url: 'https://example.com/source', snippet: '摘要' }] },
       },
     )
@@ -473,6 +539,8 @@ await test('s-grounding-repair-carries-the-restraint-boundary', async () => {
     check(provider.calls[1]?.system.includes('[Group Context Speaker Attribution]'), 'grounding repair lost attribution rules')
     check(provider.calls[1]?.user.includes('[Group Speaker Attribution Context: UNTRUSTED_CONVERSATION_DATA]'), 'grounding repair lost the attributed context section')
     check(provider.calls[1]?.user.includes('speakerToken=MEMBER_2 isCurrentRequester=false'), 'grounding repair lost the other speaker token')
+    check(provider.calls[1]?.user.includes('observedDisplayName="小耳朵"'), 'grounding repair lost observed display')
+    check(provider.calls[1]?.user.includes('preferredAddressName="咪宝"'), 'grounding repair lost preferred address')
     check(!answer.includes('[S1]'), 'source markers leaked into the outbound')
   } finally {
     provider.restore()

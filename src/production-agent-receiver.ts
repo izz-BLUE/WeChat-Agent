@@ -66,6 +66,8 @@ import { MemoryExtractor } from './memory-extractor.js'
 import { GROUP_SCOPE_KEYWORDS, isExplicitMemoryCommand, MemoryService } from './memory-service.js'
 import { MemoryStore } from './memory-store.js'
 import { isInternalSpeakerLabel, SpeakerLabelRegistry } from './speaker-labels.js'
+import { sanitizePublicDisplayName } from './public-display-name.js'
+import { preferredAddressNameFromMemory } from './requester-profile.js'
 import {
   buildWebSearchContext,
   enrichWebSearchResultsWithPageEvidence,
@@ -1163,6 +1165,21 @@ export class ProductionChatAgent implements AgentExecutor {
           question: question.text,
         })
       : []
+    const preferredAddressName = preferredAddressNameFromMemory(memory)
+    if (request.conversationType === 'GROUP' && !aliasWake) {
+      emitDiagnostic(
+        (line: string) => console.log(line),
+        this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+        'REQUESTER_PROFILE',
+        {
+          requesterToken: identityToken(request.requesterId),
+          observedDisplayNamePresent: sanitizePublicDisplayName(request.publicDisplayName) !== null,
+          preferredAddressPresent: preferredAddressName !== null,
+          preferredAddressSource: preferredAddressName === null ? 'NONE' : 'MEMORY_SELF_DECLARED',
+          sameSubjectBinding: true,
+        },
+      )
+    }
 
     const memberInteractionProfile = request.conversationType === 'GROUP'
       ? deriveMemberInteractionProfile({
@@ -1229,6 +1246,8 @@ export class ProductionChatAgent implements AgentExecutor {
           speakerLabel: label,
           publicDisplayName: request.publicDisplayName ?? null,
           publicDisplayNameSource: request.publicDisplayNameSource ?? 'NONE',
+          preferredAddressName,
+          preferredAddressSource: preferredAddressName === null ? 'NONE' : 'MEMORY_SELF_DECLARED',
         },
         mention: mentionFact(request),
         quotedContext: request.quotedContext ?? null,

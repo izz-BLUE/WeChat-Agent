@@ -90,6 +90,7 @@ import type { MemoryStore } from './memory-store.js'
 import type { ConversationType, RequesterRole } from './message-contract.js'
 import {
   AddressPreferenceSafetyPolicy,
+  isExplicitSelfAddressEvidence,
   parseSelfAddressPreference,
   SELF_ADDRESS_PREFERENCE_REJECT_REPLY,
 } from './self-address-preference.js'
@@ -1150,7 +1151,7 @@ export class MemoryService {
       let written = 0
       let skipped = 0
       for (const candidate of candidates) {
-        const built = this.buildAutomaticRecord(slot, candidate, batch.length)
+        const built = this.buildAutomaticRecord(slot, candidate, batch)
         if ('rejection' in built) {
           const kind = classifyMemoryKind(candidate.content, candidate.kind)
           const subject = classifyMemorySubject(candidate.scopeType, kind, candidate.subject)
@@ -1226,13 +1227,17 @@ export class MemoryService {
   private buildAutomaticRecord(
     slot: PendingSlot,
     candidate: MemoryCandidate,
-    batchSize: number,
+    batch: readonly BufferedEntry[],
   ): { record: MemoryRecord } | { rejection: MemoryCandidateRejection } {
     const kind = classifyMemoryKind(candidate.content, candidate.kind)
     const subject = classifyMemorySubject(candidate.scopeType, kind, candidate.subject)
     const policyRejection = memoryKindWriteRejection(kind, subject)
     if (policyRejection !== null) {
       return { rejection: policyRejection }
+    }
+    if (kind === 'ADDRESS_PREFERENCE' && subject === 'CURRENT_REQUESTER' &&
+        !this.hasSelfDeclaredAddressPreferenceEvidence(candidate, batch)) {
+      return { rejection: 'ADDRESS_PREFERENCE_NOT_SELF_DECLARED' }
     }
 
     let scopeType: MemoryScopeType
@@ -1276,7 +1281,7 @@ export class MemoryService {
     const gate = admitAutomaticEvidence({
       declaredEvidenceType: candidate.evidenceType,
       declaredEvidenceRefs: candidate.evidenceRefs,
-      batchSize,
+      batchSize: batch.length,
       now,
     })
 
@@ -1387,6 +1392,20 @@ export class MemoryService {
       { scopeType: MEMORY_SCOPE_GROUP, scopeId: request.conversationId, visibility: 'SHARED' },
       ...this.personalScopeRules(request),
     ]
+  }
+
+  private hasSelfDeclaredAddressPreferenceEvidence(
+    candidate: MemoryCandidate,
+    batch: readonly BufferedEntry[],
+  ): boolean {
+    for (const reference of candidate.evidenceRefs ?? []) {
+      if (typeof reference !== 'string') continue
+      const match = /^M([1-9]\d*)$/u.exec(reference)
+      if (match === null) continue
+      const source = batch[Number(match[1]) - 1]?.message.content
+      if (source !== undefined && isExplicitSelfAddressEvidence(source)) return true
+    }
+    return false
   }
 
   private readableRecords(records: readonly MemoryRecord[]): MemoryRecord[] {

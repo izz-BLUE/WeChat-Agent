@@ -533,6 +533,21 @@ async function testInternalLabelIsNeverSentVerbatim(): Promise<void> {
   assert(ordinary.outcome === 'CLEAN' && ordinary.text === '你好，我是椰椰。', 'ordinary text was altered')
   const empty = guardFinalAnswer('')
   assert(empty.outcome === 'BLOCKED' && empty.text === '', 'an empty draft was reported as sendable')
+
+  const requesterAliases = {
+    requesterAddressPreference: '咪宝',
+    requesterObservedDisplayName: '小耳朵',
+  }
+  const splitRequester = guardFinalAnswer('咪宝——家里养着小耳朵那茬的。', requesterAliases)
+  assert(splitRequester.outcome === 'BLOCKED' && splitRequester.text === '', 'the requester preferred address and observed name were rendered as two people')
+  assert(
+    splitRequester.detections.some((entry) => entry.kind === 'REQUESTER_ALIAS_ENTITY_SPLIT'),
+    'the requester alias entity split was not diagnosed',
+  )
+  const sameRequester = guardFinalAnswer('你是小耳朵呀，之前还让我叫你咪宝。', requesterAliases)
+  assert(sameRequester.outcome === 'CLEAN', 'a correct same-requester alias explanation was blocked')
+  const preferredGreeting = guardFinalAnswer('咪宝早上好。', requesterAliases)
+  assert(preferredGreeting.outcome === 'CLEAN', 'using the preferred address was blocked')
 }
 
 /** The FINAL_ANSWER boundary keeps working underneath the new guard. */

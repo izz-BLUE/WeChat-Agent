@@ -394,9 +394,9 @@ interface PromptSectionCounts {
  * the transport artifact rather than a re-rendering of it.
  */
 function sectionCounts(promptText: string, needle: string): PromptSectionCounts {
-  const ambient = promptText.split('[Recent Group Context]')[0] ?? ''
+  const ambient = promptText.split('[Recent Group Ambient Context]')[1]?.split('[Recent Group Context]')[0] ?? ''
   const history = promptText.split('[Recent Group Context]')[1]?.split('[Authorized Personal Memory]')[0] ?? ''
-  const current = promptText.split('当前提问：')[1] ?? ''
+  const current = promptText.split('[CURRENT_REQUEST]')[1] ?? ''
   return {
     ambient: countOccurrences(ambient, needle),
     history: countOccurrences(history, needle),
@@ -546,7 +546,8 @@ async function testAmbientEllipsisPlusMemoryIsComposable(): Promise<void> {
     const prompt = finalPrompt(harness)
     assert(prompt.user.includes('[Recent Group Ambient Context]'), 'the ambient section is missing from the final prompt')
     assert(prompt.user.includes('辞老是不是不吃那个来着'), 'the ambient line that carries the topic is missing')
-    assert(prompt.user.includes('AMBIENT_SPEAKER_1：辞老是不是不吃那个来着'), 'the ambient transcript lost its speaker labels')
+    assert(prompt.user.includes('speakerToken=AMBIENT_SPEAKER_1 isCurrentRequester=false'), 'the ambient transcript lost its speaker labels')
+    assert(prompt.user.includes('text="辞老是不是不吃那个来着"'), 'the ambient transcript lost its speaker text')
     assert(prompt.user.includes(PREFERENCE_MEMORY), 'the preference memory did not reach the final prompt')
     assert(prompt.user.includes(query), 'the current request is missing from the prompt')
 
@@ -944,7 +945,7 @@ async function testAmbientRequesterContextAndMemoryCompose(): Promise<void> {
 /**
  * Case 15. The active request appears exactly once, in one canonical place:
  * `[Recent Group Ambient Context]` = 0, `[Recent Group Context]` = 0,
- * `当前提问：` = 1, whole prompt = 1.
+ * `[CURRENT_REQUEST]` = 1, whole prompt = 1.
  *
  * Both stores hold the same utterance for the NEXT turn — the ambient transcript
  * and the recent-conversation list are two views of group history — so "counted
@@ -1574,8 +1575,8 @@ async function testPreviousActiveEventIsRenderedOnce(): Promise<void> {
     // The assistant half of that interaction is history too, and it must survive
     // the de-duplication of the user half.
     assert(
-      countOccurrences(prompt.user, `ASSISTANT：收到。${YEYE_REPLY_SIGNATURE}`) === 1,
-      `the assistant reply was rendered ${countOccurrences(prompt.user, `ASSISTANT：收到。${YEYE_REPLY_SIGNATURE}`)} times`,
+      countOccurrences(prompt.user, `text="收到。${YEYE_REPLY_SIGNATURE}"`) === 1,
+      `the assistant reply was rendered ${countOccurrences(prompt.user, `text="收到。${YEYE_REPLY_SIGNATURE}"`)} times`,
     )
 
     // The active request of THIS turn is still rendered exactly once.

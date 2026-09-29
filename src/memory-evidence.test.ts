@@ -427,6 +427,32 @@ async function testAutomaticPreferenceWritten(): Promise<void> {
   assert.equal(profile.responseDepth, 'SHORT', 'the member profile lost the new preference')
 }
 
+/** Requester ADDRESS_PREFERENCE candidates need cited self-declaration text. */
+async function testAutomaticAddressPreferenceRequiresSelfDeclaration(): Promise<void> {
+  const candidate = '[{"scope":"MEMBER","subject":"CURRENT_REQUESTER","kind":"ADDRESS_PREFERENCE","content":"咪宝","evidenceType":"EXPLICIT_PREFERENCE","evidence":["M1"]}]'
+  const thirdParty = createHarness({ extractorResponses: [candidate] })
+  await feed(thirdParty.service, 3, '小耳朵其实叫咪宝')
+  assert.equal(thirdParty.service.recordCount, 0, 'a third-party alias claim became requester preferred address')
+  assert.ok(
+    thirdParty.logs.some((line) => line.includes('reason=ADDRESS_PREFERENCE_NOT_SELF_DECLARED')),
+    'the third-party address candidate was not diagnosed as unbound',
+  )
+
+  const selfDeclared = createHarness({ extractorResponses: [candidate] })
+  await feed(selfDeclared.service, 3, '以后叫我咪宝')
+  const records = selfDeclared.store.retrieve([
+    { scopeType: 'MEMBER', scopeId: memberScopeId(ROOM, REQUESTER), visibility: 'SHARED' },
+  ], 10)
+  assert.equal(records.length, 1, 'an explicitly self-declared address preference was rejected')
+  assert.equal(records[0]?.kind, 'ADDRESS_PREFERENCE')
+  assert.equal(records[0]?.subject, 'CURRENT_REQUESTER')
+  assert.equal(records[0]?.content, '咪宝')
+
+  const rememberedSelf = createHarness({ extractorResponses: [candidate] })
+  await feed(rememberedSelf.service, 3, '记住我叫咪宝')
+  assert.equal(rememberedSelf.service.recordCount, 1, 'an explicit requester self-name was rejected as requester alias evidence')
+}
+
 /** E. INFERRED_PATTERN → skipped INFERRED_PATTERN_NOT_DURABLE, nothing durable. */
 async function testInferredPatternNeverDurable(): Promise<void> {
   const harness = createHarness({
@@ -912,6 +938,7 @@ async function main(): Promise<void> {
     ['legacy-v1-fixture-loads-and-serves', testLegacyV1FixtureLoadsAndServes],
     ['automatic-self-statement-written', testAutomaticSelfStatementWritten],
     ['automatic-preference-written', testAutomaticPreferenceWritten],
+    ['automatic-address-preference-requires-self-declaration', testAutomaticAddressPreferenceRequiresSelfDeclaration],
     ['inferred-pattern-never-durable', testInferredPatternNeverDurable],
     ['repeated-behavior-admission', testRepeatedBehaviorAdmission],
     ['evidence-reference-validation', testEvidenceReferenceValidation],

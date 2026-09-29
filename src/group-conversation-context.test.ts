@@ -280,7 +280,7 @@ async function main(): Promise<void> {
       groupConversationContext: mixed,
       ambient: mixed.recentGroupAmbient,
     }))
-    assert(prompt.includes('publicDisplayName=null'))
+    assert(prompt.includes('observedDisplayName=null'))
     assert(prompt.includes('speakerToken=AMBIENT_SPEAKER_1 isCurrentRequester=false'))
     assert(prompt.includes('speakerToken=MEMBER_2 isCurrentRequester=true'))
     assert(prompt.includes('text="我今天请假"'))

@@ -8,7 +8,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ChatService, buildUserPrompt } from './chat.js'
+import { ChatService, buildUserPrompt, type ChatRequestContext } from './chat.js'
+import type { GroupMessage } from './context.js'
 import { MENTION_SEPARATOR } from './canonical-user-text.js'
 import { deriveMemberInteractionProfile } from './member-interaction-profile.js'
 import { MemoryExtractor } from './memory-extractor.js'
@@ -18,6 +19,7 @@ import { ProductionChatAgent } from './production-agent-receiver.js'
 import { YEYE_REPLY_SIGNATURE } from './chat-renderer.js'
 import {
   parseSelfAddressPreference,
+  normalizeStoredSelfAddressPreference,
   SELF_ADDRESS_PREFERENCE_REJECT_REPLY,
 } from './self-address-preference.js'
 import type { ExplicitMemoryRequest } from './memory-service.js'
@@ -225,6 +227,7 @@ async function testUpsertIsolationAndRetrieval(): Promise<void> {
     const prompt = buildUserPrompt([], {
       senderId: 'sender-a',
       senderName: 'MEMBER_1',
+      publicDisplayName: '小耳朵',
       text: '我是谁',
       timestamp: 1,
     }, {
@@ -232,10 +235,150 @@ async function testUpsertIsolationAndRetrieval(): Promise<void> {
       mention: 'MENTIONED',
       requesterRole: 'MEMBER',
       ownerConfigured: false,
+      conversationType: 'GROUP',
+      currentSpeakerLabel: 'MEMBER_1',
       memory: retrievedA,
+      requesterRuntime: {
+        conversationType: 'GROUP',
+        conversationId: ROOM,
+        requesterId: MEMBER_A,
+        requesterSource: 'Signature',
+        speakerLabel: 'MEMBER_1',
+        publicDisplayName: '小耳朵',
+        publicDisplayNameSource: 'ROOM_DATA',
+        preferredAddressName: '女王',
+        preferredAddressSource: 'MEMORY_SELF_DECLARED',
+      },
     })
-    check(prompt.includes('当前请求者的称呼偏好：女王'), 'final prompt did not label the bare address preference')
+    check(prompt.includes('identityToken=MEMBER_1'), 'current requester identity token was not rendered')
+    check(prompt.includes('observedDisplayName="小耳朵"'), 'observed group display name was not preserved')
+    check(prompt.includes('preferredAddressName="女王"'), 'preferred address was not attached to the requester profile')
+    check(prompt.includes('sameSubjectBinding=true'), 'observed and preferred names were not explicitly bound to one subject')
+    check(prompt.includes('preferredFormOfAddress="女王"'), 'personal memory lost its address-preference subject')
     check(!prompt.includes('老板'), 'B address preference leaked into A final prompt')
+    check(!prompt.includes(MEMBER_A), 'raw requester id entered the profile prompt')
+
+    const renamedPrompt = buildUserPrompt([], {
+      senderId: 'sender-a',
+      senderName: 'MEMBER_1',
+      publicDisplayName: '小耳朵2',
+      text: '早上好',
+      timestamp: 2,
+    }, {
+      botDisplayName: '椰椰',
+      mention: 'MENTIONED',
+      requesterRole: 'MEMBER',
+      ownerConfigured: false,
+      conversationType: 'GROUP',
+      currentSpeakerLabel: 'MEMBER_1',
+      memory: retrievedA,
+      requesterRuntime: {
+        conversationType: 'GROUP',
+        conversationId: ROOM,
+        requesterId: MEMBER_A,
+        requesterSource: 'Signature',
+        speakerLabel: 'MEMBER_1',
+        publicDisplayName: '小耳朵2',
+        publicDisplayNameSource: 'ROOM_DATA',
+        preferredAddressName: '女王',
+        preferredAddressSource: 'MEMORY_SELF_DECLARED',
+      },
+    })
+    check(renamedPrompt.includes('observedDisplayName="小耳朵2"'), 'an observed name update changed stable requester identity')
+    check(renamedPrompt.includes('preferredAddressName="女王"'), 'an observed name update detached the preferred address')
+
+    const namelessPrompt = buildUserPrompt([], {
+      senderId: 'sender-a', senderName: 'MEMBER_1', publicDisplayName: null, text: '早上好', timestamp: 3,
+    }, {
+      botDisplayName: '椰椰', mention: 'MENTIONED', requesterRole: 'MEMBER', ownerConfigured: false,
+      conversationType: 'GROUP', currentSpeakerLabel: 'MEMBER_1', memory: retrievedA,
+      requesterRuntime: {
+        conversationType: 'GROUP', conversationId: ROOM, requesterId: MEMBER_A, requesterSource: 'Signature',
+        speakerLabel: 'MEMBER_1', publicDisplayName: null, publicDisplayNameSource: 'NONE',
+        preferredAddressName: '女王', preferredAddressSource: 'MEMORY_SELF_DECLARED',
+      },
+    })
+    check(namelessPrompt.includes('observedDisplayName=null'), 'missing display name degraded requester identity')
+    check(namelessPrompt.includes('preferredAddressName="女王"'), 'missing display name hid the preferred address')
+
+    const observedOnlyPrompt = buildUserPrompt([], {
+      senderId: 'sender-a', senderName: 'MEMBER_1', publicDisplayName: '小耳朵', text: '早上好', timestamp: 4,
+    }, {
+      botDisplayName: '椰椰', mention: 'MENTIONED', requesterRole: 'MEMBER', ownerConfigured: false,
+      conversationType: 'GROUP', currentSpeakerLabel: 'MEMBER_1',
+    })
+    check(observedOnlyPrompt.includes('observedDisplayName="小耳朵"'), 'the observed display name was lost without preferred-address Memory')
+    check(observedOnlyPrompt.includes('preferredAddressName=null'), 'missing preferred address was inferred')
+    check(observedOnlyPrompt.includes('preferredFormOfAddress="小耳朵"'), 'observed name was not usable as the fallback form of address')
+
+    const conflictingLegacyPrompt = buildUserPrompt([], {
+      senderId: 'sender-a', senderName: 'MEMBER_1', text: '早上好', timestamp: 5,
+    }, {
+      botDisplayName: '椰椰', mention: 'MENTIONED', requesterRole: 'MEMBER', ownerConfigured: false,
+      conversationType: 'GROUP', currentSpeakerLabel: 'MEMBER_1',
+      memory: [
+        { scope: 'PERSONAL', kind: 'ADDRESS_PREFERENCE', content: '咪宝' },
+        { scope: 'PERSONAL', kind: 'ADDRESS_PREFERENCE', content: '小耳朵' },
+      ],
+    })
+    check(conflictingLegacyPrompt.includes('preferredAddressName=null'), 'conflicting legacy names were bound as preferred address')
+    check(!conflictingLegacyPrompt.includes('咪宝') && !conflictingLegacyPrompt.includes('小耳朵'), 'conflicting legacy aliases leaked into the requester profile')
+  } finally {
+    harness.dispose()
+  }
+}
+
+async function testLegacyNormalizationAndThirdPartyAliasRejection(): Promise<void> {
+  for (const legacy of [
+    '咪宝',
+    '以后叫我咪宝',
+    '叫我咪宝',
+    '昵称咪宝',
+    '我的昵称是咪宝',
+    '记住我叫咪宝',
+    '喜欢叫咪宝',
+  ]) {
+    assert.equal(normalizeStoredSelfAddressPreference(legacy), '咪宝', `legacy preferred address was not normalized: ${legacy}`)
+  }
+  for (const ambiguous of [
+    '我朋友叫我咪宝',
+    '朋友叫咪宝',
+    '小耳朵其实叫咪宝',
+    '昵称是咪宝和小耳朵',
+  ]) {
+    assert.equal(normalizeStoredSelfAddressPreference(ambiguous), null, `ambiguous third-party name was bound: ${ambiguous}`)
+  }
+
+  const harness = createHarness()
+  try {
+    const friend = harness.service.tryHandleSelfAddressPreference(
+      request(MEMBER_A, 'MEMBER', '我朋友叫咪宝'),
+    )
+    const memberAlias = harness.service.tryHandleSelfAddressPreference(
+      request(MEMBER_B, 'MEMBER', '小耳朵其实叫咪宝'),
+    )
+    assert.deepEqual(friend, { handled: false, reply: '' })
+    assert.deepEqual(memberAlias, { handled: false, reply: '' })
+    assert.equal(harness.store.recordCount, 0, 'a third-party alias statement wrote requester preferred-address memory')
+  } finally {
+    harness.dispose()
+  }
+}
+
+async function testSamePreferredNameStaysRequesterScoped(): Promise<void> {
+  const harness = createHarness()
+  try {
+    const a = harness.service.tryHandleSelfAddressPreference(request(MEMBER_A, 'MEMBER', '以后叫我宝宝'))
+    const b = harness.service.tryHandleSelfAddressPreference(request(MEMBER_B, 'MEMBER', '以后叫我宝宝'))
+    assert.equal(a.reply, '好，以后叫你宝宝。')
+    assert.equal(b.reply, '好，以后叫你宝宝。')
+    const recordsA = readPersonal(harness.store, 'MEMBER', MEMBER_A)
+    const recordsB = readPersonal(harness.store, 'MEMBER', MEMBER_B)
+    assert.equal(recordsA.length, 1)
+    assert.equal(recordsB.length, 1)
+    assert.equal(recordsA[0]?.content, '宝宝')
+    assert.equal(recordsB[0]?.content, '宝宝')
+    assert.notEqual(recordsA[0]?.scopeId, recordsB[0]?.scopeId)
   } finally {
     harness.dispose()
   }
@@ -381,14 +524,75 @@ async function testRestartAndProductionFastPath(): Promise<void> {
   }
 }
 
+async function testRequesterProfileDiagnosticContainsOnlyTokensAndPresence(): Promise<void> {
+  const harness = createHarness()
+  try {
+    harness.service.tryHandleSelfAddressPreference(request(MEMBER_A, 'MEMBER', '以后叫我咪宝'))
+    let finalRequest: ChatRequestContext | undefined
+    const chat = {
+      reply: async (_context: GroupMessage[], _question: GroupMessage, current: ChatRequestContext) => {
+        finalRequest = current
+        return '咪宝，早上好。'
+      },
+    } as unknown as ChatService
+    const agent = new ProductionChatAgent(chat, { memory: harness.service })
+    const rawText = '@椰椰 早上好'
+    const profileLogs: string[] = []
+    const originalLog = console.log
+    console.log = (...values: unknown[]): void => { profileLogs.push(values.map(String).join(' ')) }
+    try {
+      await agent.complete({
+        conversationKey: `group:${ROOM}`,
+        messageId: 'requester-profile-turn',
+        conversationType: 'GROUP',
+        conversationId: ROOM,
+        senderId: MEMBER_A,
+        requesterId: MEMBER_A,
+        requesterSource: 'Signature',
+        requesterRole: 'MEMBER',
+        ownerConfigured: false,
+        ownerDisplayName: null,
+        publicDisplayName: '小耳朵',
+        publicDisplayNameSource: 'ROOM_DATA',
+        senderName: null,
+        text: '早上好',
+        rawText,
+        timestamp: 1,
+        mentionState: 'MENTIONED',
+        botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: '@椰椰'.length }] },
+        userContentSpan: { trust: 'VALID', span: { start: 0, length: rawText.length } },
+        metadata: { rawMessageType: 1 },
+      } satisfies AgentRequest)
+    } finally {
+      console.log = originalLog
+    }
+
+    const diagnostic = profileLogs.find((line) => line.includes('[REQUESTER_PROFILE]')) ?? ''
+    assert(diagnostic.includes('requesterToken='))
+    assert(diagnostic.includes('observedDisplayNamePresent=true'))
+    assert(diagnostic.includes('preferredAddressPresent=true'))
+    assert(diagnostic.includes('preferredAddressSource=MEMORY_SELF_DECLARED'))
+    assert(diagnostic.includes('sameSubjectBinding=true'))
+    assert(!diagnostic.includes(MEMBER_A) && !diagnostic.includes('小耳朵') && !diagnostic.includes('咪宝'))
+    assert.equal(finalRequest?.requesterRuntime?.publicDisplayName, '小耳朵')
+    assert.equal(finalRequest?.requesterRuntime?.preferredAddressName, '咪宝')
+    assert.equal(finalRequest?.requesterRuntime?.preferredAddressSource, 'MEMORY_SELF_DECLARED')
+  } finally {
+    harness.dispose()
+  }
+}
+
 async function main(): Promise<void> {
   const cases: Array<[string, () => Promise<void>]> = [
     ['parser-and-safety-boundary', testParserAndSafetyBoundary],
     ['member-and-owner-write-without-llm', testMemberAndOwnerWriteWithoutLLM],
     ['upsert-isolation-and-retrieval', testUpsertIsolationAndRetrieval],
+    ['legacy-normalization-and-third-party-alias-rejection', testLegacyNormalizationAndThirdPartyAliasRejection],
+    ['same-preferred-name-stays-requester-scoped', testSamePreferredNameStaysRequesterScoped],
     ['other-memory-boundaries', testRejectsAndPreservesOtherMemoryBoundaries],
     ['persistence-failure-truthfulness', testPersistenceFailureIsTruthful],
     ['restart-and-production-fast-path', testRestartAndProductionFastPath],
+    ['requester-profile-diagnostic-is-token-only', testRequesterProfileDiagnosticContainsOnlyTokensAndPresence],
   ]
   let failures = 0
   for (const [name, run] of cases) {
