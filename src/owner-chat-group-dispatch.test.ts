@@ -11,8 +11,10 @@ import {
 import { OwnerChatHandler } from './owner-chat-handler.js'
 import {
   OwnerChatGroupDispatchPlanner,
+  isExplicitOwnerChatGroupOperation,
   isOwnerChatGroupDispatchCandidate,
   parseOwnerChatGroupDispatchProtocol,
+  type OwnerChatGroupDispatchPlan,
   type OwnerChatGroupDispatchPlannerLike,
 } from './owner-chat-group-dispatch-planner.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
@@ -76,6 +78,34 @@ function planner(raw: string, calls: { count: number }): OwnerChatGroupDispatchP
 
 const dispatch = (token = A.groupToken, message = '都潜水呢？出来冒个泡。'): string =>
   `ACTION=DISPATCH_NOW\nTARGET_TOKEN=${token}\nMESSAGE=${message}`
+
+// Pins the deterministic terminal dispatch replies; intentionally duplicated
+// from the handler so a silent string change fails the contract.
+const TERMINAL_ERRORS = {
+  TARGET_CATALOG_UNAVAILABLE: '当前没有可用的群目录，无法执行这次群发送。',
+  TARGET_NOT_FOUND: '没有在当前群目录里找到这个群，无法执行这次群发送。',
+  TARGET_AMBIGUOUS: '这个群名对应多个群，无法确定发送目标。',
+  CONTEXT_FAILURE: '群消息上下文暂时无法读取，已取消这次群发送。',
+  PLANNER_CHAT_REJECTED: '这个群发送请求没有生成有效的群消息，已取消。',
+  PLANNER_INVALID: '这个群发送请求没有生成有效的群消息，已取消。',
+  PLANNER_FAILURE: '群消息生成暂时失败，已取消这次群发送。',
+  DUPLICATE_REPAIR_FAILED: '生成的群消息与近期消息重复，为避免重复刷屏已取消发送。',
+  QUEUE_REJECTED: '这条消息暂时没能加入发送队列。',
+} as const
+
+const dispatchError = (outcome: keyof typeof TERMINAL_ERRORS): string => TERMINAL_ERRORS[outcome]
+
+function fakePlanner(plan: OwnerChatGroupDispatchPlan): OwnerChatGroupDispatchPlannerLike {
+  return { plan: async () => plan }
+}
+
+function failingPlanner(): OwnerChatGroupDispatchPlannerLike {
+  return {
+    plan: async () => {
+      throw new Error('planner infrastructure down')
+    },
+  }
+}
 
 async function testOldRequestAndStrictCatalog(): Promise<void> {
   const legacy = request({ observedGroups: undefined })
@@ -228,9 +258,9 @@ async function testSingleGroupRequiresOwnerTargetReference(): Promise<void> {
   })
   assert.equal(await mismatchHandler.handle(request({
     text: '椰椰去项目群发一句', observedGroups: [A, B],
-  })), '普通聊天回复')
+  })), dispatchError('PLANNER_INVALID'))
   assert.equal(mismatchCalls.count, 1)
-  assert.equal(mismatchChat.calls, 1)
+  assert.equal(mismatchChat.calls, 0)
   assert.equal(mismatchQueue.size, 0)
 }
 
@@ -252,9 +282,9 @@ async function testProtocolFailClosed(): Promise<void> {
     const handler = new OwnerChatHandler(normal, '椰椰', {
       planner: new OwnerChatGroupDispatchPlanner(async () => raw), queue,
     })
-    assert.equal(await handler.handle(request({ observedGroups: [A] })), '普通聊天回复')
+    assert.equal(await handler.handle(request({ observedGroups: [A] })), dispatchError('PLANNER_INVALID'))
     assert.equal(queue.size, 0)
-    assert.equal(normal.calls, 1)
+    assert.equal(normal.calls, 0)
   }
 }
 
@@ -264,7 +294,8 @@ async function testDuplicateNamesAndMultipleGroups(): Promise<void> {
   const calls = { count: 0 }
   const queue = new ProactiveGroupQueue()
   const handler = new OwnerChatHandler(normal, '椰椰', { planner: planner(dispatch(), calls), queue })
-  assert.equal(await handler.handle(request({ observedGroups: [A, duplicate] })), '普通聊天回复')
+  assert.equal(await handler.handle(request({ observedGroups: [A, duplicate] })),
+    dispatchError('TARGET_AMBIGUOUS'))
   assert.equal(calls.count, 0)
   assert.equal(queue.size, 0)
   assert.match(await handler.handle(request({
@@ -298,9 +329,204 @@ async function testQueueFailureAndChatPlannerCosts(): Promise<void> {
   })
   const fallback = chat()
   const chatHandler = new OwnerChatHandler(fallback, '椰椰', { planner: chatPlanner, queue: new ProactiveGroupQueue() })
-  assert.equal(await chatHandler.handle(request({ observedGroups: [A] })), '普通聊天回复')
+  assert.equal(await chatHandler.handle(request({ observedGroups: [A] })), dispatchError('PLANNER_CHAT_REJECTED'))
   assert.equal(chatCalls.count, 1)
-  assert.equal(fallback.calls, 1)
+  assert.equal(fallback.calls, 0)
+}
+
+async function testExplicitOperationAdmissionRules(): Promise<void> {
+  assert.equal(isExplicitOwnerChatGroupOperation('去【爱蜗窝】接一下当前话题'), true)
+  assert.equal(isExplicitOwnerChatGroupOperation('去【爱蜗窝】活跃下气氛'), true)
+  assert.equal(isExplicitOwnerChatGroupOperation('发到【爱蜗窝】：大家晚上好'), true)
+  assert.equal(isExplicitOwnerChatGroupOperation('发送到【爱蜗窝】'), true)
+  assert.equal(isExplicitOwnerChatGroupOperation('发给【爱蜗窝】'), true)
+  assert.equal(isExplicitOwnerChatGroupOperation('椰椰去「摸鱼群」聊两句'), true)
+  assert.equal(isExplicitOwnerChatGroupOperation('帮我写一句适合发到【爱蜗窝】的话'), false)
+  assert.equal(isExplicitOwnerChatGroupOperation('评价一下【爱蜗窝】'), false)
+  assert.equal(isExplicitOwnerChatGroupOperation('你觉得我该不该去【爱蜗窝】发消息'), false)
+  assert.equal(isExplicitOwnerChatGroupOperation('介绍一下【爱蜗窝】'), false)
+  assert.equal(isExplicitOwnerChatGroupOperation('把【会议纪要】发给大家'), false)
+  assert.equal(isExplicitOwnerChatGroupOperation('我昨天去了【爱蜗窝】看看'), false)
+  // Catalog-based admission also rejects consultation phrasing.
+  assert.equal(isOwnerChatGroupDispatchCandidate('你觉得我该不该去摸鱼群发消息', [A]), false)
+}
+
+async function testExplicitOperationIsTerminalDispatch(): Promise<void> {
+  const events: Array<{ event: string; fields: Record<string, unknown> }> = []
+  const normal = chat()
+  const calls = { count: 0 }
+  const queue = new ProactiveGroupQueue()
+  const handler = new OwnerChatHandler(normal, '椰椰', {
+    planner: planner(dispatch(), calls), queue,
+    diagnose: (event, fields) => events.push({ event, fields }),
+  })
+  const ack = await handler.handle(request({ text: '去【摸鱼群】接一下当前话题', observedGroups: [A] }))
+  assert.equal(ack, '已加入「摸鱼群」发送队列。')
+  assert.equal(queue.size, 1)
+  assert.equal(normal.calls, 0)
+  assert.equal(calls.count, 1)
+  const decision = events.find(({ event }) => event === 'OWNER_CHAT_GROUP_DISPATCH_DECISION')
+  assert.equal(decision?.fields.admission, 'EXPLICIT_TERMINAL')
+  assert.equal(decision?.fields.outcome, 'QUEUED')
+
+  assert.match(await handler.handle(request({ text: '去【摸鱼群】活跃下气氛', observedGroups: [A] })),
+    /已加入「摸鱼群」发送队列。/u)
+  assert.equal(normal.calls, 0)
+
+  // The identical explicit request re-enters the handler independently and
+  // must still be terminal dispatch: never ordinary chat.
+  const repeat = await handler.handle(request({ text: '去【摸鱼群】接一下当前话题', observedGroups: [A] }))
+  assert.equal(repeat, '已加入「摸鱼群」发送队列。')
+  assert.equal(normal.calls, 0)
+  const outcomes = events.filter(({ event }) => event === 'OWNER_CHAT_GROUP_DISPATCH_DECISION')
+  assert.equal(outcomes.length, 3)
+  assert.equal(outcomes.every(({ fields }) => fields.admission === 'EXPLICIT_TERMINAL'), true)
+  assert.equal(outcomes.every(({ fields }) => fields.outcome === 'QUEUED'), true)
+}
+
+async function testTerminalPlannerFailuresNeverFallBack(): Promise<void> {
+  const chatNormal = chat()
+  const chatHandler = new OwnerChatHandler(chatNormal, '椰椰', {
+    planner: new OwnerChatGroupDispatchPlanner(async () => 'ACTION=CHAT\nTARGET_TOKEN=\nMESSAGE='),
+    queue: new ProactiveGroupQueue(),
+  })
+  assert.equal(await chatHandler.handle(request({
+    text: '去【摸鱼群】接一下当前话题', observedGroups: [A],
+  })), dispatchError('PLANNER_CHAT_REJECTED'))
+  assert.equal(chatNormal.calls, 0)
+
+  const throwNormal = chat()
+  const throwHandler = new OwnerChatHandler(throwNormal, '椰椰', {
+    planner: failingPlanner(),
+    queue: new ProactiveGroupQueue(),
+  })
+  assert.equal(await throwHandler.handle(request({
+    text: '去【摸鱼群】接一下当前话题', observedGroups: [A],
+  })), dispatchError('PLANNER_FAILURE'))
+  assert.equal(throwNormal.calls, 0)
+
+  const invalidNormal = chat()
+  const invalidHandler = new OwnerChatHandler(invalidNormal, '椰椰', {
+    planner: new OwnerChatGroupDispatchPlanner(async () => '不如我们聊点别的吧'),
+    queue: new ProactiveGroupQueue(),
+  })
+  assert.equal(await invalidHandler.handle(request({
+    text: '去【摸鱼群】接一下当前话题', observedGroups: [A],
+  })), dispatchError('PLANNER_INVALID'))
+  assert.equal(invalidNormal.calls, 0)
+
+  const duplicateNormal = chat()
+  const duplicateHandler = new OwnerChatHandler(duplicateNormal, '椰椰', {
+    planner: fakePlanner({
+      result: 'FAIL',
+      decision: { action: 'CHAT', targetToken: null, message: null },
+      failureReason: 'DUPLICATE_RECENT_ASSISTANT',
+    }),
+    queue: new ProactiveGroupQueue(),
+  })
+  assert.equal(await duplicateHandler.handle(request({
+    text: '去【摸鱼群】接一下当前话题', observedGroups: [A],
+  })), dispatchError('DUPLICATE_REPAIR_FAILED'))
+  assert.equal(duplicateNormal.calls, 0)
+}
+
+async function testTerminalTargetResolutionNeverFallsBack(): Promise<void> {
+  const catalogNormal = chat()
+  let plannerCalls = 0
+  const catalogHandler = new OwnerChatHandler(catalogNormal, '椰椰', {
+    planner: new OwnerChatGroupDispatchPlanner(async () => {
+      plannerCalls += 1
+      return dispatch()
+    }),
+    queue: new ProactiveGroupQueue(),
+  })
+  assert.equal(await catalogHandler.handle(request({
+    text: '去【爱蜗窝】接一下当前话题', observedGroups: undefined,
+  })), dispatchError('TARGET_CATALOG_UNAVAILABLE'))
+  assert.equal(await catalogHandler.handle(request({
+    text: '去【爱蜗窝】接一下当前话题', observedGroups: [],
+  })), dispatchError('TARGET_CATALOG_UNAVAILABLE'))
+  assert.equal(plannerCalls, 0)
+  assert.equal(catalogNormal.calls, 0)
+
+  const unknownNormal = chat()
+  const unknownHandler = new OwnerChatHandler(unknownNormal, '椰椰', {
+    planner: new OwnerChatGroupDispatchPlanner(async () => dispatch()),
+    queue: new ProactiveGroupQueue(),
+  })
+  assert.equal(await unknownHandler.handle(request({
+    text: '去【不存在的群】活跃一下气氛', observedGroups: [A],
+  })), dispatchError('TARGET_NOT_FOUND'))
+  assert.equal(unknownNormal.calls, 0)
+
+  const ambiguousNormal = chat()
+  const ambiguousHandler = new OwnerChatHandler(ambiguousNormal, '椰椰', {
+    planner: new OwnerChatGroupDispatchPlanner(async () => dispatch()),
+    queue: new ProactiveGroupQueue(),
+  })
+  const duplicateName = { ...B, displayName: A.displayName }
+  assert.equal(await ambiguousHandler.handle(request({
+    text: '去【摸鱼群】活跃一下气氛', observedGroups: [A, duplicateName],
+  })), dispatchError('TARGET_AMBIGUOUS'))
+  assert.equal(ambiguousNormal.calls, 0)
+
+  const contextNormal = chat()
+  const contextHandler = new OwnerChatHandler(contextNormal, '椰椰', {
+    planner: new OwnerChatGroupDispatchPlanner(async () => dispatch()),
+    queue: new ProactiveGroupQueue(),
+    getTargetGroupParticipationContext: () => {
+      throw new Error('context store down')
+    },
+  })
+  assert.equal(await contextHandler.handle(request({
+    text: '去【摸鱼群】活跃一下气氛', observedGroups: [A],
+  })), dispatchError('CONTEXT_FAILURE'))
+  assert.equal(contextNormal.calls, 0)
+}
+
+async function testTerminalQueueFailureNeverFallsBack(): Promise<void> {
+  const full = new ProactiveGroupQueue({ maxEntries: 1 })
+  full.enqueue({ conversationType: 'GROUP', conversationId: 'existing', text: 'existing', intent: OWNER_COMMANDED_DISPATCH })
+  const normal = chat()
+  const handler = new OwnerChatHandler(normal, '椰椰', {
+    planner: new OwnerChatGroupDispatchPlanner(async () => dispatch()),
+    queue: full,
+  })
+  assert.equal(await handler.handle(request({
+    text: '去【摸鱼群】活跃一下气氛', observedGroups: [A],
+  })), dispatchError('QUEUE_REJECTED'))
+  assert.equal(normal.calls, 0)
+  assert.equal(full.size, 1)
+}
+
+async function testGroupMentionsWithoutOperationStayChat(): Promise<void> {
+  const events: Array<{ event: string; fields: Record<string, unknown> }> = []
+  const normal = chat()
+  let plannerCalls = 0
+  const queue = new ProactiveGroupQueue()
+  const handler = new OwnerChatHandler(normal, '椰椰', {
+    planner: new OwnerChatGroupDispatchPlanner(async () => {
+      plannerCalls += 1
+      return dispatch()
+    }),
+    queue,
+    diagnose: (event, fields) => events.push({ event, fields }),
+  })
+  for (const text of [
+    '帮我写一句适合发到【摸鱼群】的话',
+    '评价一下【摸鱼群】',
+    '介绍一下【摸鱼群】',
+    '你觉得我该不该去【摸鱼群】发消息',
+  ]) {
+    assert.equal(await handler.handle(request({ text, observedGroups: [A] })), '普通聊天回复', text)
+  }
+  assert.equal(normal.calls, 4)
+  assert.equal(plannerCalls, 0)
+  assert.equal(queue.size, 0)
+  const outcomes = events.filter(({ event }) => event === 'OWNER_CHAT_GROUP_DISPATCH_DECISION')
+  assert.equal(outcomes.length, 4)
+  assert.equal(outcomes.every(({ fields }) => fields.admission === 'NOT_DISPATCH'), true)
+  assert.equal(outcomes.every(({ fields }) => fields.outcome === 'NOT_RUN'), true)
 }
 
 async function testProductionUsesSameQueue(): Promise<void> {
@@ -326,6 +552,12 @@ await testPrivacyAndDispatch()
 await testCatalogIdentityNeverEntersProvider()
 await testOrdinaryAndWritingStayChat()
 await testExplicitSendToNamedGroupPhrases()
+await testExplicitOperationAdmissionRules()
+await testExplicitOperationIsTerminalDispatch()
+await testTerminalPlannerFailuresNeverFallBack()
+await testTerminalTargetResolutionNeverFallsBack()
+await testTerminalQueueFailureNeverFallsBack()
+await testGroupMentionsWithoutOperationStayChat()
 await testSingleGroupRequiresOwnerTargetReference()
 await testProtocolFailClosed()
 await testDuplicateNamesAndMultipleGroups()

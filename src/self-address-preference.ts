@@ -27,6 +27,9 @@ export class AddressPreferenceSafetyPolicy {
 }
 
 const ADDRESS_COMMAND_PATTERNS: readonly RegExp[] = [
+  /^记住我叫(?<nickname>[\s\S]*)$/u,
+  /^记住以后(?:叫|喊|称呼)我(?<nickname>[\s\S]*)$/u,
+  /^你以后(?:叫|喊|称呼)我(?<nickname>[\s\S]*)$/u,
   /^以后(?:叫|喊|称呼)我(?<nickname>[\s\S]*)$/u,
   /^你可以叫我(?<nickname>[\s\S]*)$/u,
   /^你叫我(?<nickname>[\s\S]*)$/u,
@@ -88,7 +91,7 @@ export function normalizeStoredSelfAddressPreference(content: string): string | 
 
   const legacyPatterns: readonly RegExp[] = [
     /^(?:我)?(?:的)?昵称(?:是|叫|为)?(?<nickname>[\s\S]+)$/u,
-    /^(?:记住)?我叫(?<nickname>[\s\S]+)$/u,
+    /^记住我叫(?<nickname>[\s\S]+)$/u,
     /^(?:我)?喜欢(?:被)?(?:(?:叫|喊|称呼)我|(?:叫|喊|称呼))(?<nickname>[\s\S]+)$/u,
   ]
   for (const pattern of legacyPatterns) {
@@ -98,21 +101,18 @@ export function normalizeStoredSelfAddressPreference(content: string): string | 
     return isSafeStoredNickname(nickname) ? nickname : null
   }
 
+  if (/^(?:我叫|我是|我的名字是|记住我(?:是|的名字是))[\s\S]*$/u.test(canonical)) return null
+
   // These markers make a bare value look like a third-party claim or ordinary
   // sentence. Keep the record for compatibility, but do not bind it as an alias.
   if (/(?:其实|朋友|同学|同事|家人|家里|叫|喊|称呼)/u.test(canonical)) return null
   return isSafeStoredNickname(canonical) ? canonical : null
 }
 
-/** Explicit self-name evidence for an automatic ADDRESS_PREFERENCE candidate. */
+/** Explicit address intent for an automatic ADDRESS_PREFERENCE candidate. */
 export function isExplicitSelfAddressEvidence(text: string): boolean {
   const parsed = parseSelfAddressPreference(text)
-  if (parsed.outcome === 'MATCH') return true
-  if (parsed.outcome === 'REJECT') return false
-  const canonical = text.normalize('NFC').trim().replace(/[。！？!?]+$/u, '').trim()
-  const match = /^(?:记住)?我叫(?<nickname>[\s\S]+)$/u.exec(canonical)
-  const nickname = (match?.groups?.nickname ?? '').trim()
-  return match !== null && isSafeStoredNickname(nickname)
+  return parsed.outcome === 'MATCH'
 }
 
 function isSafeStoredNickname(nickname: string): boolean {
