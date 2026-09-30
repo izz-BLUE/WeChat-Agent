@@ -160,10 +160,6 @@ export function parseOwnerDispatchProtocol(
   return { valid: true, decision: { action: 'DISPATCH_NOW', message } }
 }
 
-export function formatOwnerDispatchProtocol(decision: OwnerDispatchDecision): string {
-  return `ACTION=${decision.action}\nMESSAGE=${decision.message ?? ''}`
-}
-
 export function buildOwnerDispatchPlannerUserPrompt(question: string): string {
   return `[Canonical Owner Request]\n${question}`
 }

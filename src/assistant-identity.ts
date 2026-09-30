@@ -248,14 +248,6 @@ export function countTrustedAssistantRelationshipClaims(
   return trustedSuperiorRelationshipClaims(text, facts) + trustedCreatorRelationshipClaims(text, facts)
 }
 
-/** Backward-compatible Owner-only count used by existing callers and tests. */
-export function countTrustedOwnerRelationshipClaims(
-  text: string,
-  facts: AssistantRuntimeFacts,
-): number {
-  return trustedSuperiorRelationshipClaims(text, facts)
-}
-
 function sentences(text: string): string[] {
   return text.split(/[。！？!?；;\n]+/u).map((sentence) => sentence.trim()).filter((sentence) => sentence.length > 0)
 }
