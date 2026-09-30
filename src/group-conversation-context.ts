@@ -1,6 +1,5 @@
 import type { GroupMessage } from './context.js'
 import {
-  CURRENT_REQUESTER_LABEL,
   ASSISTANT_LABEL,
   type AmbientLine,
   type GroupAmbientContext,
@@ -181,16 +180,6 @@ function providerSafeMessage(message: GroupMessage): GroupConversationPromptMess
   }
 }
 
-export function requesterLocalAsActiveContext(
-  context: GroupConversationContext,
-): GroupConversationPromptMessage[] {
-  return [...context.requesterLocalContext]
-}
-
-export function groupAmbientFromMixedContext(context: GroupConversationContext): readonly AmbientLine[] {
-  return context.recentGroupAmbient
-}
-
 /**
  * Reuse the already trusted stable speaker label for active events that exist in
  * both views. Passive-only events retain the ambient namespace. This is purely a
@@ -215,8 +204,4 @@ export function stabilizeActiveAmbientLabels(
         : { ...line, label: stableLabel }
     }),
   }
-}
-
-export function mixedContextSpeakerLabel(): string {
-  return CURRENT_REQUESTER_LABEL
 }
