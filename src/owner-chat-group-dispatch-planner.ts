@@ -58,8 +58,41 @@ ASSISTANT_ORIGIN is stamped by Runtime only after a real SENT ACK. It explains w
 const INTERNAL_IDENTITY = /(?:requesterId|senderId|conversationId|Signature|wxid|CurrentSpeakerLabel|CURRENT_REQUESTER|MEMBER_\d+|SPEAKER_\d+|@chatroom)/iu
 const CHAT: OwnerChatGroupDispatchDecision = { action: 'CHAT', targetToken: null, message: null }
 
+const GROUP_REFERENCE = /[【「『][^【】「」『』\n]{1,30}[】」』]/gu
+const SEND_DIRECTION_BEFORE_REFERENCE = /(?:发送|发|说|通知|提醒).{0,4}(?:到|给|向|往)[「『【"'"']?\s*$/u
+const TRAVEL_DIRECTION_BEFORE_REFERENCE = /(?:去|到|给|向|往)\s*$/u
+const DISPATCH_VERB_AFTER_REFERENCE = /(?:发|说|问|通知|提醒|活跃|聊|接|冒泡)/u
+const DISPATCH_VERB_WINDOW = 12
+
 function fail(failureReason: NonNullable<OwnerChatGroupDispatchPlan['failureReason']>): OwnerChatGroupDispatchPlan {
   return { result: 'FAIL', decision: CHAT, failureReason }
+}
+
+const MULTI_GROUP_REQUEST = /(?:两个群|多个群|所有群|每个群|各个群|全部群|另一个群|其他群|别的群|广播|群都|各群|分别|同时发|群.{0,12}(?:和|与|及|还有|以及).{0,20}群)/u
+const WRITING_REQUEST = /写.{0,30}(?:话|文案|消息|通知)/u
+const WRITING_THEN_SEND = /(?:然后|再|并且|并).{0,12}(?:发|通知)/u
+const CONSULTATION_REQUEST = /(?:你觉得|该不该|要不要|应不应该|是不是应该|适不适合|值不值得|建议我|值得吗|合适吗|应该吗)/u
+
+/**
+ * Catalog-independent admission for an explicit Owner-commanded group
+ * operation: a dispatch shape around a quoted group reference, such as
+ * 去【某群】接一下当前话题 / 发到【某群】：内容 / 发给【某群】. Writing,
+ * consultation, evaluation and broadcast requests stay ordinary chat.
+ * This decides intent only; whether the target actually resolves is a
+ * separate downstream failure that must never demote the request to chat.
+ */
+export function isExplicitOwnerChatGroupOperation(question: string): boolean {
+  if (MULTI_GROUP_REQUEST.test(question)) return false
+  if (WRITING_REQUEST.test(question) && !WRITING_THEN_SEND.test(question)) return false
+  if (CONSULTATION_REQUEST.test(question)) return false
+  for (const reference of question.matchAll(GROUP_REFERENCE)) {
+    const before = question.slice(0, reference.index)
+    const afterStart = reference.index + reference[0].length
+    const after = question.slice(afterStart, afterStart + DISPATCH_VERB_WINDOW)
+    if (SEND_DIRECTION_BEFORE_REFERENCE.test(before)) return true
+    if (TRAVEL_DIRECTION_BEFORE_REFERENCE.test(before) && DISPATCH_VERB_AFTER_REFERENCE.test(after)) return true
+  }
+  return false
 }
 
 /** A small admission filter. False negatives stay on the ordinary Owner Chat path. */
@@ -67,10 +100,9 @@ export function isOwnerChatGroupDispatchCandidate(
   question: string,
   catalog: readonly Pick<OwnerChatObservedGroup, 'groupToken' | 'displayName'>[],
 ): boolean {
-  if (catalog.length === 0 ||
-      /(?:两个群|多个群|所有群|每个群|各个群|全部群|另一个群|其他群|别的群|广播|群都|各群|分别|同时发|群.{0,12}(?:和|与|及|还有|以及).{0,20}群)/u.test(question)) return false
-  if (/写.{0,30}(?:话|文案|消息|通知)/u.test(question) &&
-      !/(?:然后|再|并且|并).{0,12}(?:发|通知)/u.test(question)) return false
+  if (catalog.length === 0 || MULTI_GROUP_REQUEST.test(question)) return false
+  if (WRITING_REQUEST.test(question) && !WRITING_THEN_SEND.test(question)) return false
+  if (CONSULTATION_REQUEST.test(question)) return false
   const named = catalog.some((group) => question.includes(group.displayName) || question.includes(group.groupToken))
   const groupAction = /(?:去|到|给|向|往).{0,40}群.{0,20}(?:发|说|问|通知|提醒|活跃|聊|接)|(?:发|说).{0,20}(?:到|给|向).{0,30}群|(?:通知|提醒).{0,30}群/u.test(question)
   const namedAction = named && /(?:去|到|给|向|往).{0,40}(?:发|说|问|通知|提醒|活跃|聊|接)/u.test(question)

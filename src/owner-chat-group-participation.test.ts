@@ -340,10 +340,11 @@ async function testOneBoundedDuplicateRepairAndFailClosed(): Promise<void> {
     duplicatePhases.push(phase)
     return dispatch(A.groupToken, '大家 还在吗？')
   })
-  assert.equal(await rejected.handler.handle(request('去「摸鱼群」活跃一下气氛')), '普通聊天回复')
+  assert.equal(await rejected.handler.handle(request('去「摸鱼群」活跃一下气氛')),
+    '生成的群消息与近期消息重复，为避免重复刷屏已取消发送。')
   assert.deepEqual(duplicatePhases, ['OWNER_CHAT_GROUP_DISPATCH_PLANNER', 'OWNER_CHAT_GROUP_DISPATCH_REPAIR'])
   assert.equal(rejected.queue.size, 0)
-  assert.equal(rejected.chat.calls, 1)
+  assert.equal(rejected.chat.calls, 0)
 }
 
 async function testTargetIsAuthoritativelyRecheckedAndAliasesStayInternal(): Promise<void> {
@@ -364,12 +365,15 @@ async function testTargetIsAuthoritativelyRecheckedAndAliasesStayInternal(): Pro
     getTargetGroupParticipationContext: (conversationId, forbiddenConversationIds) =>
       getOwnerGroupParticipationContext(store, conversationId, forbiddenConversationIds),
   })
-  assert.equal(await mismatch.handle(request('去「摸鱼群」活跃一下气氛', [A, B])), '普通聊天回复')
+  assert.equal(await mismatch.handle(request('去「摸鱼群」活跃一下气氛', [A, B])),
+    '这个群发送请求没有生成有效的群消息，已取消。')
   assert.equal(queue.size, 0)
 
   const aliasHandler = ownerHandler(store, async () => dispatch(A.groupToken, '联系 AMBIENT_SPEAKER_1'))
-  assert.equal(await aliasHandler.handler.handle(request('去「摸鱼群」活跃一下气氛')), '普通聊天回复')
+  assert.equal(await aliasHandler.handler.handle(request('去「摸鱼群」活跃一下气氛')),
+    '这个群发送请求没有生成有效的群消息，已取消。')
   assert.equal(aliasHandler.queue.size, 0)
+  assert.equal(aliasHandler.chat.calls, 0)
 }
 
 async function testOwnerDispatchDeliveryAckControlsAmbientCommit(): Promise<void> {
