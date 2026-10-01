@@ -1256,17 +1256,21 @@ export function buildUserPrompt(
   const quotedContextSection = request.quotedContext?.text
     ? `\n\n[QUOTED_CONTEXT][UNTRUSTED_CONVERSATION_DATA]\n引用内容（仅用于理解当前请求所指的上下文）：\n${request.quotedContext.text}`
     : ''
+  // Provider prefix-cache ordering for the GROUP surface: slow-changing sections
+  // must render before the per-message group transcript, and the current request
+  // stays near the tail. Ordering is the only lever here; every section keeps its
+  // content and its trust markers, and the OWNER_CHAT branch is untouched.
   return `${requesterSection.length > 0 ? `${requesterSection}\n\n` : ''}` +
-    `${ambientSection}\n\n` +
-    `${mixedRequesterSection}\n\n` +
     `[Authorized Personal Memory]\n${memorySection(request.memory, 'PERSONAL')}\n\n` +
     `[Authorized Group Memory]\n${memorySection(request.memory, 'GROUP')}\n\n` +
-    (request.runtimeTime === undefined
-      ? ''
-      : `[Runtime Time: TRUSTED_RUNTIME_FACT]\n${formatRuntimeTimeFacts(request.runtimeTime)}\n\n`) +
     groupStyleSection(request.groupStyle) +
     memberInteractionProfileSection(request.memberInteractionProfile) +
     conversationDynamicsSection(request.conversationDynamics) +
+    `${mixedRequesterSection}\n\n` +
+    `${ambientSection}\n\n` +
+    (request.runtimeTime === undefined
+      ? ''
+      : `[Runtime Time: TRUSTED_RUNTIME_FACT]\n${formatRuntimeTimeFacts(request.runtimeTime)}\n\n`) +
     groupReplyPressureSection(groupReplyPressure) +
     groupConversationalRestraintSection(context, question, request) +
     '\n\n' +

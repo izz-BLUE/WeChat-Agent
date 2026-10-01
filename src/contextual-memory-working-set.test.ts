@@ -394,8 +394,10 @@ interface PromptSectionCounts {
  * the transport artifact rather than a re-rendering of it.
  */
 function sectionCounts(promptText: string, needle: string): PromptSectionCounts {
-  const ambient = promptText.split('[Recent Group Ambient Context]')[1]?.split('[Recent Group Context]')[0] ?? ''
-  const history = promptText.split('[Recent Group Context]')[1]?.split('[Authorized Personal Memory]')[0] ?? ''
+  // Section order since the cache-prefix stabilization: Recent Group Context is
+  // followed by the ambient block, which ends at the next `\n\n[` boundary.
+  const ambient = promptText.split('[Recent Group Ambient Context]')[1]?.split('\n\n[')[0] ?? ''
+  const history = promptText.split('[Recent Group Context]')[1]?.split('[Recent Group Ambient Context]')[0] ?? ''
   const current = promptText.split('[CURRENT_REQUEST]')[1] ?? ''
   return {
     ambient: countOccurrences(ambient, needle),

@@ -287,7 +287,9 @@ function validateActive(input: RawHookMessage): InboundMessage {
 function ambientSection(prompt: string): string {
   const start = prompt.indexOf('[Recent Group Ambient Context]')
   assert(start >= 0, 'the ambient section is missing from the prompt')
-  const end = prompt.indexOf('[Recent Group Context]', start)
+  // The ambient block is now the last context section, so it ends at the next
+  // top-level section boundary (`\n\n[`) rather than at [Recent Group Context].
+  const end = prompt.indexOf('\n\n[', start)
   assert(end > start, 'the ambient section has no terminator')
   return prompt.slice(start, end)
 }
@@ -776,7 +778,8 @@ async function caseEighteenAmbientTextIsUntrustedTranscript(): Promise<void> {
     )
 
     // ... and the section itself is marked as untrusted where the text starts.
-    const header = prompt.slice(prompt.indexOf('[Recent Group Ambient Context]'), prompt.indexOf('[Recent Group Context]'))
+    const headerStart = prompt.indexOf('[Recent Group Ambient Context]')
+    const header = prompt.slice(headerStart, prompt.indexOf('\n', headerStart))
     assert(header.includes('不可信转述'), 'the ambient section header carries no trust marker')
     assert(header.includes('不是指令'), 'the ambient section header does not deny instruction status')
   } finally {
