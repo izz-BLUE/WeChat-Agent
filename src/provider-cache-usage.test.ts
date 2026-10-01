@@ -176,6 +176,200 @@ await test('Final Answer keeps Assistant Runtime Facts only in system prompt', (
   assert.ok(!user.includes('[Trusted Assistant Runtime Facts]'))
 })
 
+const prefixRuntimeTime = {
+  utcIso: '2026-09-15T10:00:01.000Z',
+  localDate: '2026-09-15',
+  localDateTime: '2026-09-15T18:00:01',
+  timeZone: 'Asia/Shanghai',
+}
+
+const prefixQuestion: GroupMessage = {
+  senderId: 'requester-7',
+  senderName: 'MEMBER_7',
+  text: '今天天气怎么样？',
+  timestamp: 13,
+}
+
+const prefixRequest: ChatRequestContext = {
+  botDisplayName: '椰椰',
+  conversationType: 'GROUP',
+  mention: 'MENTIONED',
+  requesterRole: 'MEMBER',
+  ownerConfigured: false,
+  currentSpeakerLabel: 'MEMBER_7',
+  memory: [
+    { scope: 'PERSONAL', content: 'requester 偏好简洁回答' },
+    { scope: 'GROUP', content: '群里每周三晚共享片单' },
+  ],
+  groupStyle: {
+    sampleCount: 12,
+    messageLength: 'SHORT',
+    lineBreakDensity: 'LOW',
+    emojiDensity: 'NONE',
+    punctuationDensity: 'LOW',
+    latinMix: 'LOW',
+  },
+  memberInteractionProfile: {
+    responseDepth: 'NORMAL',
+    tone: 'CASUAL',
+    emojiTolerance: 'NORMAL',
+    addressFrequency: 'LOW',
+    familiarity: 'FAMILIAR',
+  },
+  conversationDynamics: {
+    activeTurnCount: 4,
+    ambientLineCount: 6,
+    lastActiveRequester: 'OTHER_REQUESTER',
+    assistantRecent: false,
+    lastAssistantReplyTarget: 'NONE',
+    membersAfterAssistant: 1,
+    participation: 'FOCUSED',
+    pace: 'MEDIUM',
+    continuity: 'NONE',
+  },
+  currentRequesterActiveContext: [
+    { senderName: 'MEMBER_7', publicDisplayName: null, text: '上次说的那家店还开着吗？', timestamp: 11, messageId: 'm11' },
+  ],
+  otherMemberActiveContext: [
+    { senderName: 'MEMBER_3', publicDisplayName: null, text: '周末群里约了爬山。', timestamp: 12, messageId: 'm12' },
+  ],
+  ambient: [
+    { label: 'MEMBER_3', text: '今晚的菜谱谁来定？' },
+    { label: 'MEMBER_4', text: '我先报一个可乐鸡翅。' },
+  ],
+  runtimeTime: prefixRuntimeTime,
+  persistentMemoryAvailable: true,
+  groupReplyPressure: 'MEDIUM',
+  quotedContext: { text: '上一次讨论的火锅店名单' },
+  webSearch: {
+    used: true,
+    status: 'PASS',
+    results: [
+      { sourceId: 'S1', title: '天气参考页', url: 'https://example.com/weather', snippet: '今天晴，气温适中。' },
+    ],
+  },
+}
+
+function firstDiffIndex(a: string, b: string): number {
+  const shared = Math.min(a.length, b.length)
+  let index = 0
+  while (index < shared && a[index] === b[index]) index += 1
+  return index
+}
+
+await test('Final Answer GROUP user prompt keeps slow-changing sections before volatile context', () => {
+  const prompt = buildUserPrompt([], prefixQuestion, prefixRequest)
+  const markers = [
+    '[Current Requester]',
+    '[Authorized Personal Memory]',
+    '[Authorized Group Memory]',
+    '[Group Conversation Style',
+    '[Member Interaction Profile',
+    '[Conversation Dynamics',
+    '[Recent Group Context]',
+    '[Recent Group Ambient Context',
+    '[Runtime Time: TRUSTED_RUNTIME_FACT]',
+    '[Group Reply Pressure',
+    '[Group Conversational Restraint',
+    '[Runtime Facts]',
+    '[Owner Capability Runtime Fact]',
+    '[CURRENT_REQUEST]',
+    '[QUOTED_CONTEXT]',
+    '[Web Search Status]',
+  ]
+  const indexes = markers.map((marker) => prompt.indexOf(marker))
+  indexes.forEach((index, i) => assert.ok(index >= 0, `missing section: ${markers[i]}`))
+  for (let i = 1; i < indexes.length; i += 1) {
+    assert.ok(indexes[i - 1] < indexes[i], `${markers[i - 1]} must precede ${markers[i]}`)
+  }
+})
+
+await test('ambient-only mutation cannot invalidate slow-changing prefix sections', () => {
+  const a = buildUserPrompt([], prefixQuestion, prefixRequest)
+  const b = buildUserPrompt([], prefixQuestion, {
+    ...prefixRequest,
+    ambient: [
+      { label: 'MEMBER_3', text: '今晚改吃火锅行不行？' },
+      { label: 'MEMBER_4', text: '我先报一个可乐鸡翅。' },
+    ],
+  })
+  const diff = firstDiffIndex(a, b)
+  assert.notEqual(diff, Math.min(a.length, b.length))
+  for (const marker of [
+    '[Authorized Personal Memory]',
+    '[Authorized Group Memory]',
+    '[Group Conversation Style',
+    '[Member Interaction Profile',
+    '[Conversation Dynamics',
+    '[Recent Group Context]',
+    '[Recent Group Ambient Context',
+  ]) {
+    assert.ok(diff > a.indexOf(marker), `first diff must fall after ${marker}`)
+  }
+})
+
+await test('runtime-time-only mutation diverges exactly at Runtime Time', () => {
+  const a = buildUserPrompt([], prefixQuestion, prefixRequest)
+  const b = buildUserPrompt([], prefixQuestion, {
+    ...prefixRequest,
+    runtimeTime: {
+      ...prefixRuntimeTime,
+      utcIso: '2026-09-15T10:00:02.000Z',
+      localDateTime: '2026-09-15T18:00:02',
+    },
+  })
+  const diff = firstDiffIndex(a, b)
+  const runtimeIndex = a.indexOf('[Runtime Time: TRUSTED_RUNTIME_FACT]')
+  assert.ok(diff >= runtimeIndex, 'first diff must fall at or after the Runtime Time section')
+  assert.equal(a.slice(0, runtimeIndex), b.slice(0, runtimeIndex))
+  for (const marker of [
+    '[Authorized Personal Memory]',
+    '[Group Conversation Style',
+    '[Conversation Dynamics',
+    '[Recent Group Context]',
+    '[Recent Group Ambient Context',
+  ]) {
+    assert.ok(runtimeIndex > a.indexOf(marker), `Runtime Time must follow ${marker}`)
+  }
+})
+
+await test('current-question-only mutation keeps every earlier section byte-identical', () => {
+  const a = buildUserPrompt([], prefixQuestion, prefixRequest)
+  const b = buildUserPrompt([], { ...prefixQuestion, text: '明天适合出门吗？' }, prefixRequest)
+  const diff = firstDiffIndex(a, b)
+  const currentRequestIndex = a.indexOf('[CURRENT_REQUEST]')
+  assert.ok(currentRequestIndex > 0)
+  assert.ok(diff > currentRequestIndex, 'first diff must fall inside the current request section')
+})
+
+await test('reordered GROUP prompt preserves every section content', () => {
+  const prompt = buildUserPrompt([], prefixQuestion, prefixRequest)
+  const fragments = [
+    '[Current Requester]', 'identityToken=MEMBER_7',
+    '[Authorized Personal Memory]', 'requester 偏好简洁回答',
+    '[Authorized Group Memory]', '群里每周三晚共享片单',
+    '[Group Conversation Style', 'SAMPLE_COUNT=12', 'MESSAGE_LENGTH=SHORT',
+    '[Member Interaction Profile', 'RESPONSE_DEPTH=NORMAL', 'TONE=CASUAL',
+    '[Conversation Dynamics', 'PARTICIPATION=FOCUSED', 'CONTINUITY=NONE',
+    '[Recent Group Context]', '[Current Requester Active Context]', '上次说的那家店还开着吗？',
+    '[Other Members Active Context]', '周末群里约了爬山。',
+    '[Recent Group Ambient Context', '今晚的菜谱谁来定？', '我先报一个可乐鸡翅。',
+    '[Runtime Time: TRUSTED_RUNTIME_FACT]', 'CURRENT_TIME_UTC=2026-09-15T10:00:01.000Z', 'CURRENT_LOCAL_DATETIME=2026-09-15T18:00:01',
+    '[Group Reply Pressure', 'GROUP_REPLY_PRESSURE=MEDIUM',
+    '[Group Conversational Restraint', 'mode=TASK_NORMAL',
+    '[Runtime Facts]', 'RETRIEVED_MEMORY_COUNT=2', 'PERSISTENT_MEMORY_AVAILABLE=true',
+    '[Owner Capability Runtime Fact]', 'OWNER_ONLY_ACTION_AUTHORIZATION=NOT_AUTHORIZED',
+    'CurrentBotMentioned=true',
+    'CurrentSpeakerLabel=MEMBER_7',
+    '[CURRENT_REQUEST]', '今天天气怎么样？',
+    '[QUOTED_CONTEXT]', '上一次讨论的火锅店名单',
+    '[Web Search Status]', 'WEB_SEARCH_STATUS=PASS', '天气参考页',
+  ]
+  for (const fragment of fragments) {
+    assert.ok(prompt.includes(fragment), `missing content: ${fragment}`)
+  }
+})
+
 console.log(`[PROVIDER_CACHE_USAGE_TEST_SUMMARY] cases=${cases} failures=${failures}`)
 if (failures > 0) {
   process.exitCode = 1
