@@ -1691,6 +1691,8 @@ export class ProductionChatAgent implements AgentExecutor {
       const shadow = classifyWebSearchShadowCandidate(shadowInput)
       const routerLatencyMs = Math.max(0, performance.now() - routerStartedAt)
       let shadowPlannerAction: 'DIRECT' | 'SEARCH' | 'UNAVAILABLE' = 'UNAVAILABLE'
+      let shadowPlannerFailureCategory = 'PLANNER_EXCEPTION'
+      const plannerStartedAt = performance.now()
       try {
         const planner = await this.webSearchPlanner!.plan(
           {
@@ -1726,7 +1728,13 @@ export class ProductionChatAgent implements AgentExecutor {
           : planner.failureReason ?? 'NONE'
         plannerAttempts = planner.attempts ?? 1
         shadowPlannerAction = decisionResult === 'PASS' ? decision.action : 'UNAVAILABLE'
+        // Only fixed categories may enter shadow telemetry, even for injected planners.
+        shadowPlannerFailureCategory = decisionResult === 'PASS' ? 'NONE'
+          : ['INVALID_PROTOCOL', 'IDENTITY_GUARD', 'COMPLETION_ERROR', 'PROVIDER_CONTROL_MARKUP'].includes(failureReason)
+            ? failureReason : 'PLANNER_FAILURE'
       } finally {
+        // Planner resolution includes protocol revalidation, but excludes the router.
+        const plannerLatencyMs = Math.max(0, performance.now() - plannerStartedAt)
         const comparisonEligible = shadow.candidateRoute === 'DIRECT_BYPASS'
         const disagreement = comparisonEligible && shadowPlannerAction !== 'DIRECT'
         emitDiagnostic(
@@ -1741,8 +1749,18 @@ export class ProductionChatAgent implements AgentExecutor {
             plannerAction: shadowPlannerAction,
             // Abstentions are not agreements and must not enter the comparison denominator.
             comparisonEligible,
+            agreement: comparisonEligible && shadowPlannerAction === 'DIRECT',
             disagreement,
             reviewRequired: disagreement,
+            plannerFailureCategory: shadowPlannerAction === 'UNAVAILABLE' && deadline.expired()
+              ? 'REQUEST_DEADLINE' : shadowPlannerFailureCategory,
+            plannerLatencyMs,
+            // Planner's result contract contains no usage. Input tokens may be
+            // joined offline from existing PROVIDER_CACHE_USAGE diagnostics;
+            // absent output/total usage is never estimated or filled with zero.
+            plannerInputTokens: 'NOT_AVAILABLE',
+            plannerOutputTokens: 'NOT_AVAILABLE',
+            plannerTotalTokens: 'NOT_AVAILABLE',
             routerLatencyMs,
             proofChars: shadow.candidateRoute === 'DIRECT_BYPASS' ? shadow.proofChars : 0,
             msgIdToken,
