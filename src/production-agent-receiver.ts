@@ -65,6 +65,7 @@ import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { MemoryExtractor } from './memory-extractor.js'
 import { GROUP_SCOPE_KEYWORDS, isExplicitMemoryCommand, MemoryService } from './memory-service.js'
 import { parseMemoryInspectionIntent, renderMemoryInspection, MEMORY_INSPECTION_PAGE_SIZE } from './memory-inspection.js'
+import { parseRequesterPreferenceIntent } from './requester-preference-management.js'
 import { MemoryStore } from './memory-store.js'
 import { isInternalSpeakerLabel, SpeakerLabelRegistry } from './speaker-labels.js'
 import { sanitizePublicDisplayName } from './public-display-name.js'
@@ -947,6 +948,10 @@ export class ProductionChatAgent implements AgentExecutor {
       timestamp: request.timestamp,
       messageId: request.messageId,
     }
+    const preferenceIntent = !aliasWake && request.conversationType === 'GROUP'
+      ? parseRequesterPreferenceIntent(question.text) : null
+    const preferenceFramingTrusted = request.mentionState === 'MENTIONED' &&
+      spanFacts.trust === 'VALID' && spanFacts.spans.length > 0 && userContentSpan.trust === 'VALID'
     if (request.conversationType === 'GROUP' && !aliasWake) {
       // Retain the inbound turn for the next request. The assembler excludes
       // this event id so it is rendered only as CURRENT_REQUEST this turn.
@@ -1118,10 +1123,24 @@ export class ProductionChatAgent implements AgentExecutor {
       if (selfAddress.handled) {
         return selfAddress.reply
       }
+      const preference = this.memory.tryHandleRequesterPreference?.(memoryRequest) ?? { handled: false, reply: '' }
+      if (preference.handled) return preference.reply
       const explicit = await this.memory.tryHandleExplicit(memoryRequest)
       if (explicit.handled) {
         return explicit.reply
       }
+    }
+
+    if (this.memory === null && preferenceFramingTrusted && preferenceIntent !== null) {
+      const intent = preferenceIntent
+      emitDiagnostic(
+        (line: string) => console.log(line),
+        this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+        'REQUESTER_PREFERENCE_MUTATION',
+        { operation: intent.operation, preference: intent.preference, value: intent.value,
+          role: request.requesterRole, result: 'FAIL', reason: 'STORE_UNAVAILABLE' },
+      )
+      return '记忆功能现在不可用，这个偏好暂时没法修改。'
     }
 
     if (!aliasWake && request.conversationType === 'GROUP') {
@@ -1166,7 +1185,9 @@ export class ProductionChatAgent implements AgentExecutor {
     if (this.memory && !aliasWake) {
       if (request.conversationType === 'GROUP' && userContentSpan.trust !== 'VALID') {
         this.memory.reportUntrustedUserContentSpan(request.requesterRole)
-      } else {
+      } else if (preferenceIntent === null || preferenceFramingTrusted) {
+        // A rejected closed preference command must not re-enter persistence
+        // through automatic extraction. Ordinary chat/context still continues.
         this.memory.observeHumanMessage({
           messageId: request.messageId,
           conversationType: request.conversationType,

@@ -67,6 +67,7 @@ import {
 import { isCurrentRequesterPersonalMemory, isCurrentSelfIdentityQuery } from './memory-relevance.js'
 import {
   admitAutomaticEvidence,
+  deriveMemoryEvidenceConfidence,
   accumulatedRepeatedEvidenceMetadata,
   memoryConfidenceBand,
   REPEATED_EVIDENCE_ADMISSION_THRESHOLD,
@@ -102,7 +103,13 @@ import {
   isExplicitSelfAddressEvidence,
   parseSelfAddressPreference,
   SELF_ADDRESS_PREFERENCE_REJECT_REPLY,
+  normalizeStoredSelfAddressPreference,
 } from './self-address-preference.js'
+import {
+  parseRequesterPreferenceIntent, PRESENTATION_STYLE_SLOTS,
+  requesterPreferenceSetting, requesterPreferenceClearReply,
+  type PresentationPreference,
+} from './requester-preference-management.js'
 import {
   isRequestDeadlineExceeded,
   RequestDeadline,
@@ -401,6 +408,7 @@ export function memberScopeId(conversationId: string, requesterId: string): stri
 interface BufferedEntry {
   messageId: string
   message: MemoryInputMessage
+  preferenceRevisions: Record<PresentationPreference, number>
 }
 
 class PendingBuffer {
@@ -440,6 +448,7 @@ class PendingBuffer {
 }
 
 interface PendingSlot {
+  preferenceRevisions: Record<PresentationPreference, number>
   buffer: PendingBuffer
   conversationType: ConversationType
   conversationId: string
@@ -663,8 +672,9 @@ export class MemoryService {
     this.rememberMessage(observation.messageId)
 
     const key = `${observation.conversationId}\u0000${observation.requesterId}`
-    const slot = this.slots.get(key) ?? {
+    const slot: PendingSlot = this.slots.get(key) ?? {
       buffer: new PendingBuffer(),
+      preferenceRevisions: { ADDRESS: 0, DETAIL: 0, TONE: 0, EMOJI: 0 },
       conversationType: observation.conversationType,
       conversationId: observation.conversationId,
       requesterId: observation.requesterId,
@@ -674,6 +684,7 @@ export class MemoryService {
 
     const count = slot.buffer.add({
       messageId: observation.messageId,
+      preferenceRevisions: { ...slot.preferenceRevisions },
       message: {
         speakerLabel: observation.speakerLabel,
         role: observation.requesterRole,
@@ -823,6 +834,72 @@ export class MemoryService {
     return status === 'WRITTEN' || status === 'SKIPPED'
       ? { handled: true, reply: `好，以后叫你${parsed.nickname}。` }
       : { handled: true, reply: MEMORY_WRITE_FAILURE_REPLY }
+  }
+
+  /** Closed self-preference mutations; no general MEMBER memory write admission. */
+  public tryHandleRequesterPreference(request: ExplicitMemoryRequest): ExplicitMemoryResult {
+    const intent = parseRequesterPreferenceIntent(request.question)
+    if (intent === null || request.conversationType !== 'GROUP') return { handled: false, reply: '' }
+    const emit = (result: 'PASS' | 'NOOP' | 'FAIL', reason: 'NONE' | 'UNTRUSTED_FRAMING' | 'STORE_UNAVAILABLE' | 'IDENTITY_MISSING' | 'ADDRESS_MISMATCH' | 'PERSISTENCE_FAILED'): void => {
+      emitDiagnostic(this.log, this.sink, 'REQUESTER_PREFERENCE_MUTATION', {
+        operation: intent.operation, preference: intent.preference, value: intent.value,
+        role: request.requesterRole, result, reason,
+      })
+    }
+    if (!this.hasTrustedBotMention(request) || !this.hasTrustedUserContentSpan(request)) {
+      emit('FAIL', 'UNTRUSTED_FRAMING')
+      return { handled: false, reply: '' }
+    }
+    if (!request.requesterId.trim() || !request.conversationId.trim()) {
+      emit('FAIL', 'IDENTITY_MISSING')
+      return { handled: true, reply: '这个偏好暂时没法修改。' }
+    }
+    if (!this.store.isEnabled) {
+      emit('FAIL', 'STORE_UNAVAILABLE')
+      return { handled: true, reply: '记忆功能现在不可用，这个偏好暂时没法修改。' }
+    }
+    const authorized = this.filterRequesterScopedRecords(
+      this.readableRecords(this.store.retrieve(this.personalScopeRules(request), this.store.recordCount)), request,
+    ).filter((record) => record.subject === 'CURRENT_REQUESTER')
+    if (intent.operation === 'CLEAR') {
+      const targets = authorized.filter((record) => intent.preference === 'ADDRESS'
+        ? record.kind === 'ADDRESS_PREFERENCE' && normalizeStoredSelfAddressPreference(record.content) !== null
+        : record.kind !== 'ADDRESS_PREFERENCE' && record.memorySlot === PRESENTATION_STYLE_SLOTS[intent.preference])
+      if (intent.preference === 'ADDRESS' && intent.expectedAddress !== undefined &&
+          normalizeStoredSelfAddressPreference(targets[0]?.content ?? '') !== intent.expectedAddress) {
+        emit('NOOP', 'ADDRESS_MISMATCH')
+        return { handled: true, reply: '没有匹配当前自定义称呼，未作修改。' }
+      }
+      const status = this.store.retireCurrentPreference(targets, intent.preference, this.now())
+      const succeeded = status === 'WRITTEN' || status === 'SKIPPED'
+      if (succeeded) this.invalidatePendingPreferenceEvidence(request, intent.preference)
+      emit(status === 'WRITTEN' ? 'PASS' : status === 'SKIPPED' ? 'NOOP' : 'FAIL', succeeded ? 'NONE' : 'PERSISTENCE_FAILED')
+      return { handled: true, reply: succeeded ? requesterPreferenceClearReply(intent.preference, status === 'WRITTEN') : '这个偏好没有保存成功。' }
+    }
+    const setting = requesterPreferenceSetting(intent)
+    const now = this.now()
+    const status = this.store.upsertCurrentSlot({
+      memoryId: this.idFactory(), scopeType: this.personalScope(request.requesterRole), scopeId: this.personalScopeId(request),
+      content: setting.content, contentHash: '', visibility: 'SHARED', origin: 'EXPLICIT_SELF_PREFERENCE',
+      sourceConversationType: 'GROUP', sourceConversationId: request.conversationId, sourceSenderId: request.requesterId,
+      createdAt: now, updatedAt: now, isDeleted: false, kind: 'SOFT_STYLE_PREFERENCE', subject: 'CURRENT_REQUESTER',
+      memorySlot: PRESENTATION_STYLE_SLOTS[intent.preference], evidenceType: 'EXPLICIT_PREFERENCE',
+      confidence: deriveMemoryEvidenceConfidence('EXPLICIT_PREFERENCE')!, evidenceCount: 1, firstEvidenceAt: now, lastEvidenceAt: now,
+    }, authorized)
+    const succeeded = status.status === 'WRITTEN' || status.status === 'SKIPPED'
+    if (succeeded) this.invalidatePendingPreferenceEvidence(request, intent.preference)
+    emit(status.status === 'WRITTEN' ? 'PASS' : status.status === 'SKIPPED' ? 'NOOP' : 'FAIL', succeeded ? 'NONE' : 'PERSISTENCE_FAILED')
+    return { handled: true, reply: succeeded ? setting.reply : '这个偏好没有保存成功。' }
+  }
+
+  /** Old buffered or in-flight evidence cannot undo a later explicit command. */
+  private invalidatePendingPreferenceEvidence(request: ExplicitMemoryRequest, preference: PresentationPreference): void {
+    for (const slot of this.slots.values()) {
+      if (this.personalScope(slot.requesterRole) === this.personalScope(request.requesterRole) &&
+          this.personalScopeId(slot) === this.personalScopeId(request)) {
+        slot.preferenceRevisions[preference] += 1
+      }
+    }
   }
 
   /**
@@ -1237,6 +1314,24 @@ export class MemoryService {
           continue
         }
 
+        const stylePreferences = Object.keys(PRESENTATION_STYLE_SLOTS) as Array<Exclude<PresentationPreference, 'ADDRESS'>>
+        const slottedPreference = stylePreferences.find((value) => PRESENTATION_STYLE_SLOTS[value] === built.record.memorySlot)
+        // Old unslotted style candidates can also override the profile. Keep
+        // existing stored legacy facts, but do not admit stale new candidates.
+        const preferences: PresentationPreference[] = built.record.kind === 'ADDRESS_PREFERENCE' ? ['ADDRESS'] :
+          slottedPreference !== undefined ? [slottedPreference] :
+            built.record.kind === 'SOFT_STYLE_PREFERENCE' ? stylePreferences : []
+        const stalePreference = (candidate.evidenceRefs ?? []).some((reference) => {
+          if (typeof reference !== 'string') return false
+          const match = /^M([1-9]\d*)$/u.exec(reference)
+          const entry = match === null ? undefined : batch[Number(match[1]) - 1]
+          return entry !== undefined && preferences.some((preference) => entry.preferenceRevisions[preference] !== slot.preferenceRevisions[preference])
+        })
+        if (stalePreference) {
+          this.emit('MEMORY_WRITE', { scope: built.record.scopeType, visibility: 'SHARED', result: 'SKIPPED', reason: 'STALE_PRESENTATION_PREFERENCE_EVIDENCE' })
+          skipped += 1
+          continue
+        }
         const temporalSlot = isEligibleCurrentSlotRecord(built.record)
         const slotWrite = temporalSlot
           ? this.store.upsertCurrentSlot(built.record)

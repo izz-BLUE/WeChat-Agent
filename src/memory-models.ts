@@ -37,7 +37,7 @@ export type MemoryScopeType =
 
 export type MemoryVisibility = 'PRIVATE' | 'SHARED'
 
-export type MemoryOrigin = 'AUTOMATIC' | 'EXPLICIT_OWNER' | 'EXPLICIT_SELF_ADDRESS'
+export type MemoryOrigin = 'AUTOMATIC' | 'EXPLICIT_OWNER' | 'EXPLICIT_SELF_ADDRESS' | 'EXPLICIT_SELF_PREFERENCE'
 
 export type MemoryWriteStatus = 'WRITTEN' | 'SKIPPED' | 'FAILED' | 'DISABLED' | 'INVALID'
 

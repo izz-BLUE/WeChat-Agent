@@ -9,6 +9,7 @@ export const MEMORY_INSPECTION_ITEM_CHARS = 40
 
 export type MemoryInspectionSourceClass =
   | 'SELF_ADDRESS_SET'
+  | 'SELF_PREFERENCE_SET'
   | 'EXPLICITLY_SAVED'
   | 'EXPLICIT_SELF_STATEMENT'
   | 'EXPLICIT_PREFERENCE'
@@ -52,6 +53,11 @@ export function parseMemoryInspectionIntent(text: string): MemoryInspectionInten
 
 export function memoryInspectionSourceClass(record: Pick<MemoryRecord, 'origin' | 'evidenceType'>): MemoryInspectionSourceClass {
   if (record.origin === 'EXPLICIT_SELF_ADDRESS') return 'SELF_ADDRESS_SET'
+  if (record.origin === 'EXPLICIT_SELF_PREFERENCE') {
+    if (record.evidenceType === 'EXPLICIT_PREFERENCE') return 'SELF_PREFERENCE_SET'
+    if (record.evidenceType === 'EXPLICIT_OWNER_COMMAND') return 'EXPLICITLY_SAVED'
+    return 'LEGACY_UNKNOWN'
+  }
   if (record.origin === 'EXPLICIT_OWNER') return 'EXPLICITLY_SAVED'
   if (record.origin === 'AUTOMATIC') {
     switch (record.evidenceType) {
@@ -91,6 +97,7 @@ export function projectMemoryInspectionContent(record: MemoryRecord, protectedId
 
 const SOURCE_TEXT: Record<MemoryInspectionSourceClass, string> = {
   SELF_ADDRESS_SET: '你明确设置过这个称呼',
+  SELF_PREFERENCE_SET: '你明确设置过这个偏好',
   EXPLICITLY_SAVED: '明确保存的记忆',
   EXPLICIT_SELF_STATEMENT: '你明确说过的个人信息',
   EXPLICIT_PREFERENCE: '你明确表达过的偏好',
