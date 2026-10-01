@@ -1185,6 +1185,7 @@ export class ProductionChatAgent implements AgentExecutor {
     const memberInteractionProfile = request.conversationType === 'GROUP'
       ? deriveMemberInteractionProfile({
           authorizedPersonalMemory: memory.filter((item) => item.scope === 'PERSONAL'),
+          currentSpeakerLabel: label,
           recentRequesterActiveContext: mixedGroupContext?.requesterLocalContext ?? activeContext.currentRequester,
           groupStyle,
         })

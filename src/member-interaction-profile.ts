@@ -2,10 +2,12 @@
  * Deterministic, transient presentation hints for the current requester.
  *
  * This is deliberately not a person profile. The input is the already-authorized
- * personal-memory view plus the already-split recent requester turns; the output
+ * personal-memory view plus scoped recent turns with internal speaker provenance; the output
  * contains only bounded presentation enums and never retains their text.
  */
 import type { ChatPromptMessage, MemoryPromptItem } from './chat.js'
+import { ASSISTANT_LABEL } from './group-ambient-context.js'
+import { isInternalSpeakerLabel } from './speaker-labels.js'
 import {
   observeGroupStyle,
   type GroupStyleMessageLength,
@@ -29,8 +31,10 @@ export interface MemberInteractionProfile {
 export interface MemberInteractionProfileInput {
   /** Already-authorized PERSONAL items for the current requester only. */
   authorizedPersonalMemory?: readonly MemoryPromptItem[]
-  /** Already split active turns authored by the current requester. */
-  recentRequesterActiveContext: readonly Pick<ChatPromptMessage, 'text'>[]
+  /** Trusted internal requester label; absent/invalid means no requester observation. */
+  currentSpeakerLabel?: string
+  /** Keep internal speaker provenance even when the scoped view includes assistant turns. */
+  recentRequesterActiveContext: readonly Pick<ChatPromptMessage, 'senderName' | 'text'>[]
   /** Group-wide style may shape presentation hints, but never response depth. */
   groupStyle?: GroupStyleProfile
 }
@@ -58,8 +62,14 @@ export function deriveMemberInteractionProfile(
   input: MemberInteractionProfileInput,
 ): MemberInteractionProfile {
   const personalPreference = readExplicitPreference(input.authorizedPersonalMemory ?? [])
+  const requesterLabel = typeof input.currentSpeakerLabel === 'string' &&
+    input.currentSpeakerLabel !== ASSISTANT_LABEL &&
+    isInternalSpeakerLabel(input.currentSpeakerLabel)
+    ? input.currentSpeakerLabel
+    : undefined
   const requesterMessages = input.recentRequesterActiveContext.filter(
-    (message) => typeof message.text === 'string' && message.text.trim().length > 0,
+    (message) => requesterLabel !== undefined && message.senderName === requesterLabel &&
+      typeof message.text === 'string' && message.text.trim().length > 0,
   )
   const requesterStyle = requesterMessages.length === 0
     ? undefined
