@@ -44,6 +44,7 @@ import {
   type MemoryWriteStatus,
 } from './memory-models.js'
 import { isMemoryEvidenceType, type MemoryEvidenceMetadata } from './memory-evidence.js'
+import { PRESENTATION_STYLE_SLOTS, type PresentationPreference } from './requester-preference-management.js'
 
 export const MEMORY_STORE_SCHEMA_VERSION = 1
 
@@ -158,14 +159,18 @@ export class MemoryStore {
   }
 
   /** Atomically replace the active record(s) for one admitted personal slot. */
-  public upsertCurrentSlot(record: MemoryRecord): CurrentSlotWriteResult {
+  public upsertCurrentSlot(record: MemoryRecord, authorizedPrevious: readonly MemoryRecord[] = []): CurrentSlotWriteResult {
     if (!this.enabled) {
       return { status: 'DISABLED', action: 'SKIP', replacedCount: 0 }
     }
     if ((record.scopeType !== 'OWNER' && record.scopeType !== 'MEMBER') ||
         record.scopeId.trim().length === 0 ||
         record.subject !== 'CURRENT_REQUESTER' ||
-        record.origin !== 'AUTOMATIC' ||
+        (record.origin !== 'AUTOMATIC' && record.origin !== 'EXPLICIT_SELF_PREFERENCE') ||
+        (record.origin === 'EXPLICIT_SELF_PREFERENCE' &&
+          (record.visibility !== 'SHARED' || record.kind !== 'SOFT_STYLE_PREFERENCE' ||
+            !Object.values(PRESENTATION_STYLE_SLOTS).includes(record.memorySlot as typeof PRESENTATION_STYLE_SLOTS.DETAIL) ||
+            record.evidenceType !== 'EXPLICIT_PREFERENCE')) ||
         record.kind === 'ADDRESS_PREFERENCE' ||
         record.isDeleted ||
         !isMemorySlot(record.memorySlot) ||
@@ -184,12 +189,17 @@ export class MemoryStore {
       .filter(({ existing }) =>
         !existing.isDeleted &&
         existing.scopeType === record.scopeType &&
-        existing.scopeId === record.scopeId &&
+        (record.origin === 'AUTOMATIC' ? existing.scopeId === record.scopeId :
+          authorizedPrevious.some((prior) => prior.memoryId === existing.memoryId &&
+            prior.scopeType === existing.scopeType && prior.scopeId === existing.scopeId)) &&
+        (record.origin !== 'EXPLICIT_SELF_PREFERENCE' || (existing.visibility === 'SHARED' && existing.kind !== 'ADDRESS_PREFERENCE')) &&
         existing.subject === 'CURRENT_REQUESTER' &&
         existing.memorySlot === record.memorySlot,
       )
 
-    if (matches.length === 1 && matches[0]?.existing.contentHash === hash) {
+    if (matches.length === 1 && matches[0]?.existing.contentHash === hash &&
+        matches[0].existing.scopeId === record.scopeId &&
+        (record.origin !== 'EXPLICIT_SELF_PREFERENCE' || matches[0].existing.origin === 'EXPLICIT_SELF_PREFERENCE')) {
       return { status: 'SKIPPED', action: 'SKIP', replacedCount: 0 }
     }
 
@@ -207,6 +217,28 @@ export class MemoryStore {
       return { status: 'FAILED', action, replacedCount: 0 }
     }
     return { status: 'WRITTEN', action, replacedCount: matches.length }
+  }
+
+  /** Atomic retirement of already-authorized, exact current personal preferences. */
+  public retireCurrentPreference(authorized: readonly MemoryRecord[], preference: PresentationPreference, updatedAt: number): MemoryWriteStatus {
+    if (!this.enabled) return 'DISABLED'
+    const targets = new Map(authorized.map((record) => [record.memoryId, record]))
+    const previous = this.records
+    let changed = false
+    this.records = this.records.map((record) => {
+      const target = targets.get(record.memoryId)
+      const matches = target !== undefined && target.scopeType === record.scopeType && target.scopeId === record.scopeId &&
+        (record.scopeType === 'OWNER' || record.scopeType === 'MEMBER') && record.visibility === 'SHARED' &&
+        !record.isDeleted && record.subject === 'CURRENT_REQUESTER' &&
+        (preference === 'ADDRESS' ? record.kind === 'ADDRESS_PREFERENCE' :
+          record.kind !== 'ADDRESS_PREFERENCE' && record.memorySlot === PRESENTATION_STYLE_SLOTS[preference])
+      if (!matches) return record
+      changed = true
+      return { ...record, isDeleted: true, updatedAt }
+    })
+    if (!changed) { this.records = previous; return 'SKIPPED' }
+    if (!this.save()) { this.records = previous; return 'FAILED' }
+    return 'WRITTEN'
   }
 
   /**
@@ -569,7 +601,7 @@ function parseRecord(value: unknown): MemoryRecord | null {
   if (typeof record.content !== 'string' || record.content.length === 0) return null
   if (typeof record.contentHash !== 'string' || record.contentHash.length === 0) return null
   if (typeof visibility !== 'string' || !VISIBILITIES.includes(visibility as MemoryVisibility)) return null
-  if (record.origin !== 'AUTOMATIC' && record.origin !== 'EXPLICIT_OWNER' && record.origin !== 'EXPLICIT_SELF_ADDRESS') return null
+  if (record.origin !== 'AUTOMATIC' && record.origin !== 'EXPLICIT_OWNER' && record.origin !== 'EXPLICIT_SELF_ADDRESS' && record.origin !== 'EXPLICIT_SELF_PREFERENCE') return null
   if (record.kind !== undefined &&
       (typeof record.kind !== 'string' || !MEMORY_KINDS.includes(record.kind as MemoryKind))) return null
   if (record.subject !== undefined &&
