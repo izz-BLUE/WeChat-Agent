@@ -64,6 +64,7 @@ import {
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { MemoryExtractor } from './memory-extractor.js'
 import { GROUP_SCOPE_KEYWORDS, isExplicitMemoryCommand, MemoryService } from './memory-service.js'
+import { parseMemoryInspectionIntent, renderMemoryInspection, MEMORY_INSPECTION_PAGE_SIZE } from './memory-inspection.js'
 import { MemoryStore } from './memory-store.js'
 import { isInternalSpeakerLabel, SpeakerLabelRegistry } from './speaker-labels.js'
 import { sanitizePublicDisplayName } from './public-display-name.js'
@@ -1120,6 +1121,29 @@ export class ProductionChatAgent implements AgentExecutor {
       const explicit = await this.memory.tryHandleExplicit(memoryRequest)
       if (explicit.handled) {
         return explicit.reply
+      }
+    }
+
+    if (!aliasWake && request.conversationType === 'GROUP') {
+      const inspection = parseMemoryInspectionIntent(question.text)
+      // Anchored list grammar never overlaps mutation commands. Preserve the
+      // established mutation priority and the ordinary context / ACK lifecycle.
+      if (inspection !== null && !isExplicitMemoryCommand(question.text)) {
+        if (this.memory) {
+          return renderMemoryInspection(this.memory.inspectRequesterMemory(request, inspection.page))
+        }
+        emitDiagnostic(
+          (line: string) => console.log(line),
+          this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+          'MEMORY_INSPECTION',
+          {
+            intent: inspection.intent, role: request.requesterRole,
+            page: inspection.page, pageSize: MEMORY_INSPECTION_PAGE_SIZE,
+            returnedCount: 0, hasMore: false, truncated: false,
+            result: 'FAIL', reason: 'STORE_UNAVAILABLE',
+          },
+        )
+        return '记忆功能现在不可用，暂时没法查看。'
       }
     }
 

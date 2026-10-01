@@ -87,6 +87,15 @@ import {
 } from './authorized-memory-working-set.js'
 import { MemoryExtractor, type StructuredCompletion } from './memory-extractor.js'
 import type { MemoryStore } from './memory-store.js'
+import {
+  MEMORY_INSPECTION_PAGE_SIZE,
+  MEMORY_INSPECTION_MAX_PAGE,
+  MEMORY_INSPECTION_MAX_SCAN,
+  MEMORY_INSPECTION_ITEM_CHARS,
+  memoryInspectionSourceClass,
+  projectMemoryInspectionContent,
+  type MemoryInspectionResult,
+} from './memory-inspection.js'
 import type { ConversationType, RequesterRole } from './message-contract.js'
 import {
   AddressPreferenceSafetyPolicy,
@@ -881,6 +890,70 @@ export class MemoryService {
       result: 'PASS',
     })
     return [...workingSet.items]
+  }
+
+  /** Read-only personal listing; never uses relevance ranking or chat budgets. */
+  public inspectRequesterMemory(
+    request: Pick<MemoryReadRequest, 'conversationType' | 'conversationId' | 'requesterId' | 'requesterRole'>,
+    page = 1,
+  ): MemoryInspectionResult {
+    const finish = (result: MemoryInspectionResult): MemoryInspectionResult => {
+      emitDiagnostic(this.log, this.sink, 'MEMORY_INSPECTION', {
+        intent: 'SELF_LIST', role: request.requesterRole,
+        page: result.page, pageSize: result.pageSize,
+        returnedCount: result.items.length, hasMore: result.hasMore,
+        truncated: result.truncated, result: result.result, reason: result.reason,
+      })
+      return result
+    }
+    const empty: MemoryInspectionResult = {
+      items: [], page: Number.isSafeInteger(page) && page >= 1 && page <= MEMORY_INSPECTION_MAX_PAGE ? page : 1,
+      pageSize: MEMORY_INSPECTION_PAGE_SIZE, hasMore: false, truncated: false,
+      result: 'EMPTY', reason: 'NONE',
+    }
+    if (!Number.isSafeInteger(page) || page < 1 || page > MEMORY_INSPECTION_MAX_PAGE) {
+      return finish({ ...empty, reason: 'OUT_OF_RANGE' })
+    }
+    if (request.conversationType !== 'GROUP') return finish({ ...empty, result: 'FAIL', reason: 'GROUP_REQUIRED' })
+    if (!request.conversationId.trim() || !request.requesterId.trim()) {
+      return finish({ ...empty, result: 'FAIL', reason: 'IDENTITY_MISSING' })
+    }
+    if (!this.store.isEnabled) return finish({ ...empty, result: 'FAIL', reason: 'STORE_UNAVAILABLE' })
+
+    const candidates = this.store.retrieve(this.personalScopeRules(request), MEMORY_INSPECTION_MAX_SCAN)
+    const readable = this.filterRequesterScopedRecords(this.readableRecords(candidates), request)
+    // Historical text may mention another candidate's metadata as a bare value.
+    // Keep the bounded metadata set inside the service, never in the view DTO.
+    const protectedValues = [...new Set([
+      request.requesterId, request.conversationId,
+      ...candidates.flatMap((record) => [
+        record.memoryId, record.scopeId, record.contentHash,
+        record.sourceSenderId, record.sourceConversationId,
+      ]),
+    ].filter((value): value is string => value !== null && value.trim().length > 0))]
+      .sort((left, right) => right.length - left.length)
+    const projected = readable.map((record) => ({
+      content: projectMemoryInspectionContent(record, protectedValues),
+      kind: record.kind,
+      sourceClass: memoryInspectionSourceClass(record),
+    })).filter((item) => item.content.length > 0)
+    const offset = (page - 1) * MEMORY_INSPECTION_PAGE_SIZE
+    const selected = projected.slice(offset, offset + MEMORY_INSPECTION_PAGE_SIZE)
+    const contentTruncated = selected.some((item) => item.content.length > MEMORY_INSPECTION_ITEM_CHARS)
+    const items = selected.map((item) => ({
+      ...item,
+      content: item.content.length > MEMORY_INSPECTION_ITEM_CHARS
+        ? item.content.slice(0, MEMORY_INSPECTION_ITEM_CHARS - 1).replace(/[\ud800-\udbff]$/u, '') + '…'
+        : item.content,
+    }))
+    return finish({
+      ...empty, items,
+      hasMore: page < MEMORY_INSPECTION_MAX_PAGE && projected.length > offset + MEMORY_INSPECTION_PAGE_SIZE,
+      truncated: contentTruncated || candidates.length === MEMORY_INSPECTION_MAX_SCAN ||
+        projected.length > MEMORY_INSPECTION_MAX_PAGE * MEMORY_INSPECTION_PAGE_SIZE,
+      result: items.length > 0 ? 'PASS' : 'EMPTY',
+      reason: items.length === 0 && page > 1 ? 'OUT_OF_RANGE' : 'NONE',
+    })
   }
 
   /** Historical `TryHandleExplicitAsync`, OWNER-only through the trusted role. */
