@@ -105,6 +105,7 @@ import {
   PersistentRuntimeLogSink,
   type TokenCorrelationState,
 } from './persistent-runtime-log.js'
+import { classifyWebSearchShadowCandidate, type WebSearchShadowInput } from './web-search-router.js'
 import { createRuntimeTimeFacts, type RuntimeClock, type RuntimeTimeFacts } from './runtime-time.js'
 import { observeGroupStyle } from './group-style.js'
 import { deriveGroupReplyPressure, observeConversationDynamics } from './conversation-dynamics.js'
@@ -1209,6 +1210,41 @@ export class ProductionChatAgent implements AgentExecutor {
           deadline,
           msgIdToken,
           mixedGroupContext,
+          undefined,
+          {
+            canonicalQuestion: question.text,
+            // These facts come from canonical admission and the local pipeline,
+            // never from user-provided text. Reaching here proves handlers did
+            // not consume this turn; alias wake takes the separate branch above.
+            admission: {
+              plannerEligible: true,
+              plannerEnabled: this.webSearchPlanner !== null,
+              metadataComplete: request.requesterSource === 'Signature' &&
+                request.senderId === request.requesterId &&
+                request.requesterId.length > 0 && request.conversationId.length > 0 &&
+                request.requesterId !== request.conversationId && request.messageId.length > 0 &&
+                request.rawText !== undefined && spanFacts.trust === 'VALID' && spanFacts.spans.length > 0 &&
+                userContentSpan.span != null,
+              conversationType: request.conversationType,
+              mentionState: request.mentionState,
+              userContentSpanTrust: userContentSpan.trust,
+              rawMessageType: request.metadata?.rawMessageType,
+              aliasWake,
+              sideEffectHandlingComplete: true,
+            },
+            recentContext: window.messages,
+            currentRequesterActiveContext: activeContext.currentRequester,
+            otherMemberActiveContext: activeContext.otherMembers,
+            requesterLocalContext: mixedGroupContext?.requesterLocalContext,
+            recentGroupAmbient: mixedGroupContext?.recentGroupAmbient,
+            topicContext: mixedGroupContext?.topicContext,
+            authorizedMemory: memory,
+            // AgentRequest's normalized optional quote contract explicitly
+            // omits absent quotes. Only this producer projects absence to null;
+            // the pure classifier rejects unknown/undefined quote metadata.
+            quotedContext: request.quotedContext ?? null,
+            conversationDynamics,
+          },
         )
     const webSearch = webSearchResolution.context
     const adaptiveSearchRecovery = webSearchResolution.plannerAction === 'DIRECT'
@@ -1637,6 +1673,7 @@ export class ProductionChatAgent implements AgentExecutor {
     msgIdToken: string,
     mixedGroupContext?: GroupConversationContext,
     forcedDecision?: WebSearchDecision,
+    shadowInput?: WebSearchShadowInput,
   ): Promise<WebSearchResolution> {
     if (this.webSearchPlanner === null && forcedDecision === undefined) {
       return { plannerAction: 'UNAVAILABLE' }
@@ -1650,39 +1687,86 @@ export class ProductionChatAgent implements AgentExecutor {
       decision = forcedDecision
     } else {
       deadline.mark('WEB_SEARCH_PLANNER')
-      const planner = await this.webSearchPlanner!.plan(
-        {
-          question,
-          recentContext,
-          ambient,
-          authorizedMemory,
-          runtimeTime,
-          currentRequesterActiveContext: request.conversationType === 'GROUP'
-            ? activeContext.currentRequester
-            : undefined,
-          otherMemberActiveContext: request.conversationType === 'GROUP'
-            ? activeContext.otherMembers
-            : undefined,
-          groupConversationContext: mixedGroupContext,
-          conversationDynamics,
-        },
-        guardValues(request),
-        deadline,
-        msgIdToken,
-      )
-      deadline.throwIfExpired()
-      const revalidated = parseWebSearchDecisionProtocol(
-        formatWebSearchDecisionProtocol(planner.decision),
-        guardValues(request),
-      )
-      decision = planner.result === 'PASS' && revalidated.valid
-        ? revalidated.decision
-        : { action: 'DIRECT' as const, query: null, reasonCode: 'DIRECT_SUFFICIENT' as const, mode: 'GENERAL' as const, recencyWindow: 'NONE' as const }
-      decisionResult = planner.result === 'PASS' && revalidated.valid ? 'PASS' : 'FAIL'
-      failureReason = planner.result === 'PASS' && !revalidated.valid
-        ? revalidated.failureReason
-        : planner.failureReason ?? 'NONE'
-      plannerAttempts = planner.attempts ?? 1
+      const routerStartedAt = performance.now()
+      const shadow = classifyWebSearchShadowCandidate(shadowInput)
+      const routerLatencyMs = Math.max(0, performance.now() - routerStartedAt)
+      let shadowPlannerAction: 'DIRECT' | 'SEARCH' | 'UNAVAILABLE' = 'UNAVAILABLE'
+      let shadowPlannerFailureCategory = 'PLANNER_EXCEPTION'
+      const plannerStartedAt = performance.now()
+      try {
+        const planner = await this.webSearchPlanner!.plan(
+          {
+            question,
+            recentContext,
+            ambient,
+            authorizedMemory,
+            runtimeTime,
+            currentRequesterActiveContext: request.conversationType === 'GROUP'
+              ? activeContext.currentRequester
+              : undefined,
+            otherMemberActiveContext: request.conversationType === 'GROUP'
+              ? activeContext.otherMembers
+              : undefined,
+            groupConversationContext: mixedGroupContext,
+            conversationDynamics,
+          },
+          guardValues(request),
+          deadline,
+          msgIdToken,
+        )
+        deadline.throwIfExpired()
+        const revalidated = parseWebSearchDecisionProtocol(
+          formatWebSearchDecisionProtocol(planner.decision),
+          guardValues(request),
+        )
+        decision = planner.result === 'PASS' && revalidated.valid
+          ? revalidated.decision
+          : { action: 'DIRECT' as const, query: null, reasonCode: 'DIRECT_SUFFICIENT' as const, mode: 'GENERAL' as const, recencyWindow: 'NONE' as const }
+        decisionResult = planner.result === 'PASS' && revalidated.valid ? 'PASS' : 'FAIL'
+        failureReason = planner.result === 'PASS' && !revalidated.valid
+          ? revalidated.failureReason
+          : planner.failureReason ?? 'NONE'
+        plannerAttempts = planner.attempts ?? 1
+        shadowPlannerAction = decisionResult === 'PASS' ? decision.action : 'UNAVAILABLE'
+        // Only fixed categories may enter shadow telemetry, even for injected planners.
+        shadowPlannerFailureCategory = decisionResult === 'PASS' ? 'NONE'
+          : ['INVALID_PROTOCOL', 'IDENTITY_GUARD', 'COMPLETION_ERROR', 'PROVIDER_CONTROL_MARKUP'].includes(failureReason)
+            ? failureReason : 'PLANNER_FAILURE'
+      } finally {
+        // Planner resolution includes protocol revalidation, but excludes the router.
+        const plannerLatencyMs = Math.max(0, performance.now() - plannerStartedAt)
+        const comparisonEligible = shadow.candidateRoute === 'DIRECT_BYPASS'
+        const disagreement = comparisonEligible && shadowPlannerAction !== 'DIRECT'
+        emitDiagnostic(
+          (line: string) => console.log(line),
+          this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-web-search') : undefined,
+          'WEB_SEARCH_ROUTE_SHADOW',
+          {
+            mode: 'SHADOW',
+            candidateRoute: shadow.candidateRoute,
+            candidateReason: shadow.reason,
+            plannerInvoked: true,
+            plannerAction: shadowPlannerAction,
+            // Abstentions are not agreements and must not enter the comparison denominator.
+            comparisonEligible,
+            agreement: comparisonEligible && shadowPlannerAction === 'DIRECT',
+            disagreement,
+            reviewRequired: disagreement,
+            plannerFailureCategory: shadowPlannerAction === 'UNAVAILABLE' && deadline.expired()
+              ? 'REQUEST_DEADLINE' : shadowPlannerFailureCategory,
+            plannerLatencyMs,
+            // Planner's result contract contains no usage. Input tokens may be
+            // joined offline from existing PROVIDER_CACHE_USAGE diagnostics;
+            // absent output/total usage is never estimated or filled with zero.
+            plannerInputTokens: 'NOT_AVAILABLE',
+            plannerOutputTokens: 'NOT_AVAILABLE',
+            plannerTotalTokens: 'NOT_AVAILABLE',
+            routerLatencyMs,
+            proofChars: shadow.candidateRoute === 'DIRECT_BYPASS' ? shadow.proofChars : 0,
+            msgIdToken,
+          },
+        )
+      }
     }
     emitDiagnostic(
       (line: string) => console.log(line),
