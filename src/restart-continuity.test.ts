@@ -344,7 +344,7 @@ await test('real receiver saves canonical trusted suffix and exact guarded rende
   const h = fixture(file, [draft])
   try {
     const prefix = 'RAW_ENVELOPE_SECRET\n', rawText = `${prefix}@椰椰\u2005比较方案A和方案B`
-    const req = request('比较方案A和方案B', { quotedContext: { text: 'PRIVATE_QUOTE_SECRET' }, rawText, text: rawText,
+    const req = request('比较方案A和方案B', { quotedContext: { text: 'PRIVATE_QUOTE_SECRET', speakerRelation: 'UNKNOWN' }, rawText, text: rawText,
       botMentionSpans: { trust: 'VALID', spans: [{ start: prefix.length, length: 4 }] },
       userContentSpan: { trust: 'VALID', span: { start: prefix.length, length: rawText.length - prefix.length } } })
     const answer = await h.agent.complete(req); assert(!existsSync(file)); assert(!answer.includes('UNSENT_DRAFT_SECRET'))

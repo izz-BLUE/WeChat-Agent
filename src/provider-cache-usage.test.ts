@@ -240,7 +240,7 @@ const prefixRequest: ChatRequestContext = {
   runtimeTime: prefixRuntimeTime,
   persistentMemoryAvailable: true,
   groupReplyPressure: 'MEDIUM',
-  quotedContext: { text: '上一次讨论的火锅店名单' },
+  quotedContext: { text: '上一次讨论的火锅店名单', speakerRelation: 'UNKNOWN' },
   webSearch: {
     used: true,
     status: 'PASS',
