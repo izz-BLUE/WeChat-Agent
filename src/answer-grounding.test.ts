@@ -27,7 +27,7 @@ import type { MemoryScopeType } from './memory-models.js'
 import { MemoryService } from './memory-service.js'
 import { MemoryStore, memoryFileIn } from './memory-store.js'
 import { normalizeRawHookMessage, type InboundMessage, type RawHookMessage } from './message-contract.js'
-import { ProductionChatAgent } from './production-agent-receiver.js'
+import { ProductionChatAgent, REQUEST_FAILURE_FALLBACK_REPLY } from './production-agent-receiver.js'
 import { YEYE_REPLY_SIGNATURE } from './chat-renderer.js'
 import { isInternalSpeakerLabel } from './speaker-labels.js'
 
@@ -256,14 +256,9 @@ async function withCapturedLogs<T>(run: () => Promise<T>): Promise<{ result: T; 
   }
 }
 
-async function expectRefusal(run: () => Promise<unknown>, message: string): Promise<void> {
-  let failed = false
-  try {
-    await run()
-  } catch {
-    failed = true
-  }
-  assert(failed, message)
+async function expectSafeFailureFeedback(run: () => Promise<string>, message: string): Promise<void> {
+  const reply = await run()
+  assert(reply === `${REQUEST_FAILURE_FALLBACK_REPLY}${YEYE_REPLY_SIGNATURE}`, message)
 }
 
 // ------------------------------------------------------------------ the cases
@@ -563,7 +558,7 @@ async function testFinalAnswerBoundaryUnchanged(): Promise<void> {
 
   const reasoningOnly = createFixture({ answers: [{ content: '', reasoning: '内部推理' }] })
   try {
-    await expectRefusal(
+    await expectSafeFailureFeedback(
       () => reasoningOnly.ask({ msgId: 'boundary-2', text: '@椰椰 你好' }),
       'a reasoning-only answer was accepted as a reply',
     )
@@ -573,7 +568,7 @@ async function testFinalAnswerBoundaryUnchanged(): Promise<void> {
 
   const unterminated = createFixture({ answers: [{ content: '你好<think>没有闭合的推理' }] })
   try {
-    await expectRefusal(
+    await expectSafeFailureFeedback(
       () => unterminated.ask({ msgId: 'boundary-3', text: '@椰椰 你好' }),
       'an unterminated thinking tag was sent',
     )
@@ -603,7 +598,7 @@ async function testRawIdentityEchoIsNeverSent(): Promise<void> {
   const fixture = createFixture({ answers: [{ content: `你的内部编号是 ${rawValue}，我记住了。` }] })
   try {
     const { logs } = await withCapturedLogs(async () => {
-      await expectRefusal(
+      await expectSafeFailureFeedback(
         () => fixture.ask({ signature: rawValue, msgId: 'raw-1', text: '@椰椰 我是谁？' }),
         'a raw requester id echo was sent to the group',
       )

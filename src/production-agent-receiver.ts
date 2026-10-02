@@ -155,6 +155,8 @@ function assistantOriginForIntent(intent: ProactiveOutboundIntent): AssistantMes
   }
 }
 
+export const REQUEST_FAILURE_FALLBACK_REPLY = '这次没处理好，稍后再问我一次。'
+
 function finalizeYeyeReply(
   answer: string,
   reportSignature = false,
@@ -850,7 +852,7 @@ export class ProductionChatAgent implements AgentExecutor {
     const deadline = this.requestDeadlineFactory(this.requestDeadlineMs)
     const msgIdToken = this.persistentLog?.shortIdFor(request.messageId) ?? identityToken(request.messageId).slice(0, 6)
     const deadlineDiagnostics: RequestDeadlineDiagnostics = {}
-    let result: 'COMPLETED' | 'DEADLINE_FALLBACK' = 'COMPLETED'
+    let result: 'COMPLETED' | 'DEADLINE_FALLBACK' | 'FAILURE_FALLBACK' | 'FAILED' = 'COMPLETED'
     try {
       const answer = await this.completeWithinDeadline(request, deadline, msgIdToken, deadlineDiagnostics)
       deadline.throwIfExpired()
@@ -861,7 +863,28 @@ export class ProductionChatAgent implements AgentExecutor {
       )
     } catch (error) {
       if (!isRequestDeadlineExceeded(error)) {
-        throw error
+        result = 'FAILED'
+        const supported = request.conversationType === 'GROUP' && request.mentionState === 'MENTIONED'
+        // Staging itself or the later diagnostics/signature work may throw after
+        // a reply is already pending. Never create a second reply for this request.
+        const pendingAlreadyExists = this.pendingOutbound.hasPendingForRequest(request.messageId)
+        if (!supported || pendingAlreadyExists) {
+          this.logRequestFailureFeedback(
+            request, deadline, msgIdToken, false, pendingAlreadyExists,
+            supported ? 'PENDING_EXISTS' : 'UNSUPPORTED_PATH',
+          )
+          throw error
+        }
+        const fallback = finalizeYeyeReply(
+          REQUEST_FAILURE_FALLBACK_REPLY,
+          true,
+          this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+        )
+        // A staging failure still escapes to the adapter's ERROR safety net.
+        this.stageOutbound(request, fallback, msgIdToken)
+        result = 'FAILURE_FALLBACK'
+        this.logRequestFailureFeedback(request, deadline, msgIdToken, true, false, 'FOREGROUND_EXCEPTION')
+        return fallback
       }
       result = 'DEADLINE_FALLBACK'
       const fallback = finalizeYeyeReply(
@@ -894,6 +917,30 @@ export class ProductionChatAgent implements AgentExecutor {
         },
       )
     }
+  }
+
+  private logRequestFailureFeedback(
+    request: AgentRequest,
+    deadline: RequestDeadline,
+    msgIdToken: string,
+    fallbackStaged: boolean,
+    pendingAlreadyExists: boolean,
+    reason: 'FOREGROUND_EXCEPTION' | 'PENDING_EXISTS' | 'UNSUPPORTED_PATH',
+  ): void {
+    emitDiagnostic(
+      (line: string) => console.log(line),
+      this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+      'AGENT_REQUEST_FAILURE_FEEDBACK',
+      {
+        conversationType: request.conversationType,
+        fallbackStaged,
+        pendingAlreadyExists,
+        result: fallbackStaged ? 'FALLBACK_STAGED' : 'FALLBACK_SUPPRESSED',
+        reason,
+        phase: deadline.phase,
+        msgIdToken,
+      },
+    )
   }
 
   private async completeWithinDeadline(
