@@ -4,6 +4,7 @@ import {
   REQUEST_DEADLINE_FALLBACK_REPLY,
   type ChatMentionFact,
   type ChatPromptMessage,
+  type ChatReplyOutcome,
   type ChatWebSearchContext,
   type MemoryPromptItem,
 } from './chat.js'
@@ -42,6 +43,9 @@ import {
   type GroupConversationContext,
 } from './group-conversation-context.js'
 import { RequesterLocalContext } from './requester-local-context.js'
+import {
+  ContinuationSessionStore, CONTINUATION_MAX_UNIT_REPLY, CONTINUATION_BUSY_REPLY,
+} from './continuation-session.js'
 import {
   GroupTopicCapsuleCompactor,
   GroupTopicCapsuleStore,
@@ -429,6 +433,7 @@ export interface ProductionChatAgentOptions {
   proactiveQueueMaxEntries?: number
   proactiveQueueTtlMs?: number
   requesterLocalContext?: RequesterLocalContext
+  continuationSessionStore?: ContinuationSessionStore
   topicCapsuleStore?: GroupTopicCapsuleStore
   topicCapsuleCompactor?: GroupTopicCapsuleCompactor
   topicCapsuleCompletion?: TopicCapsuleStructuredCompletion
@@ -478,6 +483,7 @@ export class ProductionChatAgent implements AgentExecutor {
   private readonly runtimeClock: RuntimeClock
   private readonly runtimeTimeZone: string | undefined
   private readonly pendingOutbound: PendingOutboundReplyStore
+  private readonly continuationSessions: ContinuationSessionStore
   private readonly ownerDispatchPlanner: OwnerDispatchPlannerLike | null
   private readonly ownerPrivateDispatchPlanner: OwnerPrivateDispatchPlannerLike | null
   private readonly proactiveQueue: ProactiveGroupQueue
@@ -544,6 +550,15 @@ export class ProductionChatAgent implements AgentExecutor {
       // remains the ambient event timestamp; it is not used as a TTL clock.
       now: () => Date.now(),
     })
+    this.continuationSessions = options.continuationSessionStore ?? new ContinuationSessionStore(
+      () => Date.now(),
+      (event, requestMessageId) => emitDiagnostic(
+        (line: string) => console.log(line),
+        this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+        'CONTINUATION_SESSION',
+        { ...event, ...(requestMessageId === undefined ? {} : { msgIdToken: identityToken(requestMessageId).slice(0, 6) }) },
+      ),
+    )
     this.ownerDispatchPlanner = options.ownerDispatchPlanner ?? null
     this.ownerPrivateDispatchPlanner = options.ownerPrivateDispatchPlanner ?? null
     this.proactiveQueue = options.proactiveQueue ?? new ProactiveGroupQueue({
@@ -832,6 +847,19 @@ export class ProductionChatAgent implements AgentExecutor {
         }
       }
     })
+    if (result.accepted) {
+      // The outbound store alone validates identity, hash, expiry and duplicates.
+      // Continuation bookkeeping must not break its context/compaction contract.
+      try {
+        if (result.reason === 'SENT_COMMITTED') {
+          this.continuationSessions.commitSent(ack.requestMessageId, ack.outboundId)
+        } else {
+          this.continuationSessions.discardFailed(ack.requestMessageId, ack.outboundId)
+        }
+      } catch {
+        // Fail-safe process-local housekeeping; never retry or generate on ACK.
+      }
+    }
     if (this.persistentLog) {
       new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver').writeStructured(
         'DELIVERY_ACK',
@@ -862,6 +890,7 @@ export class ProductionChatAgent implements AgentExecutor {
         this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
       )
     } catch (error) {
+      this.continuationSessions.releaseRequest(request.messageId, true)
       if (!isRequestDeadlineExceeded(error)) {
         result = 'FAILED'
         const supported = request.conversationType === 'GROUP' && request.mentionState === 'MENTIONED'
@@ -895,6 +924,7 @@ export class ProductionChatAgent implements AgentExecutor {
       this.stageOutbound(request, fallback, msgIdToken)
       return fallback
     } finally {
+      this.continuationSessions.releaseRequest(request.messageId)
       const elapsedMs = Date.now() - deadline.startedAt
       emitDiagnostic(
         (line: string) => console.log(line),
@@ -994,6 +1024,15 @@ export class ProductionChatAgent implements AgentExecutor {
       text: questionText,
       timestamp: request.timestamp,
       messageId: request.messageId,
+    }
+    const continuationTurn = !aliasWake && request.conversationType === 'GROUP' && request.mentionState === 'MENTIONED'
+      ? this.continuationSessions.beginRequest({ groupConversationId: request.conversationId,
+          requesterId: request.requesterId }, request.messageId, question.text)
+      : undefined
+    if (continuationTurn?.kind === 'MAX_UNIT' || continuationTurn?.kind === 'BUSY') {
+      const reply = continuationTurn.kind === 'MAX_UNIT' ? CONTINUATION_MAX_UNIT_REPLY : CONTINUATION_BUSY_REPLY
+      this.stageOutbound(request, reply, msgIdToken)
+      return reply
     }
     const preferenceIntent = !aliasWake && request.conversationType === 'GROUP'
       ? parseRequesterPreferenceIntent(question.text) : null
@@ -1360,6 +1399,7 @@ export class ProductionChatAgent implements AgentExecutor {
       : undefined
 
     deadlineDiagnostics.preFinalRemainingMs = deadline.remainingMs()
+    const replyOutcome: { value?: ChatReplyOutcome } = {}
     const answer = await this.chatService.reply(
       window.messages,
       question,
@@ -1410,23 +1450,37 @@ export class ProductionChatAgent implements AgentExecutor {
         groupConversationContext: mixedGroupContext,
         webSearch,
         adaptiveSearchRecovery,
+        ...(continuationTurn?.kind === 'CONTINUE' ? { continuation: {
+          unit: continuationTurn.unit, anchorRequestText: continuationTurn.anchorRequestText,
+        } } : {}),
       },
       guardValues(request),
       this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-chat') : undefined,
       request.messageId,
       deadline,
+      (outcome) => { replyOutcome.value = outcome },
     )
 
     deadline.throwIfExpired()
     if (!aliasWake) {
-      this.stageOutbound(request, answer, msgIdToken)
+      const identity = this.stageOutbound(request, answer, msgIdToken)
+      const outcome = replyOutcome.value
+      // Missing outcome (legacy test/caller) is fail-closed, never guessed from text.
+      if (identity !== null && continuationTurn !== undefined && outcome?.text === answer && outcome.normalActiveGroupChat) {
+        if (continuationTurn.kind === 'CONTINUE') {
+          this.continuationSessions.stageAdvance(continuationTurn, identity.outboundId)
+        } else if (outcome.continuationCandidate && (outcome.boundaryType === 'PARAGRAPH' ||
+            outcome.boundaryType === 'SENTENCE' || outcome.boundaryType === 'CODE_POINT')) {
+          this.continuationSessions.stageStart(continuationTurn, question.text, outcome.boundaryType, identity.outboundId)
+        }
+      }
     }
     return answer
   }
 
-  private stageOutbound(request: AgentRequest, answer: string, msgIdToken: string): void {
+  private stageOutbound(request: AgentRequest, answer: string, msgIdToken: string): OutboundIdentity | null {
     const outboundText = finalizeYeyeReply(answer)
-    if (!outboundText) return
+    if (!outboundText) return null
     const identity = this.pendingOutbound.stage({
       requestMessageId: request.messageId,
       conversationType: request.conversationType,
@@ -1445,7 +1499,7 @@ export class ProductionChatAgent implements AgentExecutor {
         `outboundIdToken=${this.persistentLog.shortIdFor(identity.outboundId)}`,
       )
     }
-
+    return identity
   }
 
   private logOwnerAliasWake(
