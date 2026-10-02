@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import { createConnection } from 'node:net'
 import { sha256Utf8, PendingOutboundReplyStore, type OutboundDeliveryAck } from './outbound-delivery.js'
-import { applyMentionPolicy, runRawPassiveContextPipeline, toAgentRequest, toOutboundCommand, type AgentRequest } from './agent-adapter.js'
-import { ChatService } from './chat.js'
+import { applyMentionPolicy, runRawAgentPipeline, runRawPassiveContextPipeline, toAgentRequest, toOutboundCommand, type AgentRequest } from './agent-adapter.js'
+import { ChatService, REQUEST_DEADLINE_FALLBACK_REPLY } from './chat.js'
 import { GroupAmbientContext } from './group-ambient-context.js'
-import { ProductionChatAgent } from './production-agent-receiver.js'
+import { ProductionChatAgent, REQUEST_FAILURE_FALLBACK_REPLY, type ProductionChatAgentOptions } from './production-agent-receiver.js'
+import { RequestDeadlineExceededError } from './request-deadline.js'
+import { RequesterLocalContext } from './requester-local-context.js'
+import { ProactiveGroupQueue } from './proactive-group-queue.js'
 import { YEYE_REPLY_SIGNATURE } from './chat-renderer.js'
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
-import type { InboundMessage, RawHookMessage } from './message-contract.js'
+import { DIRECT_OWNER_FIELD_VERIFIED, type InboundMessage, type RawHookMessage } from './message-contract.js'
 import type { MemoryService } from './memory-service.js'
 
 const ROOM = 'delivery-ack@chatroom'
@@ -429,11 +432,379 @@ function run(): void {
       )
     })
     .then(testDirectPolicyStillFailsClosed)
-    .then(() => console.log('OUTBOUND_DELIVERY_ACK_TESTS=PASS cases=21'))
+    .then(testPendingRequestQueryIsReadOnly)
+    .then(testAdmittedProviderFailureFeedback)
+    .then(testFailureFeedbackSentAck)
+    .then(testFailureFeedbackFailedAck)
+    .then(testFailureFeedbackPreservesDeadline)
+    .then(testFailureAfterStagingDoesNotDoubleStage)
+    .then(testExistingPendingSuppressesFailureFeedback)
+    .then(testFailureFeedbackStagingErrorFailsClosed)
+    .then(testDirectOwnerExceptionHasNoFailureFeedback)
+    .then(testUnmentionedExceptionHasNoFailureFeedback)
+    .then(testOwnerDispatchNoReplyIsPreserved)
+    .then(testUnexpectedMemoryExceptionGetsFailureFeedback)
+    .then(testAliasWakeFailureHasNoFailureFeedback)
+    .then(testProactivePollFailureHasNoFailureFeedback)
+    .then(testEmptyReplyHasNoFailureFeedback)
+    .then(testNormalSuccessStillStagesOnce)
+    .then(() => console.log('REQUEST_FAILURE_FEEDBACK_TESTS=PASS cases=16'))
+    .then(() => console.log('OUTBOUND_DELIVERY_ACK_TESTS=PASS cases=37'))
     .catch((error: unknown) => {
       console.error(error)
       process.exitCode = 1
     })
+}
+
+const FAILURE_TEXT = `${REQUEST_FAILURE_FALLBACK_REPLY}${YEYE_REPLY_SIGNATURE}`
+const PRIVATE_ERROR_TEXT = 'synthetic private exception with provider and memory data'
+
+/** Inspect existing process-local state without adding production test seams. */
+function pendingStore(agent: ProductionChatAgent): PendingOutboundReplyStore {
+  return (agent as unknown as { pendingOutbound: PendingOutboundReplyStore }).pendingOutbound
+}
+
+function pendingCount(agent: ProductionChatAgent): number {
+  return (pendingStore(agent) as unknown as { pending: Map<string, unknown> }).pending.size
+}
+
+async function captureDiagnostics(action: () => Promise<void>): Promise<string[]> {
+  const originalLog = console.log
+  const lines: string[] = []
+  console.log = (...args: unknown[]) => { lines.push(args.map(String).join(' ')) }
+  try {
+    await action()
+    return lines
+  } finally {
+    console.log = originalLog
+  }
+}
+
+function failureFixture(options: ProductionChatAgentOptions = {}) {
+  const calls = { final: 0, structured: 0, planner: 0, search: 0 }
+  const chat = chatReturning('unused')
+  chat.reply = async (...args) => {
+    calls.final += 1
+    args[6]?.mark('FINAL_ANSWER')
+    throw new Error(PRIVATE_ERROR_TEXT)
+  }
+  chat.completeStructured = async () => {
+    calls.structured += 1
+    throw new Error('unexpected structured provider call')
+  }
+  const ambient = new GroupAmbientContext({ now: () => BASE_REQUEST.timestamp })
+  const requesterLocal = new RequesterLocalContext()
+  const agent = new ProductionChatAgent(chat, {
+    ambientContext: ambient,
+    requesterLocalContext: requesterLocal,
+    webSearchPlanner: {
+      async plan() {
+        calls.planner += 1
+        return {
+          result: 'PASS',
+          decision: { action: 'DIRECT', query: null, reasonCode: 'DIRECT_SUFFICIENT', mode: 'GENERAL', recencyWindow: 'NONE' },
+          attempts: 1,
+        }
+      },
+    },
+    webSearchProvider: {
+      async search() {
+        calls.search += 1
+        throw new Error('unexpected search call')
+      },
+    },
+    ...options,
+  })
+  return { agent, chat, calls, ambient, requesterLocal }
+}
+
+function assertNoFailureFeedback(lines: readonly string[]): void {
+  assert.equal(lines.some((line) => line.includes('result=FALLBACK_STAGED')), false)
+}
+
+function assertNoAssistantLocal(local: RequesterLocalContext): void {
+  assert.equal(local.select(ROOM, BASE_REQUEST.requesterId).messages.some((line) => line.senderId === 'ASSISTANT'), false)
+}
+
+async function testPendingRequestQueryIsReadOnly(): Promise<void> {
+  let now = 1_000
+  const store = new PendingOutboundReplyStore({ now: () => now, ttlMs: 10 })
+  assert.equal(store.hasPendingForRequest(REQUEST_ID), false)
+  const identity = store.stage({
+    requestMessageId: REQUEST_ID, conversationId: ROOM, conversationType: 'GROUP', text: 'existing', timestamp: now,
+  })
+  assert.equal(store.hasPendingForRequest(REQUEST_ID), true)
+  assert.equal(store.hasPendingForRequest('other-request'), false)
+  now += 11
+  // The defensive query does not prune or mutate an expired pending record.
+  assert.equal(store.hasPendingForRequest(REQUEST_ID), true)
+  assert.equal(store.settle({ ...identity, status: 'SENT', errorCode: '' }).reason, 'PENDING_EXPIRED')
+  assert.equal(store.hasPendingForRequest(REQUEST_ID), false)
+}
+
+async function testAdmittedProviderFailureFeedback(): Promise<void> {
+  const { agent, calls } = failureFixture()
+  const lines = await captureDiagnostics(async () => {
+    const result = await runRawAgentPipeline(rawMessage(), agent)
+    assert.equal(result.status, 'AGENT_RESULT')
+    if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted request')
+    assert.deepEqual(result.agentResult, { kind: 'SUCCESS_TEXT', text: FAILURE_TEXT })
+    assert(result.outboundCommand)
+    assert.equal(result.outboundCommand.text, FAILURE_TEXT)
+    assert.equal(result.outboundCommand.contentSha256, sha256Utf8(FAILURE_TEXT))
+    assert.equal(result.outboundCommand.outboundId, agent.takeOutboundIdentity(result.request, FAILURE_TEXT)?.outboundId)
+    assert.equal(result.outboundCommand.text.split(YEYE_REPLY_SIGNATURE).length - 1, 1)
+    assert.equal(pendingCount(agent), 1)
+  })
+  assert.deepEqual(calls, { final: 1, structured: 0, planner: 1, search: 0 })
+  const failureEvents = lines.filter((line) => line.includes('[AGENT_REQUEST_FAILURE_FEEDBACK]'))
+  assert.equal(failureEvents.length, 1)
+  assert.match(failureEvents[0]!, /conversationType=GROUP fallbackStaged=true pendingAlreadyExists=false result=FALLBACK_STAGED reason=FOREGROUND_EXCEPTION phase=FINAL_ANSWER msgIdToken=[A-Fa-f0-9]{6}/u)
+  assert(lines.some((line) => line.includes('[AGENT_REQUEST_DEADLINE]') && line.includes('result=FAILURE_FALLBACK')))
+  for (const secret of [PRIVATE_ERROR_TEXT, ROOM, BASE_REQUEST.requesterId, REQUEST_ID, rawMessage().content]) {
+    assert.equal(failureEvents.join('\n').includes(secret), false)
+  }
+}
+
+async function testFailureFeedbackSentAck(): Promise<void> {
+  const { agent, ambient, requesterLocal, calls } = failureFixture()
+  assert.equal(await agent.complete(BASE_REQUEST), FAILURE_TEXT)
+  assertNoAssistant(ambient)
+  assertNoAssistantLocal(requesterLocal)
+  const identity = agent.takeOutboundIdentity(BASE_REQUEST, FAILURE_TEXT)
+  assert(identity)
+  assert.equal(agent.observeOutboundDelivery({ ...identity, contentSha256: sha256Utf8('wrong'), status: 'SENT', errorCode: '' }).reason, 'CONTENT_HASH_MISMATCH')
+  assert.equal(pendingCount(agent), 1)
+  const ack = { ...identity, status: 'SENT' as const, errorCode: '' }
+  assert.equal(agent.observeOutboundDelivery(ack).reason, 'SENT_COMMITTED')
+  assert.equal(pendingCount(agent), 0)
+  assert.equal(agent.observeOutboundDelivery(ack).reason, 'DUPLICATE_ACK')
+  const local = requesterLocal.select(ROOM, BASE_REQUEST.requesterId).messages.filter((line) => line.senderId === 'ASSISTANT')
+  assert.equal(local.length, 1)
+  assert.equal(local[0]?.text, FAILURE_TEXT)
+  assert.equal(requesterLocal.select(ROOM, 'other-requester').messages.length, 0)
+  const ambientLines = ambient.entries(ROOM).filter((line) => line.speakerType === 'ASSISTANT')
+  assert.equal(ambientLines.length, 1)
+  assert.equal(ambientLines[0]?.text, FAILURE_TEXT)
+  assert.equal(ambientLines[0]?.assistantOrigin, 'GROUP_REPLY')
+  assert.equal(ambientLines[0]?.replyToSpeakerId, BASE_REQUEST.requesterId)
+  assert.deepEqual(calls, { final: 1, structured: 0, planner: 1, search: 0 })
+}
+
+async function testFailureFeedbackFailedAck(): Promise<void> {
+  const { agent, ambient, requesterLocal, calls } = failureFixture()
+  await agent.complete(BASE_REQUEST)
+  const identity = agent.takeOutboundIdentity(BASE_REQUEST, FAILURE_TEXT)
+  assert(identity)
+  const ack = { ...identity, status: 'FAILED' as const, errorCode: 'SYNTHETIC_SEND_FAILURE' }
+  assert.equal(agent.observeOutboundDelivery(ack).reason, 'FAILED_DISCARDED')
+  assert.equal(pendingCount(agent), 0)
+  assert.equal(agent.observeOutboundDelivery(ack).reason, 'DUPLICATE_ACK')
+  assertNoAssistant(ambient)
+  assertNoAssistantLocal(requesterLocal)
+  assert.equal(agent.pollProactiveOutbound(), null)
+  assert.deepEqual(calls, { final: 1, structured: 0, planner: 1, search: 0 })
+}
+
+async function testFailureFeedbackPreservesDeadline(): Promise<void> {
+  const { agent, chat } = failureFixture()
+  chat.reply = async () => { throw new RequestDeadlineExceededError('FINAL_ANSWER') }
+  const lines = await captureDiagnostics(async () => {
+    const answer = await agent.complete(BASE_REQUEST)
+    assert.equal(answer, `${REQUEST_DEADLINE_FALLBACK_REPLY}${YEYE_REPLY_SIGNATURE}`)
+    assert.notEqual(answer, FAILURE_TEXT)
+    assert(agent.takeOutboundIdentity(BASE_REQUEST, answer))
+    assert.equal(pendingCount(agent), 1)
+  })
+  assert(lines.some((line) => line.includes('[AGENT_REQUEST_DEADLINE]') && line.includes('result=DEADLINE_FALLBACK')))
+  assert.equal(lines.some((line) => line.includes('[AGENT_REQUEST_FAILURE_FEEDBACK]')), false)
+}
+
+async function testFailureAfterStagingDoesNotDoubleStage(): Promise<void> {
+  const { agent } = createAgent('successful body')
+  const store = pendingStore(agent)
+  const stage = store.stage.bind(store)
+  let stages = 0
+  store.stage = (input) => {
+    stages += 1
+    stage(input)
+    throw new Error(PRIVATE_ERROR_TEXT)
+  }
+  const lines = await captureDiagnostics(async () => {
+    await assert.rejects(agent.complete(BASE_REQUEST), { message: PRIVATE_ERROR_TEXT })
+    assert.equal(pendingCount(agent), 1)
+    assert(store.getIdentityFor(REQUEST_ID, `successful body${YEYE_REPLY_SIGNATURE}`))
+    assert.equal(store.getIdentityFor(REQUEST_ID, FAILURE_TEXT), null)
+  })
+  assert.equal(stages, 1)
+  assert(lines.some((line) => line.includes('result=FALLBACK_SUPPRESSED reason=PENDING_EXISTS')))
+  assert(lines.some((line) => line.includes('[AGENT_REQUEST_DEADLINE]') && line.includes('result=FAILED')))
+}
+
+async function testExistingPendingSuppressesFailureFeedback(): Promise<void> {
+  const { agent } = failureFixture()
+  pendingStore(agent).stage({
+    requestMessageId: REQUEST_ID, conversationId: ROOM, conversationType: 'GROUP', text: 'existing reply', timestamp: BASE_REQUEST.timestamp,
+  })
+  const lines = await captureDiagnostics(async () => {
+    const result = await runRawAgentPipeline(rawMessage(), agent)
+    assert.equal(result.status, 'AGENT_RESULT')
+    if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted request')
+    assert.equal(result.agentResult.kind, 'ERROR')
+    assert.equal(result.outboundCommand, null)
+    assert.equal(pendingCount(agent), 1)
+    assert.equal(agent.takeOutboundIdentity(BASE_REQUEST, FAILURE_TEXT), null)
+  })
+  assert(lines.some((line) => line.includes('pendingAlreadyExists=true result=FALLBACK_SUPPRESSED reason=PENDING_EXISTS')))
+}
+
+async function testFailureFeedbackStagingErrorFailsClosed(): Promise<void> {
+  const { agent } = failureFixture()
+  let stages = 0
+  pendingStore(agent).stage = () => { stages += 1; throw new Error('synthetic staging failure') }
+  const lines = await captureDiagnostics(async () => {
+    const result = await runRawAgentPipeline(rawMessage(), agent)
+    assert.equal(result.status, 'AGENT_RESULT')
+    if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted request')
+    assert.equal(result.agentResult.kind, 'ERROR')
+    assert.equal(result.outboundCommand, null)
+    assert.equal(pendingCount(agent), 0)
+  })
+  assert.equal(stages, 1)
+  assertNoFailureFeedback(lines)
+  assert(lines.some((line) => line.includes('[AGENT_REQUEST_DEADLINE]') && line.includes('result=FAILED')))
+}
+
+async function testDirectOwnerExceptionHasNoFailureFeedback(): Promise<void> {
+  const queue = new ProactiveGroupQueue()
+  queue.enqueue = () => { throw new Error(PRIVATE_ERROR_TEXT) }
+  const { agent, calls } = failureFixture({
+    proactiveQueue: queue,
+    ownerPrivateDispatchPlanner: {
+      async plan() { return { result: 'PASS', decision: { action: 'DISPATCH', message: '大家好。' } } },
+    },
+  })
+  const direct = {
+    ...rawMessage(), from: 'direct-owner', signature: '', conversationType: 'DIRECT' as const,
+    conversationId: 'direct-command-context', senderId: 'direct-owner', requesterId: 'direct-owner',
+    requesterSource: DIRECT_OWNER_FIELD_VERIFIED,
+    privateDispatchTargetConversationId: ROOM,
+  }
+  const lines = await captureDiagnostics(async () => {
+    const result = await runRawAgentPipeline(direct, agent)
+    assert.equal(result.status, 'AGENT_RESULT')
+    if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted owner command')
+    assert.equal(result.policy.status, 'PROCESS_PRIVATE_OWNER')
+    assert.equal(result.agentResult.kind, 'ERROR')
+    assert.equal(result.outboundCommand, null)
+    assert.equal(pendingCount(agent), 0)
+    assert.equal(agent.pollProactiveOutbound(), null)
+  })
+  assertNoFailureFeedback(lines)
+  assert(lines.some((line) => line.includes('reason=UNSUPPORTED_PATH')))
+  assert.equal(calls.final, 0)
+}
+
+async function testUnmentionedExceptionHasNoFailureFeedback(): Promise<void> {
+  const { agent } = failureFixture()
+  const lines = await captureDiagnostics(async () => {
+    await assert.rejects(agent.complete({ ...BASE_REQUEST, mentionState: 'NOT_MENTIONED' }), { message: PRIVATE_ERROR_TEXT })
+    assert.equal(pendingCount(agent), 0)
+  })
+  assertNoFailureFeedback(lines)
+  assert(lines.some((line) => line.includes('reason=UNSUPPORTED_PATH')))
+}
+
+async function testOwnerDispatchNoReplyIsPreserved(): Promise<void> {
+  const { agent, calls } = failureFixture({
+    ownerDispatchPlanner: {
+      async plan() { return { result: 'PASS', decision: { action: 'DISPATCH_NOW', message: '大家晚上好。' } } },
+    },
+  })
+  const lines = await captureDiagnostics(async () => {
+    const commandText = '帮我问大家今晚谁有空'
+    const result = await runRawAgentPipeline({
+      ...rawMessage(REQUEST_ID, `@椰椰\u2005${commandText}`),
+      userContentSpan: { start: 0, length: commandText.length + 4 },
+    }, agent)
+    assert.equal(result.status, 'AGENT_RESULT')
+    if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted owner dispatch')
+    assert.equal(result.agentResult.kind, 'NO_REPLY')
+    assert.equal(result.outboundCommand, null)
+    assert.equal(pendingCount(agent), 0)
+    const proactive = agent.pollProactiveOutbound()
+    assert.equal(proactive?.text, '大家晚上好。')
+    assert.notEqual(proactive?.text, FAILURE_TEXT)
+    assert.equal(agent.pollProactiveOutbound(), null)
+  })
+  assertNoFailureFeedback(lines)
+  assert.equal(calls.final, 0)
+  assert.equal(calls.planner, 0)
+}
+
+async function testUnexpectedMemoryExceptionGetsFailureFeedback(): Promise<void> {
+  const memory = {
+    tryHandleSelfAddressPreference() { throw new Error(PRIVATE_ERROR_TEXT) },
+  } as unknown as MemoryService
+  const { agent, calls } = failureFixture({ memory })
+  assert.equal(await agent.complete(BASE_REQUEST), FAILURE_TEXT)
+  assert.equal(pendingCount(agent), 1)
+  assert.deepEqual(calls, { final: 0, structured: 0, planner: 0, search: 0 })
+}
+
+async function testAliasWakeFailureHasNoFailureFeedback(): Promise<void> {
+  const { agent } = failureFixture()
+  const lines = await captureDiagnostics(async () => {
+    await agent.handleOwnerAliasWake({
+      conversationKey: BASE_REQUEST.conversationKey, messageId: REQUEST_ID, conversationType: 'GROUP',
+      conversationId: ROOM, senderId: BASE_REQUEST.senderId, requesterId: BASE_REQUEST.requesterId,
+      publicDisplayName: null, text: '椰椰你好', timestamp: BASE_REQUEST.timestamp, matchedAliasClass: 'ALIAS_1',
+    })
+    assert.equal(pendingCount(agent), 0)
+    assert.equal(agent.pollProactiveOutbound(), null)
+  })
+  assertNoFailureFeedback(lines)
+  assert.equal(lines.some((line) => line.includes('[AGENT_REQUEST_FAILURE_FEEDBACK]')), false)
+}
+
+async function testProactivePollFailureHasNoFailureFeedback(): Promise<void> {
+  const queue = new ProactiveGroupQueue()
+  queue.enqueue({ conversationType: 'GROUP', conversationId: ROOM, text: 'queued message', intent: 'PROACTIVE_MESSAGE' })
+  const { agent, calls } = failureFixture({ proactiveQueue: queue })
+  pendingStore(agent).stage = () => { throw new Error(PRIVATE_ERROR_TEXT) }
+  const lines = await captureDiagnostics(async () => {
+    assert.equal(agent.pollProactiveOutbound(), null)
+    assert.equal(agent.pollProactiveOutbound(), null)
+    assert.equal(pendingCount(agent), 0)
+  })
+  assertNoFailureFeedback(lines)
+  assert.deepEqual(calls, { final: 0, structured: 0, planner: 0, search: 0 })
+}
+
+async function testEmptyReplyHasNoFailureFeedback(): Promise<void> {
+  const { agent } = createAgent('')
+  const lines = await captureDiagnostics(async () => {
+    const result = await runRawAgentPipeline(rawMessage(), agent)
+    assert.equal(result.status, 'AGENT_RESULT')
+    if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted request')
+    assert.equal(result.agentResult.kind, 'NO_REPLY')
+    assert.equal(result.outboundCommand, null)
+    assert.equal(pendingCount(agent), 0)
+  })
+  assertNoFailureFeedback(lines)
+}
+
+async function testNormalSuccessStillStagesOnce(): Promise<void> {
+  const { agent } = createAgent('正常回复')
+  const lines = await captureDiagnostics(async () => {
+    const result = await runRawAgentPipeline(rawMessage(), agent)
+    assert.equal(result.status, 'AGENT_RESULT')
+    if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted request')
+    assert.equal(result.agentResult.kind, 'SUCCESS_TEXT')
+    assert.equal(result.outboundCommand?.text, `正常回复${YEYE_REPLY_SIGNATURE}`)
+    assert.equal(pendingCount(agent), 1)
+  })
+  assertNoFailureFeedback(lines)
 }
 
 run()

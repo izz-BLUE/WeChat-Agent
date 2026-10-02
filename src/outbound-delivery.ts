@@ -118,6 +118,14 @@ export class PendingOutboundReplyStore {
     return identity
   }
 
+  /** Read-only, conservative check before staging failure feedback. */
+  public hasPendingForRequest(requestMessageId: string): boolean {
+    for (const pending of this.pending.values()) {
+      if (pending.requestMessageId === requestMessageId) return true
+    }
+    return false
+  }
+
   public getIdentityFor(requestMessageId: string, text: string): OutboundIdentity | null {
     this.prune()
     for (const pending of this.pending.values()) {

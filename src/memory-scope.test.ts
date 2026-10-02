@@ -32,7 +32,7 @@ import {
 import { MemoryStore, isReleaseArtifactPath, memoryFileIn } from './memory-store.js'
 import { MemoryText, type MemoryInputMessage, type MemoryOrigin, type MemoryRecord, type MemoryScopeType, type MemoryVisibility } from './memory-models.js'
 import { evaluateSelfIdentityBridge } from './memory-relevance.js'
-import { ProductionChatAgent } from './production-agent-receiver.js'
+import { ProductionChatAgent, REQUEST_FAILURE_FALLBACK_REPLY } from './production-agent-receiver.js'
 import { YEYE_REPLY_SIGNATURE } from './chat-renderer.js'
 import { SpeakerLabelRegistry, isPseudonymousMemberLabel } from './speaker-labels.js'
 
@@ -932,13 +932,8 @@ async function testProviderFailureNoFalseWrite(): Promise<void> {
   const harness = createHarness({ extractorResponses: ['[{"scope":"MEMBER","content":"A 的代号是 Alpha","evidenceType":"EXPLICIT_SELF_STATEMENT","evidence":["M1"]}]'] })
   const chat = createChatService()
   chat.fail = true
-  let failed = false
-  try {
-    await turn(harness.service, chat, { signature: 'sig-a', text: '你好' })
-  } catch {
-    failed = true
-  }
-  assert(failed, 'the provider failure was swallowed')
+  const { reply } = await turn(harness.service, chat, { signature: 'sig-a', text: '你好' })
+  assert(reply === `${REQUEST_FAILURE_FALLBACK_REPLY}${YEYE_REPLY_SIGNATURE}`, 'the provider failure did not return safe feedback')
   assert(harness.service.recordCount === 0, 'a provider failure wrote memory')
   assert(!harness.textOf().includes('[MEMORY_WRITE]'), 'a provider failure produced a memory write log')
 }

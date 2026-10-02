@@ -3,7 +3,7 @@ import { appendGroundedSources, enrichWebSearchResultsWithPageEvidence, extractW
 import { formatWebSearchDecisionProtocol, WebSearchPlanner, parseWebSearchDecisionProtocol, type WebSearchPlanInput, type WebSearchPlannerLike } from './web-search-planner.js'
 import { buildSystemPrompt, ChatService, type ChatRequestContext } from './chat.js'
 import type { GroupMessage } from './context.js'
-import { calculateSearchProviderFallbackBudget, MIN_ALT_QUERY_SEARCH_BUDGET_MS, MIN_SEARCH_FALLBACK_BUDGET_MS, ProductionChatAgent } from './production-agent-receiver.js'
+import { calculateSearchProviderFallbackBudget, MIN_ALT_QUERY_SEARCH_BUDGET_MS, MIN_SEARCH_FALLBACK_BUDGET_MS, ProductionChatAgent, REQUEST_FAILURE_FALLBACK_REPLY } from './production-agent-receiver.js'
 import { YEYE_REPLY_SIGNATURE } from './chat-renderer.js'
 import { mapAgentResponse, type AgentRequest } from './agent-adapter.js'
 import { extractFinalAnswer, ProviderControlMarkupError } from './final-answer.js'
@@ -653,7 +653,7 @@ async function main(): Promise<void> {
     final.restore()
   })
 
-  await test('two final control responses fail closed with no sendable protocol', async () => {
+  await test('two final control responses return safe failure feedback with no sendable protocol', async () => {
     const protocol = '<|minimax|><tool_call><invoke name="web_search">query</invoke></tool_call>'
     const final = scriptedFinalChat([protocol, protocol])
     const fake = fakeProvider([result('S1')])
@@ -664,7 +664,11 @@ async function main(): Promise<void> {
       runtimeClock: { now: () => new Date('2026-09-11T07:40:00.000Z') },
       runtimeTimeZone: 'Asia/Shanghai',
     })
-    await assert.rejects(() => agent.complete(request()))
+    const failedRequest = request()
+    const answer = await agent.complete(failedRequest)
+    assert.equal(answer, `${REQUEST_FAILURE_FALLBACK_REPLY}${YEYE_REPLY_SIGNATURE}`)
+    check(agent.takeOutboundIdentity(failedRequest, answer) !== null, 'failure feedback did not enter pending delivery')
+    check(!answer.includes('tool_call') && !answer.includes('<invoke'), 'provider protocol reached failure feedback')
     check(final.calls.length === 2 && fake.calls === 1, 'final control retry was not bounded')
     check(mapAgentResponse(protocol).kind === 'NO_REPLY', 'control protocol remained outbound-capable')
     final.restore()
