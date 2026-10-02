@@ -6,6 +6,8 @@ import {
 } from './group-ambient-context.js'
 import { RequesterLocalContext } from './requester-local-context.js'
 import { GroupTopicCapsuleStore, type GroupTopicCapsulePromptItem } from './group-topic-capsule.js'
+import { DEFAULT_REQUESTER_LOCAL_MAX_ENTRIES, DEFAULT_REQUESTER_LOCAL_MAX_CHARS } from './requester-local-context.js'
+import type { RestartContinuityStore } from './restart-continuity.js'
 
 /** Provider-safe message shape shared by the mixed-context prompt and Planner. */
 export type GroupConversationPromptMessage = Pick<
@@ -57,6 +59,7 @@ export interface GroupConversationContextAssemblerOptions {
   topicCapsuleStore?: GroupTopicCapsuleStore
   topicCapsuleMaxSelected?: number
   topicCapsuleMaxChars?: number
+  restartContinuityStore?: RestartContinuityStore | null
 }
 
 export interface GroupConversationContextAssemblyInput {
@@ -67,6 +70,8 @@ export interface GroupConversationContextAssemblyInput {
   activeEventIds?: readonly string[]
   currentTurn: GroupMessage
   currentSpeakerLabel: string
+  /** Alias/proactive generation must not consume requester restart history. */
+  restartContinuityAllowed?: boolean
 }
 
 /** Reads two bounded stores and creates the four-layer GROUP provider view. */
@@ -115,17 +120,42 @@ export class GroupConversationContextAssembler {
       maxChars: this.options.groupAmbientMaxChars,
     })
 
-    const requesterLocalContext = local.messages.map((message) => ({
+    const liveContext = local.messages.map((message) => ({
       senderName: message.senderName === ASSISTANT_LABEL ? ASSISTANT_LABEL : input.currentSpeakerLabel,
       publicDisplayName: message.senderName === ASSISTANT_LABEL ? null : message.publicDisplayName,
       text: message.text,
       timestamp: message.timestamp,
       messageId: message.messageId,
     }))
+    const restored = input.restartContinuityAllowed === false ? []
+      : this.options.restartContinuityStore?.select(input.groupConversationId, input.requesterIdentity) ?? []
+    // The startup view never includes this process's new commits. Also require
+    // fallback history to precede all live events, without text-based de-dup.
+    const liveBoundary = Math.min(input.currentTurn.timestamp, ...liveContext.map((message) => message.timestamp))
+    const older = restored.filter((turn) => turn.sentAt < liveBoundary)
+    const maxEntries = Math.min(DEFAULT_REQUESTER_LOCAL_MAX_ENTRIES,
+      this.options.requesterLocalMaxEntries ?? DEFAULT_REQUESTER_LOCAL_MAX_ENTRIES)
+    const maxChars = Math.min(DEFAULT_REQUESTER_LOCAL_MAX_CHARS,
+      this.options.requesterLocalMaxChars ?? DEFAULT_REQUESTER_LOCAL_MAX_CHARS)
+    const requesterLocalContext: GroupConversationPromptMessage[] = [...liveContext]
+    let chars = liveContext.reduce((sum, message) => sum + message.senderName.length + message.text.length + 3, 0)
+    // Add complete pairs from newest to oldest. Live context consumes budget first.
+    for (const turn of [...older].reverse()) {
+      const pair = [
+        { senderName: input.currentSpeakerLabel, publicDisplayName: null, text: turn.requestText,
+          timestamp: turn.sentAt, messageId: `${turn.eventId}:request` },
+        { senderName: ASSISTANT_LABEL, publicDisplayName: null, text: turn.assistantText,
+          timestamp: turn.sentAt, messageId: `${turn.eventId}:assistant` },
+      ]
+      const pairChars = pair.reduce((sum, message) => sum + message.senderName.length + message.text.length + 3, 0)
+      if (requesterLocalContext.length + pair.length > maxEntries || chars + pairChars > maxChars) break
+      requesterLocalContext.unshift(...pair)
+      chars += pairChars
+    }
     const currentTurn = providerSafeMessage(input.currentTurn)
     const budgetTruncated = local.selectedCount < local.availableCount ||
       ambient.selectedCount < ambient.availableCount ||
-      topic.budgetTruncated
+      topic.budgetTruncated || requesterLocalContext.length < liveContext.length + older.length * 2
 
     return {
       currentTurn,
@@ -133,8 +163,8 @@ export class GroupConversationContextAssembler {
       recentGroupAmbient: ambient.lines,
       topicContext: topic.capsules,
       diagnostics: {
-        requesterLocalAvailable: local.availableCount,
-        requesterLocalSelected: local.selectedCount,
+        requesterLocalAvailable: local.availableCount + older.length * 2,
+        requesterLocalSelected: requesterLocalContext.length,
         groupAmbientAvailable: ambient.availableCount,
         groupAmbientSelected: ambient.selectedCount,
         currentTurnIncluded: true,
@@ -150,7 +180,7 @@ export class GroupConversationContextAssembler {
         topicSelectedByLexical: topic.selectedByLexical,
         topicSelectedByRecency: topic.selectedByRecency,
         topicStalePenaltyApplied: topic.stalePenaltyApplied,
-        answerContextSources: contextSourceSummary(local.selectedCount, ambient.selectedCount, topic.selectedCount),
+        answerContextSources: contextSourceSummary(requesterLocalContext.length, ambient.selectedCount, topic.selectedCount),
         currentEventDroppedFromAmbient: ambient.currentEventDropped > 0,
         crossRequesterLocalDropped: local.crossRequesterLocalDropped,
         crossGroupDropped: local.crossGroupDropped,
