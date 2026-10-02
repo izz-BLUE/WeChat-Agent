@@ -11,6 +11,7 @@ import {
   type PassiveContextMessage,
   type PublicDisplayNameSource,
   type PassiveNormalizationResult,
+  type QuotedContext,
   type RawHookMessage,
   type RequesterRole,
 } from './message-contract.js'
@@ -51,8 +52,12 @@ export interface AgentRequest {
    * value, so canonicalization starts from it rather than from `text`.
    */
   rawText?: string
-  /** Explicit quote data for reply comprehension only; excluded from side effects. */
-  quotedContext?: { text: string } | null
+  /**
+   * Explicit quote data for reply comprehension only; excluded from side effects.
+   * `text` is untrusted conversation data; `speakerRelation` is the runtime's
+   * wire relation fact, normalized upstream and never re-derived here.
+   */
+  quotedContext?: QuotedContext | null
   timestamp: number
   mentionState: MentionState
   /**

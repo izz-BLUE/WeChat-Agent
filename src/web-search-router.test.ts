@@ -172,7 +172,7 @@ await test('fallback provider call count stays one and abstention is excluded fr
   const agent = new ProductionChatAgent(chat, { webSearchPlanner: planner })
   await planner.plan({ question: 'QUESTION_SENTINEL', recentContext: [], ambient: [], authorizedMemory: [], runtimeTime: TIME })
   const baseline = calls; calls = 0
-  await agent.complete(request('QUESTION_SENTINEL', { quotedContext: { text: 'QUOTE_SENTINEL' } }))
+  await agent.complete(request('QUESTION_SENTINEL', { quotedContext: { text: 'QUOTE_SENTINEL', speakerRelation: 'UNKNOWN' } }))
   assert.equal(calls, baseline); assert.equal(calls, 1)
   const events = shadowLines(lines); assert.equal(events.length, 1)
   assert.ok(events[0].includes('candidateRoute=LLM_PLANNER')); assert.ok(events[0].includes('comparisonEligible=false'))

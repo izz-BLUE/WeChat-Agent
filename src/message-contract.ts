@@ -2,6 +2,26 @@ export const SUPPORTED_TEXT_MESSAGE_TYPE = 1
 export const SUPPORTED_QUOTED_TEXT_MESSAGE_TYPE = 49
 export const MAX_QUOTED_CONTEXT_CHARACTERS = 4096
 
+/**
+ * Who the runtime says authored the quoted message, decided by the Hook and
+ * carried on the wire. The Agent normalizes this enum and never infers it from
+ * quoted text, display names, memory or content similarity; anything that is
+ * not an exact enum member is UNKNOWN. It is relation metadata only: it never
+ * re-attributes identity, never grants authority and never changes any
+ * downstream scope.
+ */
+export type QuotedSpeakerRelation = 'CURRENT_REQUESTER' | 'OTHER_MEMBER' | 'ASSISTANT' | 'UNKNOWN'
+
+/**
+ * The normalized quote body. `text` is untrusted conversation data;
+ * `speakerRelation` is the trusted runtime relation fact between the quoted
+ * message and the current requester — and nothing else.
+ */
+export interface QuotedContext {
+  text: string
+  speakerRelation: QuotedSpeakerRelation
+}
+
 import {
   ABSENT_BOT_MENTION_SPANS,
   canonicalUserText,
@@ -116,7 +136,7 @@ export interface InboundMessage {
    */
   rawText: string
   /** Explicitly quoted conversation data; never identity, authority or current text. */
-  quotedContext?: { text: string } | null
+  quotedContext?: QuotedContext | null
   isMentioned: boolean | null
   timestamp: number
   rawMessageType: number
@@ -371,11 +391,23 @@ export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResul
   }
 }
 
-function normalizeQuotedContext(value: unknown): { text: string } | null {
+/**
+ * The wire relation is consumed as an exact enum. No case folding, trimming or
+ * alias mapping: a value the runtime did not spell exactly is UNKNOWN, and the
+ * quote body survives regardless — the relation fallback is fail-soft by design.
+ */
+function normalizeQuotedSpeakerRelation(value: unknown): QuotedSpeakerRelation {
+  return value === 'CURRENT_REQUESTER' || value === 'OTHER_MEMBER' || value === 'ASSISTANT'
+    ? value
+    : 'UNKNOWN'
+}
+
+function normalizeQuotedContext(value: unknown): QuotedContext | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null
   }
-  const candidate = (value as Record<string, unknown>).text
+  const record = value as Record<string, unknown>
+  const candidate = record.text
   if (typeof candidate !== 'string' || candidate.length > MAX_QUOTED_CONTEXT_CHARACTERS) {
     return null
   }
@@ -383,7 +415,7 @@ function normalizeQuotedContext(value: unknown): { text: string } | null {
   if (text.length === 0 || text.length > MAX_QUOTED_CONTEXT_CHARACTERS) {
     return null
   }
-  return { text }
+  return { text, speakerRelation: normalizeQuotedSpeakerRelation(record.speakerRelation) }
 }
 
 export function isVerifiedOwnerDirect(message: Pick<InboundMessage,
