@@ -82,6 +82,12 @@ export class ContinuationSessionStore {
     const key = scopeKey(scope)
     const state = this.scopes.get(key)
     const active = state?.active
+    // Preserve an uncommitted first unit (or its generation reservation). A cue
+    // cannot replace it or advance until that exact outbound is acknowledged.
+    if (isStatefulContinuationCue(questionText) && active === undefined &&
+        (state?.pending?.operation === 'START' || state?.inFlight !== undefined)) {
+      return { ...base, kind: 'BUSY' }
+    }
     if (isStatefulContinuationCue(questionText) && active !== undefined) {
       if (active.committedUnit >= CONTINUATION_MAX_UNITS) {
         this.event('MAX_UNIT', state!, 'MAX_UNITS', requestMessageId)
@@ -93,8 +99,8 @@ export class ContinuationSessionStore {
       return { ...base, kind: 'CONTINUE', sessionId: active.sessionId,
         unit: active.committedUnit + 1, anchorRequestText: active.anchorRequestText }
     }
-    // A cue without an active session keeps the ordinary semantic path. It may
-    // not retroactively bind to an earlier pending start whose ACK arrives later.
+    // A cue with no session or outstanding generation keeps the ordinary
+    // semantic path. A non-cue invalidates the old task, including a pending START.
     this.clear(scope)
     this.makeRoom()
     this.scopes.set(key, { inFlight: { requestMessageId, token: base.token, startedAt: this.now() } })

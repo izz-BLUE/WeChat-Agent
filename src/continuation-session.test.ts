@@ -209,6 +209,81 @@ await test('whole-message cue closed set and limited punctuation/particles', () 
   assert.equal(resolveGroupConversationalRestraint({ questionText: '继续', recentContextTexts: ['Java 并发'] }).continuation, 'UNIQUE')
 })
 
+await test('pending START cue preserves exact original transition until its SENT', () => {
+  const operations: string[] = []
+  const store = new ContinuationSessionStore(() => 1000, (event) => { operations.push(event.operation) })
+  const id = start(store)
+  const before = store.counts()
+  for (const cue of ['继续', '接着说', '下一部分']) {
+    const busy = store.beginRequest(SCOPE, `busy-${cue}`, cue)
+    assert.equal(busy.kind, 'BUSY')
+    assert.deepEqual(store.counts(), before)
+    assert.equal(store.getActive(SCOPE), null)
+    assert.equal(store.stageAdvance(busy, 'busy-outbound'), false)
+    assert.equal(store.stageStart(busy, ANCHOR, 'SENTENCE', 'busy-outbound'), false)
+    store.releaseRequest(busy.requestMessageId)
+    assert.equal(store.commitSent(busy.requestMessageId, 'busy-outbound'), false)
+    assert.equal(store.discardFailed(busy.requestMessageId, 'busy-outbound'), false)
+    assert.deepEqual(store.counts(), before)
+  }
+  assert.equal(operations.includes('CLEAR'), false)
+  assert(store.commitSent(id.requestMessageId, id.outboundId))
+  assert.equal(store.getActive(SCOPE)?.committedUnit, 1)
+  assert.equal(store.getActive(SCOPE)?.anchorRequestMessageId, id.requestMessageId)
+  assert.deepEqual(store.counts(), { scopes: 1, active: 1, pending: 0, inFlight: 0 })
+})
+await test('pending START non-cue still clears and late SENT cannot revive it', () => {
+  const store = new ContinuationSessionStore()
+  const id = start(store)
+  assert.equal(store.beginRequest(SCOPE, 'new-topic', '换个问题，Java GC 怎么工作的？').kind, 'NORMAL')
+  assert.equal(store.counts().pending, 0)
+  assert.equal(store.commitSent(id.requestMessageId, id.outboundId), false)
+  assert.equal(store.getActive(SCOPE), null)
+})
+await test('in-flight initial generation cue preserves reservation without creating active state', () => {
+  const store = new ContinuationSessionStore()
+  const first = store.beginRequest(SCOPE, 'generating', ANCHOR)
+  const before = store.counts()
+  const busy = store.beginRequest(SCOPE, 'busy', '继续')
+  assert.equal(busy.kind, 'BUSY')
+  assert.deepEqual(store.counts(), before)
+  assert.equal(store.getActive(SCOPE), null)
+  store.releaseRequest('busy')
+  assert(store.stageStart(first, ANCHOR, 'SENTENCE', 'first-outbound'))
+  assert.equal(store.getActive(SCOPE), null)
+  assert(store.commitSent('generating', 'first-outbound'))
+  assert.equal(store.getActive(SCOPE)?.committedUnit, 1)
+})
+await test('failed original pending START after BUSY releases state and cue remains semantic', () => {
+  const store = new ContinuationSessionStore()
+  const id = start(store)
+  assert.equal(store.beginRequest(SCOPE, 'busy', '继续').kind, 'BUSY')
+  assert(store.discardFailed(id.requestMessageId, id.outboundId))
+  assert.equal(store.getActive(SCOPE), null)
+  assert.equal(store.beginRequest(SCOPE, 'after-failure', '继续').kind, 'NORMAL')
+})
+await test('pending ADVANCE still returns BUSY and preserves exact transition', () => {
+  const store = new ContinuationSessionStore()
+  activate(store)
+  const next = store.beginRequest(SCOPE, 'next-unit', '继续')
+  assert(store.stageAdvance(next, 'next-outbound'))
+  const before = store.counts()
+  assert.equal(store.beginRequest(SCOPE, 'busy', '继续').kind, 'BUSY')
+  assert.deepEqual(store.counts(), before)
+  assert.equal(store.getActive(SCOPE)?.committedUnit, 1)
+  assert(store.commitSent('next-unit', 'next-outbound'))
+  assert.equal(store.getActive(SCOPE)?.committedUnit, 2)
+})
+await test('expired pending START cue falls through and old ACK cannot revive it', () => {
+  let now = 0
+  const store = new ContinuationSessionStore(() => now)
+  const id = start(store)
+  now += DEFAULT_PENDING_OUTBOUND_TTL_MS
+  assert.equal(store.beginRequest(SCOPE, 'after-expiry', '继续').kind, 'NORMAL')
+  assert.equal(store.commitSent(id.requestMessageId, id.outboundId), false)
+  assert.equal(store.getActive(SCOPE), null)
+})
+
 function request(text: string, overrides: Partial<AgentRequest> = {}): AgentRequest {
   const rawText = `@椰椰\u2005${text}`
   return { conversationKey: `group:${SCOPE.groupConversationId}`, messageId: `request-${++sequence}`,
@@ -274,6 +349,184 @@ async function initial(h: ReturnType<typeof fixture>) {
   assert.equal(h.store.getActive(SCOPE)?.anchorRequestText, ANCHOR)
   return { req, text }
 }
+
+for (const busyStatus of ['SENT', 'FAILED'] as const) {
+  for (const busyFirst of [true, false]) {
+    await test(`receiver pending START preserves A with BUSY ${busyStatus}, busyFirst=${busyFirst}, then advances C`, async () => {
+      const events: Array<{ operation: string; boundaryType: string }> = []
+      const store = new ContinuationSessionStore(() => Date.now(), (event) => { events.push(event) })
+      const h = fixture([LONG, '下一层先说明线程之间的协作规则。'], { continuationSessionStore: store })
+      let chatCalls = 0
+      const original = h.chat.reply.bind(h.chat)
+      h.chat.reply = (...args) => { chatCalls += 1; return original(...args) }
+      try {
+        const reqA = request(ANCHOR)
+        const answerA = await h.agent.complete(reqA)
+        assert(events.some((event) => event.operation === 'STAGE_START' && event.boundaryType === 'SENTENCE'))
+        assert.equal(store.getActive(SCOPE), null)
+        const before = store.counts()
+        const callsBefore = h.counts()
+        const reqB = request('继续')
+        const answerB = await h.agent.complete(reqB)
+        assert.equal(answerB, `${CONTINUATION_BUSY_REPLY}${YEYE_REPLY_SIGNATURE}`)
+        assert(answerB.length <= 500)
+        assert.equal(chatCalls, 1)
+        assert.deepEqual(h.counts(), callsBefore)
+        assert.deepEqual(store.counts(), before)
+        const idA = h.agent.takeOutboundIdentity(reqA, answerA)!
+        const idB = h.agent.takeOutboundIdentity(reqB, answerB)!
+        assert.notEqual(idA.outboundId, idB.outboundId)
+        assert.notEqual(idA.requestMessageId, idB.requestMessageId)
+        if (busyFirst) {
+          const busyAck = sent(h.agent, reqB, answerB, busyStatus)
+          assert.deepEqual(store.counts(), before)
+          assert.equal(store.getActive(SCOPE), null)
+          assert.equal(h.agent.observeOutboundDelivery(busyAck).reason, 'DUPLICATE_ACK')
+        }
+        sent(h.agent, reqA, answerA)
+        assert.equal(store.getActive(SCOPE)?.committedUnit, 1)
+        assert.equal(events.filter((event) => event.operation === 'COMMIT_START').length, 1)
+        if (!busyFirst) {
+          sent(h.agent, reqB, answerB, busyStatus)
+          assert.equal(store.getActive(SCOPE)?.committedUnit, 1)
+        }
+        assert.equal(events.some((event) => event.operation === 'CLEAR'), false)
+        assert.equal(events.filter((event) => event.operation === 'STAGE_START').length, 1)
+        assert.equal(events.filter((event) => event.operation === 'STAGE_ADVANCE').length, 0)
+        assert.deepEqual(h.counts(), callsBefore)
+        assert.equal(h.agent.pollProactiveOutbound(), null)
+        const reqC = request('继续')
+        const answerC = await h.agent.complete(reqC)
+        assert.equal(chatCalls, 2)
+        assert.deepEqual(h.counts(), { final: 2, planner: 2, structured: 0, search: 0 })
+        assert.match(h.calls[1]!.user, /CONTINUATION_UNIT=2/u)
+        assert.equal(store.getActive(SCOPE)?.committedUnit, 1)
+        assert.equal(events.filter((event) => event.operation === 'STAGE_ADVANCE').length, 1)
+        sent(h.agent, reqC, answerC)
+        assert.equal(store.getActive(SCOPE)?.committedUnit, 2)
+        assert.equal(events.filter((event) => event.operation === 'COMMIT_ADVANCE').length, 1)
+        assert.equal(store.counts().pending, 0)
+      } finally { h.restore() }
+    })
+  }
+}
+await test('receiver pending START non-cue clears old task while late accepted SENT stays inert', async () => {
+  const h = fixture([LONG, 'GC 负责回收不可达对象。'])
+  try {
+    const reqA = request(ANCHOR)
+    const answerA = await h.agent.complete(reqA)
+    const reqB = request('换个问题，Java GC 怎么工作的？')
+    const answerB = await h.agent.complete(reqB)
+    assert.equal(h.store.counts().pending, 0)
+    sent(h.agent, reqA, answerA)
+    sent(h.agent, reqB, answerB)
+    assert.equal(h.store.getActive(SCOPE), null)
+    assert.equal(h.calls.length, 2)
+  } finally { h.restore() }
+})
+await test('receiver original FAILED after BUSY leaves no session and later cue generates ordinary Chat', async () => {
+  const h = fixture([LONG, '按已有上下文继续解释线程协作。'])
+  try {
+    const reqA = request(ANCHOR)
+    const answerA = await h.agent.complete(reqA)
+    const reqB = request('继续')
+    const answerB = await h.agent.complete(reqB)
+    assert.equal(answerB, `${CONTINUATION_BUSY_REPLY}${YEYE_REPLY_SIGNATURE}`)
+    sent(h.agent, reqB, answerB)
+    sent(h.agent, reqA, answerA, 'FAILED')
+    assert.equal(h.store.getActive(SCOPE), null)
+    assert.equal(h.store.counts().pending, 0)
+    const reqC = request('继续')
+    const answerC = await h.agent.complete(reqC)
+    assert.equal(h.calls.length, 2)
+    assert(!h.calls[1]!.user.includes('[Continuation Session'))
+    sent(h.agent, reqC, answerC)
+    assert.equal(h.store.getActive(SCOPE), null)
+  } finally { h.restore() }
+})
+await test('receiver pending START is isolated from other requester and other room continuation cues', async () => {
+  const h = fixture([LONG, '按当前上下文继续。'])
+  try {
+    const reqA = request(ANCHOR)
+    const answerA = await h.agent.complete(reqA)
+    for (const other of [request('继续', { senderId: 'another', requesterId: 'another' }),
+      request('继续', { conversationId: 'another-room@chatroom', conversationKey: 'group:another-room@chatroom' })]) {
+      const answer = await h.agent.complete(other)
+      assert.notEqual(answer, `${CONTINUATION_BUSY_REPLY}${YEYE_REPLY_SIGNATURE}`)
+      assert(!h.calls.at(-1)!.user.includes('[Continuation Session'))
+      assert.equal(h.store.counts().pending, 1)
+      sent(h.agent, other, answer)
+      assert.equal(h.store.counts().pending, 1)
+    }
+    assert.deepEqual(h.counts(), { final: 3, planner: 3, structured: 0, search: 0 })
+    sent(h.agent, reqA, answerA)
+    assert.equal(h.store.getActive(SCOPE)?.committedUnit, 1)
+  } finally { h.restore() }
+})
+await test('pending START BUSY bypasses all Memory entry points and all provider paths', async () => {
+  let memoryCalls = 0
+  const memory = { isEnabled: true,
+    tryHandleSelfAddressPreference: () => { memoryCalls += 1; return { handled: false, reply: '' } },
+    tryHandleRequesterPreference: () => { memoryCalls += 1; return { handled: false, reply: '' } },
+    tryHandleExplicit: async () => { memoryCalls += 1; return { handled: false, reply: '' } },
+    observeHumanMessage: () => { memoryCalls += 1 },
+    retrieveForChat: async () => { memoryCalls += 1; return [] },
+  } as unknown as MemoryService
+  const h = fixture([LONG], { memory })
+  try {
+    const reqA = request(ANCHOR)
+    const answerA = await h.agent.complete(reqA)
+    assert(memoryCalls > 0)
+    const before = memoryCalls
+    const callsBefore = h.counts()
+    const reqB = request('继续')
+    const answerB = await h.agent.complete(reqB)
+    assert.equal(answerB, `${CONTINUATION_BUSY_REPLY}${YEYE_REPLY_SIGNATURE}`)
+    assert.equal(memoryCalls, before)
+    assert.deepEqual(h.counts(), callsBefore)
+    sent(h.agent, reqB, answerB, 'FAILED')
+    sent(h.agent, reqA, answerA)
+    assert.equal(h.store.getActive(SCOPE)?.committedUnit, 1)
+  } finally { h.restore() }
+})
+await test('receiver cue during initial generation preserves original start and does no new Chat work', async () => {
+  const h = fixture([LONG])
+  let release!: () => void
+  let entered!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const enteredChat = new Promise<void>((resolve) => { entered = resolve })
+  const original = h.chat.reply.bind(h.chat)
+  let chatCalls = 0
+  h.chat.reply = async (...args) => {
+    chatCalls += 1
+    entered()
+    // Let the broken baseline finish instead of hanging if B wrongly generates.
+    if (chatCalls > 1) release()
+    await gate
+    return original(...args)
+  }
+  let generationA: Promise<string> | undefined
+  try {
+    const reqA = request(ANCHOR)
+    generationA = h.agent.complete(reqA)
+    await enteredChat
+    assert.deepEqual(h.store.counts(), { scopes: 1, active: 0, pending: 0, inFlight: 1 })
+    const before = h.counts()
+    const reqB = request('继续')
+    const answerB = await h.agent.complete(reqB)
+    assert.equal(answerB, `${CONTINUATION_BUSY_REPLY}${YEYE_REPLY_SIGNATURE}`)
+    assert.equal(chatCalls, 1)
+    assert.deepEqual(h.counts(), before)
+    sent(h.agent, reqB, answerB)
+    assert.equal(h.store.getActive(SCOPE), null)
+    release()
+    const answerA = await generationA
+    assert.equal(h.store.counts().pending, 1)
+    assert.equal(h.store.getActive(SCOPE), null)
+    sent(h.agent, reqA, answerA)
+    assert.equal(h.store.getActive(SCOPE)?.committedUnit, 1)
+  } finally { release(); await generationA; h.restore() }
+})
 
 await test('real renderer candidate starts only after SENT, no raw draft or hidden remainder stored', async () => {
   const h = fixture([LONG])
