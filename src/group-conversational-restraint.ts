@@ -78,6 +78,12 @@ const GENERIC_CONTINUATION_CUE_PATTERN =
 
 const EXACT_CONTINUATION_TEXTS: ReadonlySet<string> = new Set(['来', '搞', '整', '走起', '来来来', '搞起', '整起'])
 
+/** Session commands are narrower than generic semantic follow-ups; ordinary grammar stays unchanged. */
+export function isStatefulContinuationCue(text: string): boolean {
+  const compact = text.trim().replace(/\s+/gu, '').replace(/[。.!！?？~～、,，]+$/u, '')
+  return /^(?:继续(?:说|讲)?|接着(?:说|讲)?|下一部分|下一段|下一页|后面呢)(?:呀|啊|呗|吧|咯|哟|哦|噢|嗷)?$/u.test(compact)
+}
+
 /** Evidence that the recent context carries a story/roleplay thread. */
 const STORY_EVIDENCE_PATTERN =
   /第[一二三四五六七八九十百千两\d]+章|下一章|上一章|故事|剧情|小说|番外|小剧场|连载|章节|角色|人设|世界观|主角|配角|NPC|大纲|结局|开头|写书/u
