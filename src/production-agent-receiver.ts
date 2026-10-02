@@ -71,6 +71,7 @@ import { GROUP_SCOPE_KEYWORDS, isExplicitMemoryCommand, MemoryService } from './
 import { parseMemoryInspectionIntent, renderMemoryInspection, MEMORY_INSPECTION_PAGE_SIZE } from './memory-inspection.js'
 import { parseRequesterPreferenceIntent } from './requester-preference-management.js'
 import { MemoryStore } from './memory-store.js'
+import { RestartContinuityStore } from './restart-continuity.js'
 import { isInternalSpeakerLabel, SpeakerLabelRegistry } from './speaker-labels.js'
 import { sanitizePublicDisplayName } from './public-display-name.js'
 import { preferredAddressNameFromMemory } from './requester-profile.js'
@@ -434,6 +435,8 @@ export interface ProductionChatAgentOptions {
   proactiveQueueTtlMs?: number
   requesterLocalContext?: RequesterLocalContext
   continuationSessionStore?: ContinuationSessionStore
+  /** Production factory enables persistence; tests inject a temporary store. */
+  restartContinuityStore?: RestartContinuityStore | null
   topicCapsuleStore?: GroupTopicCapsuleStore
   topicCapsuleCompactor?: GroupTopicCapsuleCompactor
   topicCapsuleCompletion?: TopicCapsuleStructuredCompletion
@@ -484,6 +487,7 @@ export class ProductionChatAgent implements AgentExecutor {
   private readonly runtimeTimeZone: string | undefined
   private readonly pendingOutbound: PendingOutboundReplyStore
   private readonly continuationSessions: ContinuationSessionStore
+  private readonly restartContinuity: RestartContinuityStore | null
   private readonly ownerDispatchPlanner: OwnerDispatchPlannerLike | null
   private readonly ownerPrivateDispatchPlanner: OwnerPrivateDispatchPlannerLike | null
   private readonly proactiveQueue: ProactiveGroupQueue
@@ -496,6 +500,7 @@ export class ProductionChatAgent implements AgentExecutor {
   ) {
     this.speakerLabels = options.speakerLabels ?? new SpeakerLabelRegistry()
     this.memory = options.memory ?? null
+    this.restartContinuity = options.restartContinuityStore ?? null
     this.persistentLog = options.persistentLog ?? null
     this.webSearchPlanner = options.webSearchPlanner ?? null
     this.adaptiveSearchGate = new AdaptiveSearchRecoveryGate(
@@ -638,6 +643,7 @@ export class ProductionChatAgent implements AgentExecutor {
         topicCapsuleStore: this.topicCapsules,
         topicCapsuleMaxSelected: config.topicCapsuleMaxSelected,
         topicCapsuleMaxChars: config.topicCapsuleMaxChars,
+        restartContinuityStore: this.restartContinuity,
       },
     )
   }
@@ -820,6 +826,8 @@ export class ProductionChatAgent implements AgentExecutor {
    */
   public observeOutboundDelivery(ack: OutboundDeliveryAck): DeliveryAckResult {
     const result = this.pendingOutbound.settle(ack, (pending) => {
+      // The outbound store is the sole identity/hash/expiry/duplicate authority.
+      this.restartContinuity?.commitSent(pending)
       if (pending.conversationType === 'GROUP') {
         if (pending.assistantOrigin !== undefined) {
           this.ambient.append(pending.conversationId, {
@@ -855,6 +863,7 @@ export class ProductionChatAgent implements AgentExecutor {
           this.continuationSessions.commitSent(ack.requestMessageId, ack.outboundId)
         } else {
           this.continuationSessions.discardFailed(ack.requestMessageId, ack.outboundId)
+          this.restartContinuity?.discardFailed(ack.requestMessageId, ack.outboundId)
         }
       } catch {
         // Fail-safe process-local housekeeping; never retry or generate on ACK.
@@ -890,6 +899,7 @@ export class ProductionChatAgent implements AgentExecutor {
         this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
       )
     } catch (error) {
+      this.restartContinuity?.discardRequest(request.messageId)
       this.continuationSessions.releaseRequest(request.messageId, true)
       if (!isRequestDeadlineExceeded(error)) {
         result = 'FAILED'
@@ -1068,6 +1078,7 @@ export class ProductionChatAgent implements AgentExecutor {
               .filter((messageId): messageId is string => messageId !== undefined),
             currentTurn: question,
             currentSpeakerLabel: label,
+            restartContinuityAllowed: !aliasWake && request.mentionState === 'MENTIONED',
           }),
           window.messages,
         )
@@ -1465,6 +1476,11 @@ export class ProductionChatAgent implements AgentExecutor {
     if (!aliasWake) {
       const identity = this.stageOutbound(request, answer, msgIdToken)
       const outcome = replyOutcome.value
+      if (identity !== null && request.conversationType === 'GROUP' && preferenceFramingTrusted &&
+          outcome?.text === answer && outcome.normalActiveGroupChat) {
+        this.restartContinuity?.stage({ groupConversationId: request.conversationId,
+          requesterId: request.requesterId }, question.text, identity)
+      }
       // Missing outcome (legacy test/caller) is fail-closed, never guessed from text.
       if (identity !== null && continuationTurn !== undefined && outcome?.text === answer && outcome.normalActiveGroupChat) {
         if (continuationTurn.kind === 'CONTINUE') {
@@ -2718,6 +2734,10 @@ export function createProductionAgent(options: ProductionReceiverOptions): Agent
     searchProvider = searxngSearchProvider
   }
   return new ProductionChatAgent(chatService, {
+    restartContinuityStore: new RestartContinuityStore({
+      filePath: config.restartContinuityFilePath,
+      sink: options.persistentLog ? new PersistentRuntimeLogSink(options.persistentLog, 'agent-continuity') : undefined,
+    }),
     memory: createMemoryService(chatService, options.persistentLog),
     persistentLog: options.persistentLog,
     webSearchPlanner,

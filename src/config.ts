@@ -51,11 +51,18 @@ export function resolveMemoryFilePath(): { filePath: string; source: string } {
 }
 
 const memoryPath = resolveMemoryFilePath()
+/** Short-lived continuity is independent of Memory and release artifacts. */
+export function resolveRestartContinuityFilePath(): string {
+  const localAppData = process.env.LOCALAPPDATA?.trim() || join(homedir(), 'AppData', 'Local')
+  return join(localAppData, 'WeChatAgent', 'continuity', 'restart-continuity.json')
+}
+
 const configuredSearchProvider = process.env.SEARCH_PROVIDER?.trim()
   || process.env.WEB_SEARCH_PROVIDER?.trim()
   || 'degoog'
 
 export const config = {
+  restartContinuityFilePath: resolveRestartContinuityFilePath(),
   puppet: process.env.WECHATY_PUPPET ?? 'xp',
   botMode: botMode as BotMode,
   botDisplayName: process.env.BOT_DISPLAY_NAME?.trim() || '椰椰',
