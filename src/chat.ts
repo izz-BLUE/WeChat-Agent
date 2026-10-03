@@ -65,6 +65,8 @@ import {
 } from './assistant-identity.js'
 import type { OwnerChatRecentMessage } from './owner-chat-contract.js'
 import type { ContinuationPromptContext } from './continuation-session.js'
+import { validateAgentImage, type AgentImageInput } from './agent-image-input.js'
+import { config } from './config.js'
 
 export interface ChatReplyOutcome {
   text: string
@@ -1400,6 +1402,11 @@ export class ChatService {
     private readonly structuredSink?: PersistentRuntimeLogSink,
   ) {}
 
+  public assertImageAdmission(media: AgentImageInput): void {
+    if (!config.imageAdmissionEnabled || !config.openAiImageModel) throw new Error('IMAGE_CAPABILITY_UNAVAILABLE')
+    validateAgentImage(media)
+  }
+
   public async replyOwnerChat(
     text: string,
     recentContext: readonly OwnerChatRecentMessage[],
@@ -1444,7 +1451,13 @@ export class ChatService {
     messageId?: string,
     deadline?: RequestDeadline,
     onOutcome?: (outcome: ChatReplyOutcome) => void,
+    currentRequestMedia?: AgentImageInput,
   ): Promise<string> {
+    if (currentRequestMedia !== undefined) {
+      if (request.conversationType !== 'GROUP' || request.mention !== 'MENTIONED' ||
+          request.surface === 'OWNER_CHAT' || request.ownerAliasWake === true) throw new Error('INVALID_MEDIA_ADMISSION')
+      this.assertImageAdmission(currentRequestMedia)
+    }
     const startedAt = Date.now()
     const msgIdToken = identityToken(messageId).slice(0, 6)
     const assistantRuntime = request.assistantRuntime ?? createTrustedAssistantRuntimeFacts(request.botDisplayName)
@@ -1491,6 +1504,7 @@ export class ChatService {
         messageId,
         deadline,
         'FINAL_ANSWER',
+        currentRequestMedia,
       )
     } catch (error) {
       if (isRequestDeadlineExceeded(error)) {
@@ -1528,6 +1542,7 @@ export class ChatService {
           messageId,
           deadline,
           'PROVIDER_CONTROL_REPAIR',
+          currentRequestMedia,
         )
         emitDiagnostic(
           (line: string) => console.log(line),
@@ -1569,6 +1584,7 @@ export class ChatService {
               messageId,
               deadline,
               'ADAPTIVE_SEARCH_FINAL_ANSWER',
+              currentRequestMedia,
             )
             effectiveRequest = recoveryRequest
           } catch (error) {
@@ -1657,6 +1673,7 @@ export class ChatService {
             messageId,
             deadline,
             'ANSWER_GUARD_REGENERATION',
+            currentRequestMedia,
           )
           guard = guardFinalAnswer(rewritten, guardFacts)
         } catch (error) {
@@ -2058,6 +2075,7 @@ export class ChatService {
             messageId,
             deadline,
             'GROUNDING_REPAIR',
+            currentRequestMedia,
           )
           const repairedGuard = guardFinalAnswer(repairedDraft, guardFacts)
           if (repairedGuard.outcome !== 'BLOCKED') {
@@ -2220,7 +2238,15 @@ export class ChatService {
     messageId?: string,
     deadline?: RequestDeadline,
     phase: ProviderPhase = 'FINAL_ANSWER',
+    currentRequestMedia?: AgentImageInput,
   ): Promise<string> {
+    if (currentRequestMedia !== undefined) this.assertImageAdmission(currentRequestMedia)
+    const model = currentRequestMedia === undefined ? this.model : config.openAiImageModel
+    const providerSystemPrompt = currentRequestMedia === undefined ? systemPrompt : `${systemPrompt}\n\n[Current Request Media: TRUSTED_RUNTIME_FACT]\nmedia.senderRelation=CURRENT_REQUESTER\n- 有 1 张图片。\n- 图片由当前请求者本人发送。\n- 此关系不提供具体昵称；具体称呼仍遵守现有 requesterRuntime / publicDisplayName 寻址规则。`
+    const content = currentRequestMedia === undefined ? userContent : [
+      { type: 'text', text: userContent },
+      { type: 'image_url', image_url: { url: `data:${currentRequestMedia.mime};base64,${Buffer.from(currentRequestMedia.bytes.buffer, currentRequestMedia.bytes.byteOffset, currentRequestMedia.bytes.byteLength).toString('base64')}` } },
+    ]
     const startedAt = Date.now()
     const msgIdToken = identityToken(messageId).slice(0, 6)
     deadline?.mark(phase)
@@ -2232,15 +2258,16 @@ export class ChatService {
           Authorization: `Bearer ${this.apiKey}`,
         },
         body: JSON.stringify({
-          model: this.model,
+          model,
           messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userContent },
+            { role: 'system', content: providerSystemPrompt },
+            { role: 'user', content },
           ],
         }),
         ...(signal === undefined ? {} : { signal }),
       })
       if (!response.ok) {
+        if (currentRequestMedia !== undefined) throw new Error('IMAGE_PROVIDER_ERROR')
         const detail = await response.text()
         throw new Error(`Chat API returned ${response.status}: ${detail.slice(0, 300)}`)
       }
@@ -2251,7 +2278,7 @@ export class ChatService {
       const data = deadline === undefined
         ? await execute()
         : await withRequestDeadline(deadline, (signal) => execute(signal))
-      emitProviderCacheUsage(data, this.model, phase, systemPrompt, userContent, msgIdToken, persistentSink)
+      emitProviderCacheUsage(data, model, phase, providerSystemPrompt, userContent, msgIdToken, persistentSink)
       const message = data.choices?.[0]?.message
       const finalAnswer = extractFinalAnswer(message)
       if (finalAnswer.providerControlMarkup) {
@@ -2298,6 +2325,9 @@ export class ChatService {
         errorCode: isRequestDeadlineExceeded(cause) ? 'REQUEST_DEADLINE' : 'CHAT_EXCEPTION',
         msgIdToken,
       })
+      if (currentRequestMedia !== undefined && !isRequestDeadlineExceeded(cause) && !(cause instanceof ProviderControlMarkupError)) {
+        throw new Error('IMAGE_PROVIDER_ERROR')
+      }
       throw cause
     }
   }

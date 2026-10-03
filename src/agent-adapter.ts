@@ -5,6 +5,7 @@ import {
   normalizePassiveContextMessage,
   normalizeRawHookMessage,
   isVerifiedOwnerDirect,
+  isGroupConversationId,
   type ConversationType,
   type InboundMessage,
   type NormalizationResult,
@@ -19,11 +20,14 @@ import { sha256Utf8, type OutboundDeliveryAck, type OutboundIdentity, type Deliv
 import type { OwnerAliasClass } from './owner-alias-wake.js'
 import type { ProactiveOutboundIntent } from './proactive-group-queue.js'
 import type { OwnerChatHandlerLike } from './owner-chat-contract.js'
+import { decodeAgentImage, type AgentImageInput } from './agent-image-input.js'
+import { config } from './config.js'
 
 /** Runtime-decided mention fact; the Agent must never re-derive it from text. */
 export type MentionState = 'MENTIONED' | 'NOT_MENTIONED' | 'UNKNOWN'
 
 export interface AgentRequest {
+  media?: AgentImageInput
   conversationKey: string
   messageId: string
   conversationType: ConversationType
@@ -331,6 +335,42 @@ export async function runRawAgentPipeline(
   }
 
   const request = toAgentRequest(normalization.message)
+  return executeAdmittedRequest(normalization, policy, request, agent)
+}
+
+/** Separate wire authority; existing normalization and mention policy remain decisive. */
+export async function runRawMediaAgentPipeline(
+  raw: RawHookMessage,
+  mediaWire: unknown,
+  agent: AgentExecutor,
+): Promise<AgentPipelineResult> {
+  if (raw.type !== 1 || raw.conversationType !== 'GROUP') throw new Error('INVALID_MEDIA_ADMISSION')
+  const normalization = normalizeRawHookMessage(raw)
+  if (normalization.status !== 'VALID') return { status: normalization.status, normalization }
+  if (normalization.message.requesterSource !== 'Signature' || !isGroupConversationId(normalization.message.conversationId)) {
+    throw new Error('INVALID_MEDIA_IDENTITY')
+  }
+  const policy = applyMentionPolicy(normalization.message)
+  if (policy.status !== 'PROCESS') throw new Error('MEDIA_MENTION_REQUIRED')
+  if (!config.imageAdmissionEnabled || !config.openAiImageModel) throw new Error('IMAGE_CAPABILITY_UNAVAILABLE')
+  const media = decodeAgentImage(mediaWire)
+  const request = toAgentRequest(normalization.message)
+  request.media = media
+  try {
+    console.log(`[AGENT_MEDIA] kind=IMAGE mime=${media.mime} byteBucket=${media.bytes.length <= 256 * 1024 ? 'LE_256K' : 'LE_2M'} validation=PASS`)
+    return await executeAdmittedRequest(normalization, policy, request, agent)
+  } finally {
+    media.bytes.fill(0)
+    delete request.media
+  }
+}
+
+async function executeAdmittedRequest(
+  normalization: Extract<NormalizationResult, { status: 'VALID' }>,
+  policy: Extract<MentionPolicyResult, { status: 'PROCESS' | 'PROCESS_PRIVATE_OWNER' }>,
+  request: AgentRequest,
+  agent: AgentExecutor,
+): Promise<AgentPipelineResult> {
   let agentResult: AgentResult
   try {
     agentResult = mapAgentResponse(await agent.complete(request))
