@@ -131,6 +131,7 @@ import {
 import { isGroupConversationId, isVerifiedOwnerDirect, SUPPORTED_TEXT_MESSAGE_TYPE } from './message-contract.js'
 import { isRequestDeadlineExceeded, RequestDeadline, withRequestDeadline } from './request-deadline.js'
 import { identityToken } from './identity-observer.js'
+import type { AgentImageInput } from './agent-image-input.js'
 import { createTrustedAssistantRuntimeFacts } from './assistant-identity.js'
 import type { AssistantMessageOrigin } from './assistant-message-origin.js'
 import { renderOwnerEscalationHint } from './owner-escalation.js'
@@ -886,12 +887,22 @@ export class ProductionChatAgent implements AgentExecutor {
   }
 
   public async complete(request: AgentRequest): Promise<string> {
+    const currentRequestMedia = request.media
+    if (currentRequestMedia !== undefined) {
+      if (request.conversationType !== 'GROUP' || request.mentionState !== 'MENTIONED' || request.metadata.rawMessageType !== 1) {
+        throw new Error('INVALID_MEDIA_ADMISSION')
+      }
+      this.chatService.assertImageAdmission(currentRequestMedia)
+      // Every closure/background task below receives a text-only request.
+      const { media: _media, ...textRequest } = request
+      request = textRequest
+    }
     const deadline = this.requestDeadlineFactory(this.requestDeadlineMs)
     const msgIdToken = this.persistentLog?.shortIdFor(request.messageId) ?? identityToken(request.messageId).slice(0, 6)
     const deadlineDiagnostics: RequestDeadlineDiagnostics = {}
     let result: 'COMPLETED' | 'DEADLINE_FALLBACK' | 'FAILURE_FALLBACK' | 'FAILED' = 'COMPLETED'
     try {
-      const answer = await this.completeWithinDeadline(request, deadline, msgIdToken, deadlineDiagnostics)
+      const answer = await this.completeWithinDeadline(request, deadline, msgIdToken, deadlineDiagnostics, false, currentRequestMedia)
       deadline.throwIfExpired()
       return finalizeYeyeReply(
         answer,
@@ -934,6 +945,7 @@ export class ProductionChatAgent implements AgentExecutor {
       this.stageOutbound(request, fallback, msgIdToken)
       return fallback
     } finally {
+      currentRequestMedia?.bytes.fill(0)
       this.continuationSessions.releaseRequest(request.messageId)
       const elapsedMs = Date.now() - deadline.startedAt
       emitDiagnostic(
@@ -989,6 +1001,7 @@ export class ProductionChatAgent implements AgentExecutor {
     msgIdToken: string,
     deadlineDiagnostics: RequestDeadlineDiagnostics,
     aliasWake = false,
+    currentRequestMedia?: AgentImageInput,
   ): Promise<string> {
     if (isVerifiedOwnerDirect(request)) {
       return this.tryOwnerPrivateDispatch(request, deadline, msgIdToken)
@@ -1470,6 +1483,7 @@ export class ProductionChatAgent implements AgentExecutor {
       request.messageId,
       deadline,
       (outcome) => { replyOutcome.value = outcome },
+      currentRequestMedia,
     )
 
     deadline.throwIfExpired()

@@ -69,6 +69,8 @@ export const config = {
   openAiApiBase: process.env.OPENAI_API_BASE?.replace(/\/$/, '') ?? '',
   openAiApiKey: process.env.OPENAI_API_KEY ?? '',
   openAiModel: process.env.OPENAI_MODEL ?? '',
+  imageAdmissionEnabled: (process.env.WECHAT_IMAGE_ADMISSION_ENABLED ?? '0').trim() === '1',
+  openAiImageModel: process.env.OPENAI_IMAGE_MODEL?.trim() ?? '',
   contextMessageLimit: positiveInteger('CONTEXT_MESSAGE_LIMIT', 50),
   maxContextMessages: positiveInteger('MAX_CONTEXT_MESSAGES', 100),
   maxContextChars: positiveInteger('MAX_CONTEXT_CHARS', 12_000),

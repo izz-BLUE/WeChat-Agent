@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import {
   runRawAgentPipeline,
+  runRawMediaAgentPipeline,
   runRawPassiveContextPipeline,
   type AgentExecutor,
   type AgentPipelineResult,
@@ -18,6 +19,7 @@ import {
   type DeliveryAckRejectReason,
 } from './outbound-delivery.js'
 import { PASSIVE_CONTEXT_KIND, type RawHookMessage } from './message-contract.js'
+import { MEDIA_INBOUND_KIND, MAX_INBOUND_FRAME_BYTES } from './agent-image-input.js'
 import {
   OWNER_CHAT_REQUEST_KIND,
   OWNER_CHAT_RESPONSE_KIND,
@@ -73,6 +75,7 @@ export interface ProductionTransportSummaryEntry {
 type InboundEnvelope =
   | ParsedOwnerChatEnvelope
   | { kind: 'INBOUND_MESSAGE'; message: RawHookMessage }
+  | { kind: typeof MEDIA_INBOUND_KIND; message: RawHookMessage; media: unknown }
   | { kind: typeof PASSIVE_CONTEXT_KIND; message: RawHookMessage }
   | { kind: typeof PROACTIVE_OUTBOUND_POLL_KIND; pollId: string }
   | { kind: typeof OUTBOUND_DELIVERY_ACK_KIND; payload: OutboundDeliveryAck }
@@ -217,22 +220,45 @@ export class ProductionAgentTransportServer {
       { result: 'CONNECTED', phase: 'accept' },
     )
     let buffer = ''
+    let bufferBytes = 0
+    let queuedBytes = 0
+    let rejected = false
     let processing = Promise.resolve()
 
     socket.setEncoding('utf8')
     socket.on('data', (chunk: string) => {
-      buffer += chunk
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
+      if (rejected) return
+      let offset = 0
+      while (offset < chunk.length) {
+        const newline = chunk.indexOf('\n', offset)
+        const end = newline === -1 ? chunk.length : newline
+        const part = chunk.slice(offset, end)
+        const bytes = Buffer.byteLength(part, 'utf8')
+        if (bufferBytes + bytes > MAX_INBOUND_FRAME_BYTES || queuedBytes + bufferBytes + bytes > MAX_INBOUND_FRAME_BYTES) {
+          rejected = true
+          buffer = ''
+          bufferBytes = 0
+          console.log('[AGENT_MEDIA_FRAME] result=REJECTED reason=FRAME_LIMIT')
+          socket.destroy()
+          return
+        }
+        buffer += part
+        bufferBytes += bytes
+        offset = end + 1
+        if (newline === -1) break
+        const line = buffer
+        const frameBytes = bufferBytes
+        buffer = ''
+        bufferBytes = 0
         const trimmed = line.trim()
         if (!trimmed) {
           continue
         }
+        queuedBytes += frameBytes
         processing = processing
-          .then(() => this.processLine(socket, trimmed))
-          .catch((error: unknown) => {
-            const message = error instanceof Error ? error.message : String(error)
+          .then(() => rejected || socket.destroyed ? undefined : this.processLine(socket, trimmed))
+          .catch(() => {
+            const message = 'PROCESS_LINE_FAILED'
             console.error(`[PRODUCTION_AGENT_TRANSPORT_ERROR] ${message}`)
             this.persistentSink?.writeStructured(
               'TRANSPORT_ERROR',
@@ -240,9 +266,13 @@ export class ProductionAgentTransportServer {
               message,
             )
           })
+          .finally(() => { queuedBytes -= frameBytes })
       }
     })
     socket.on('close', () => {
+      rejected = true
+      buffer = ''
+      bufferBytes = 0
       this.sockets.delete(socket)
       console.log('[PRODUCTION_AGENT_TRANSPORT] client=DISCONNECTED')
       this.persistentSink?.writeStructured(
@@ -265,7 +295,7 @@ export class ProductionAgentTransportServer {
     try {
       envelope = parseInboundEnvelope(JSON.parse(line) as unknown)
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Invalid inbound envelope'
+      const message = 'Invalid inbound envelope'
       await this.writeResponse(socket, { kind: 'ERROR', code: 'INVALID_INBOUND', message }, 'NONE')
       this.persistentSink?.writeStructured(
         'INBOUND_INVALID',
@@ -321,7 +351,16 @@ export class ProductionAgentTransportServer {
       return
     }
 
-    const result = await runRawAgentPipeline(envelope.message, this.options.agent)
+    let result: AgentPipelineResult
+    try {
+      result = envelope.kind === MEDIA_INBOUND_KIND
+        ? await runRawMediaAgentPipeline(envelope.message, envelope.media, this.options.agent)
+        : await runRawAgentPipeline(envelope.message, this.options.agent)
+    } catch {
+      await this.writeResponse(socket, { kind: 'ERROR', code: 'INVALID_MEDIA', message: 'Media request rejected' }, this.messageIdToken(envelope.message.msgId))
+      console.log('[AGENT_MEDIA] validation=REJECTED')
+      return
+    }
     const entry = toSummaryEntry(envelope.message, result)
     this.summary.push(entry)
 
@@ -600,6 +639,9 @@ function parseInboundEnvelope(value: unknown): InboundEnvelope {
     throw new Error('Inbound kind is invalid')
   }
   const kind = value.kind
+  if (kind !== MEDIA_INBOUND_KIND && ('media' in value || (isRecord(value.message) && 'media' in value.message))) {
+    throw new Error('Media requires its own envelope')
+  }
   if (kind === OWNER_CHAT_REQUEST_KIND) {
     return parseOwnerChatEnvelope(value)
   }
@@ -632,7 +674,7 @@ function parseInboundEnvelope(value: unknown): InboundEnvelope {
       },
     }
   }
-  if (kind !== 'INBOUND_MESSAGE' && kind !== PASSIVE_CONTEXT_KIND) {
+  if (kind !== 'INBOUND_MESSAGE' && kind !== PASSIVE_CONTEXT_KIND && kind !== MEDIA_INBOUND_KIND) {
     throw new Error('Inbound kind is invalid')
   }
   if (!isRecord(value.message)) {
@@ -665,6 +707,12 @@ function parseInboundEnvelope(value: unknown): InboundEnvelope {
     throw new Error('Inbound ownerConfigured is invalid')
   }
 
+  if (kind === MEDIA_INBOUND_KIND) {
+    if (!('media' in value) || 'media' in raw || Object.keys(value).some((key) => !['kind', 'message', 'media'].includes(key))) {
+      throw new Error('Invalid media envelope')
+    }
+    return { kind, message: raw as unknown as RawHookMessage, media: value.media }
+  }
   return { kind, message: raw as unknown as RawHookMessage }
 }
 
