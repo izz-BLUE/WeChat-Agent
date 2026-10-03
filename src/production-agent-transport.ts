@@ -407,43 +407,53 @@ export class ProductionAgentTransportServer {
   }
 
   private async processOwnerChat(socket: Socket, envelope: ParsedOwnerChatEnvelope): Promise<void> {
-    let response: OwnerChatResponse
-    if ('errorCode' in envelope) {
-      response = {
-        kind: OWNER_CHAT_RESPONSE_KIND,
-        requestId: envelope.requestId,
-        status: 'ERROR',
-        errorCode: envelope.errorCode,
-      }
-    } else if (!this.options.ownerChatHandler) {
-      response = {
-        kind: OWNER_CHAT_RESPONSE_KIND,
-        requestId: envelope.requestId,
-        status: 'ERROR',
-        errorCode: 'UNAVAILABLE',
-      }
-    } else {
-      try {
-        const text = await this.options.ownerChatHandler.handle(envelope.request)
-        if (typeof text !== 'string' || text.trim().length === 0) {
-          throw new Error('Owner Chat returned an empty answer')
-        }
-        response = {
-          kind: OWNER_CHAT_RESPONSE_KIND,
-          requestId: envelope.requestId,
-          status: 'OK',
-          text,
-        }
-      } catch {
+    const controller = new AbortController()
+    const cancel = (): void => controller.abort()
+    socket.once('close', cancel)
+    if (socket.destroyed) cancel()
+    try {
+      let response: OwnerChatResponse
+      if ('errorCode' in envelope) {
         response = {
           kind: OWNER_CHAT_RESPONSE_KIND,
           requestId: envelope.requestId,
           status: 'ERROR',
-          errorCode: 'PROVIDER_ERROR',
+          errorCode: envelope.errorCode,
+        }
+      } else if (!this.options.ownerChatHandler) {
+        response = {
+          kind: OWNER_CHAT_RESPONSE_KIND,
+          requestId: envelope.requestId,
+          status: 'ERROR',
+          errorCode: 'UNAVAILABLE',
+        }
+      } else {
+        try {
+          const text = await this.options.ownerChatHandler.handle(envelope.request, controller.signal)
+          if (typeof text !== 'string' || text.trim().length === 0) {
+            throw new Error('Owner Chat returned an empty answer')
+          }
+          response = {
+            kind: OWNER_CHAT_RESPONSE_KIND,
+            requestId: envelope.requestId,
+            status: 'OK',
+            text,
+          }
+        } catch {
+          response = {
+            kind: OWNER_CHAT_RESPONSE_KIND,
+            requestId: envelope.requestId,
+            status: 'ERROR',
+            errorCode: 'PROVIDER_ERROR',
+          }
         }
       }
+      if (!controller.signal.aborted) {
+        await this.writeResponse(socket, response, this.messageIdToken(envelope.requestId || 'invalid-owner-chat-request'))
+      }
+    } finally {
+      socket.removeListener('close', cancel)
     }
-    await this.writeResponse(socket, response, this.messageIdToken(envelope.requestId || 'invalid-owner-chat-request'))
   }
 
   private async processDeliveryAck(socket: Socket, ack: OutboundDeliveryAck): Promise<void> {
@@ -660,7 +670,9 @@ function parseInboundEnvelope(value: unknown): InboundEnvelope {
         typeof payload.requestMessageId !== 'string' || payload.requestMessageId.trim().length === 0 ||
         (payload.status !== 'SENT' && payload.status !== 'FAILED') ||
         typeof payload.contentSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(payload.contentSha256) ||
-        typeof payload.errorCode !== 'string' || payload.errorCode.length > 128) {
+        typeof payload.errorCode !== 'string' || payload.errorCode.length > 128 ||
+        (payload.retryAfterSeconds !== undefined && (typeof payload.retryAfterSeconds !== 'number' ||
+          !Number.isInteger(payload.retryAfterSeconds) || payload.retryAfterSeconds < 1 || payload.retryAfterSeconds > 3600))) {
       throw new Error('Delivery ACK fields are invalid')
     }
     return {
@@ -671,6 +683,7 @@ function parseInboundEnvelope(value: unknown): InboundEnvelope {
         status: payload.status,
         contentSha256: payload.contentSha256,
         errorCode: payload.errorCode,
+        ...(payload.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: payload.retryAfterSeconds as number }),
       },
     }
   }

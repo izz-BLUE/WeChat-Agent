@@ -58,7 +58,7 @@ export interface OwnerChatResponse {
 }
 
 export interface OwnerChatHandlerLike {
-  handle(request: OwnerChatRequest): Promise<string>
+  handle(request: OwnerChatRequest, signal?: AbortSignal): Promise<string>
 }
 
 export type ParsedOwnerChatEnvelope =

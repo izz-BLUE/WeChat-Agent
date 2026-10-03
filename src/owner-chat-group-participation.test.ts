@@ -384,7 +384,8 @@ async function testOwnerDispatchDeliveryAckControlsAmbientCommit(): Promise<void
     proactiveQueue: sentQueue,
     ownerChatGroupDispatchPlanner: new OwnerChatGroupDispatchPlanner(async () => dispatch(A.groupToken, '火锅+1')),
   })
-  assert.match(await sentAgent.ownerChatHandler.handle(request('去「摸鱼群」聊两句')), /已加入/u)
+  const sentAnswer = sentAgent.ownerChatHandler.handle(request('去「摸鱼群」聊两句'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
   const sentCommand = sentAgent.pollProactiveOutbound()
   assert.ok(sentCommand)
   assert.equal(sentCommand.outboundIntent, OWNER_COMMANDED_DISPATCH)
@@ -396,6 +397,7 @@ async function testOwnerDispatchDeliveryAckControlsAmbientCommit(): Promise<void
     errorCode: '',
   })
   assert.equal(sentAck.reason, 'SENT_COMMITTED')
+  assert.equal(await sentAnswer, '已发送到「摸鱼群」。')
   assert.equal(sentAmbient.entries(RAW_A).at(-1)?.speakerType, 'ASSISTANT')
   assert.equal(sentAmbient.entries(RAW_A).at(-1)?.assistantOrigin, 'OWNER_COMMANDED_DISPATCH')
   assert.equal(sentAmbient.select(RAW_A, {}).lines.at(-1)?.replyTarget, 'NONE')
@@ -408,7 +410,8 @@ async function testOwnerDispatchDeliveryAckControlsAmbientCommit(): Promise<void
     proactiveQueue: failedQueue,
     ownerChatGroupDispatchPlanner: new OwnerChatGroupDispatchPlanner(async () => dispatch(A.groupToken, '不应留在 Ambient')),
   })
-  assert.match(await failedAgent.ownerChatHandler.handle(request('去「摸鱼群」聊两句')), /已加入/u)
+  const failedAnswer = failedAgent.ownerChatHandler.handle(request('去「摸鱼群」聊两句'))
+  await new Promise<void>((resolve) => setImmediate(resolve))
   const failedCommand = failedAgent.pollProactiveOutbound()
   assert.ok(failedCommand)
   const failedAck = failedAgent.observeOutboundDelivery({
@@ -419,6 +422,7 @@ async function testOwnerDispatchDeliveryAckControlsAmbientCommit(): Promise<void
     errorCode: 'SEND_FAILED',
   })
   assert.equal(failedAck.reason, 'FAILED_DISCARDED')
+  assert.equal(await failedAnswer, '未发送到「摸鱼群」：发送失败。')
   assert.equal(failedAmbient.entries(RAW_A).some((entry) => entry.speakerType === 'ASSISTANT'), false)
 }
 
