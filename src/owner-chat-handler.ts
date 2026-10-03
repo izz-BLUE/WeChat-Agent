@@ -19,10 +19,12 @@ import {
 import { identityToken } from './identity-observer.js'
 import { OWNER_COMMANDED_DISPATCH, type ProactiveGroupQueue, type ProactiveQueueEnqueueResult } from './proactive-group-queue.js'
 import type { DiagnosticFields } from './persistent-runtime-log.js'
+import { ownerDispatchDeliveryText, type OwnerDispatchDeliveryTracker } from './owner-dispatch-delivery.js'
 
 export interface OwnerChatGroupDispatchOptions {
   planner: OwnerChatGroupDispatchPlannerLike
   queue: ProactiveGroupQueue
+  deliveryTracker?: OwnerDispatchDeliveryTracker
   getTargetGroupParticipationContext?: (
     conversationId: string,
     forbiddenConversationIds: readonly string[],
@@ -51,7 +53,12 @@ type OwnerChatGroupDispatchAdmission = 'NOT_DISPATCH' | 'EXPLICIT_TERMINAL'
 
 type OwnerChatGroupDispatchOutcome =
   | 'NOT_RUN'
-  | 'QUEUED'
+  | 'SENT'
+  | 'SEND_RATE_LIMITED'
+  | 'SEND_DISABLED'
+  | 'SEND_CIRCUIT_OPEN'
+  | 'SEND_FAILED'
+  | 'DELIVERY_STATUS_UNKNOWN'
   | keyof typeof OWNER_CHAT_GROUP_DISPATCH_ERRORS
 
 interface OwnerChatGroupDispatchDecisionFields {
@@ -67,7 +74,7 @@ interface OwnerChatGroupDispatchDecisionFields {
  * Local operator chat has an optional, explicit Owner-commanded group dispatch
  * capability. Without both dependencies it retains the original ChatService path.
  * Once a request is admitted as an explicit group operation it enters terminal
- * dispatch mode: the reply is a deterministic queue ACK or a deterministic
+ * dispatch mode: the reply is a deterministic delivery status or a deterministic
  * dispatch error, never ordinary Owner Chat generation.
  */
 export class OwnerChatHandler implements OwnerChatHandlerLike {
@@ -77,7 +84,7 @@ export class OwnerChatHandler implements OwnerChatHandlerLike {
     private readonly groupDispatch?: OwnerChatGroupDispatchOptions,
   ) {}
 
-  public async handle(request: OwnerChatRequest): Promise<string> {
+  public async handle(request: OwnerChatRequest, signal?: AbortSignal): Promise<string> {
     const assistantRuntime = createTrustedAssistantRuntimeFacts(
       this.botDisplayName,
       request.authority.ownerConfigured,
@@ -136,7 +143,7 @@ export class OwnerChatHandler implements OwnerChatHandlerLike {
     }
 
     // Terminal dispatch mode: an explicit group operation ends in a
-    // deterministic queue ACK or a deterministic dispatch error. Ordinary
+    // deterministic delivery status or a deterministic dispatch error. Ordinary
     // Owner Chat generation is unreachable below this point regardless of
     // what the Planner decides or how target resolution, context or the
     // queue fail.
@@ -230,6 +237,7 @@ export class OwnerChatHandler implements OwnerChatHandlerLike {
     }
 
     let queued: ProactiveQueueEnqueueResult
+    if (signal?.aborted) return finish('QUEUE_REJECTED', targetToken, OWNER_CHAT_GROUP_DISPATCH_ERRORS.QUEUE_REJECTED)
     try {
       queued = groupDispatch.queue.enqueue({
         conversationType: 'GROUP',
@@ -242,10 +250,12 @@ export class OwnerChatHandler implements OwnerChatHandlerLike {
       return finish('QUEUE_REJECTED', targetToken, OWNER_CHAT_GROUP_DISPATCH_ERRORS.QUEUE_REJECTED)
     }
     state.enqueueResult = queued.accepted ? 'ACCEPTED' : 'REJECTED'
-    return finish(queued.accepted ? 'QUEUED' : 'QUEUE_REJECTED', targetToken,
-      queued.accepted
-        ? `已加入「${target[0]!.displayName}」发送队列。`
-        : OWNER_CHAT_GROUP_DISPATCH_ERRORS.QUEUE_REJECTED)
+    if (!queued.accepted) return finish('QUEUE_REJECTED', targetToken, OWNER_CHAT_GROUP_DISPATCH_ERRORS.QUEUE_REJECTED)
+    const delivery = await (groupDispatch.deliveryTracker?.wait(queued.item.taskId, signal) ??
+      Promise.resolve({ status: 'UNKNOWN' as const }))
+    const outcome = delivery.status === 'FAILED' ? delivery.errorCode
+      : delivery.status === 'SENT' ? 'SENT' : 'DELIVERY_STATUS_UNKNOWN'
+    return finish(outcome, targetToken, ownerDispatchDeliveryText(target[0]!.displayName, delivery))
   }
 
   private diagnoseContext(

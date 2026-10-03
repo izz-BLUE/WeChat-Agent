@@ -9,6 +9,7 @@ import {
   type MemoryPromptItem,
 } from './chat.js'
 import { OwnerChatHandler } from './owner-chat-handler.js'
+import { OwnerDispatchDeliveryTracker } from './owner-dispatch-delivery.js'
 import {
   OwnerChatGroupDispatchPlanner,
   type OwnerChatGroupDispatchPlannerLike,
@@ -455,6 +456,7 @@ interface WebSearchResolution {
 
 export class ProductionChatAgent implements AgentExecutor {
   public readonly ownerChatHandler: OwnerChatHandler
+  private readonly ownerDispatchDelivery = new OwnerDispatchDeliveryTracker()
 
   private readonly context: GroupContext
   private readonly ambient: GroupAmbientContext
@@ -590,6 +592,7 @@ export class ProductionChatAgent implements AgentExecutor {
         ? {
             planner: options.ownerChatGroupDispatchPlanner,
             queue: this.proactiveQueue,
+            deliveryTracker: this.ownerDispatchDelivery,
             getTargetGroupParticipationContext: (conversationId, forbiddenConversationIds) =>
               getOwnerGroupParticipationContext(this.ambient, conversationId, forbiddenConversationIds),
             diagnose: (event, fields) => emitDiagnostic(
@@ -855,6 +858,8 @@ export class ProductionChatAgent implements AgentExecutor {
           this.topicCompactor?.schedule(pending.conversationId)
         }
       }
+    }, (pending) => {
+      if (pending.assistantOrigin === 'OWNER_COMMANDED_DISPATCH') this.ownerDispatchDelivery.settle(ack)
     })
     if (result.accepted) {
       // The outbound store alone validates identity, hash, expiry and duplicates.

@@ -361,27 +361,27 @@ async function testExplicitOperationIsTerminalDispatch(): Promise<void> {
     diagnose: (event, fields) => events.push({ event, fields }),
   })
   const ack = await handler.handle(request({ text: '去【摸鱼群】接一下当前话题', observedGroups: [A] }))
-  assert.equal(ack, '已加入「摸鱼群」发送队列。')
+  assert.equal(ack, '已加入「摸鱼群」发送队列，但暂未确认最终发送结果。')
   assert.equal(queue.size, 1)
   assert.equal(normal.calls, 0)
   assert.equal(calls.count, 1)
   const decision = events.find(({ event }) => event === 'OWNER_CHAT_GROUP_DISPATCH_DECISION')
   assert.equal(decision?.fields.admission, 'EXPLICIT_TERMINAL')
-  assert.equal(decision?.fields.outcome, 'QUEUED')
+  assert.equal(decision?.fields.outcome, 'DELIVERY_STATUS_UNKNOWN')
 
   assert.match(await handler.handle(request({ text: '去【摸鱼群】活跃下气氛', observedGroups: [A] })),
-    /已加入「摸鱼群」发送队列。/u)
+    /已加入「摸鱼群」发送队列，但暂未确认最终发送结果。/u)
   assert.equal(normal.calls, 0)
 
   // The identical explicit request re-enters the handler independently and
   // must still be terminal dispatch: never ordinary chat.
   const repeat = await handler.handle(request({ text: '去【摸鱼群】接一下当前话题', observedGroups: [A] }))
-  assert.equal(repeat, '已加入「摸鱼群」发送队列。')
+  assert.equal(repeat, '已加入「摸鱼群」发送队列，但暂未确认最终发送结果。')
   assert.equal(normal.calls, 0)
   const outcomes = events.filter(({ event }) => event === 'OWNER_CHAT_GROUP_DISPATCH_DECISION')
   assert.equal(outcomes.length, 3)
   assert.equal(outcomes.every(({ fields }) => fields.admission === 'EXPLICIT_TERMINAL'), true)
-  assert.equal(outcomes.every(({ fields }) => fields.outcome === 'QUEUED'), true)
+  assert.equal(outcomes.every(({ fields }) => fields.outcome === 'DELIVERY_STATUS_UNKNOWN'), true)
 }
 
 async function testTerminalPlannerFailuresNeverFallBack(): Promise<void> {
@@ -537,13 +537,17 @@ async function testProductionUsesSameQueue(): Promise<void> {
     proactiveQueue: queue,
     ownerChatGroupDispatchPlanner: planner(dispatch(), planCalls),
   })
-  assert.match(await agent.ownerChatHandler.handle(request({ observedGroups: [A] })), /已加入/u)
+  const answer = agent.ownerChatHandler.handle(request({ observedGroups: [A] }))
+  await new Promise<void>((resolve) => setImmediate(resolve))
   assert.equal(planCalls.count, 1)
   assert.equal(normal.calls, 0)
   assert.equal(queue.size, 1)
   const command = agent.pollProactiveOutbound()
   assert.equal(command?.conversationId, SECRET)
   assert.equal(command?.outboundIntent, OWNER_COMMANDED_DISPATCH)
+  assert.ok(command)
+  assert.equal(agent.observeOutboundDelivery({ ...command, status: 'SENT', errorCode: '' }).accepted, true)
+  assert.equal(await answer, '已发送到「摸鱼群」。')
   assert.equal(agent.pollProactiveOutbound(), null)
 }
 

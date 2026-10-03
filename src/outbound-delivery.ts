@@ -13,6 +13,7 @@ export interface OutboundDeliveryAck {
   status: OutboundDeliveryStatus
   contentSha256: string
   errorCode: string
+  retryAfterSeconds?: number
 }
 
 export interface OutboundIdentity {
@@ -140,7 +141,8 @@ export class PendingOutboundReplyStore {
     return null
   }
 
-  public settle(ack: OutboundDeliveryAck, onSent?: (pending: PendingOutboundReply) => void): DeliveryAckResult {
+  public settle(ack: OutboundDeliveryAck, onSent?: (pending: PendingOutboundReply) => void,
+    onSettled?: (pending: PendingOutboundReply) => void): DeliveryAckResult {
     if (!isValidAck(ack)) {
       return { accepted: false, reason: 'INVALID_ACK' }
     }
@@ -167,8 +169,10 @@ export class PendingOutboundReplyStore {
     this.trimHistory(this.finalized)
     if (ack.status === 'SENT') {
       onSent?.(pending)
+      onSettled?.(pending)
       return { accepted: true, reason: 'SENT_COMMITTED' }
     }
+    onSettled?.(pending)
     return { accepted: true, reason: 'FAILED_DISCARDED' }
   }
 
@@ -206,7 +210,9 @@ function isValidAck(value: OutboundDeliveryAck): boolean {
     typeof value.requestMessageId === 'string' && value.requestMessageId.trim().length > 0 &&
     (value.status === 'SENT' || value.status === 'FAILED') &&
     typeof value.contentSha256 === 'string' && /^[0-9a-f]{64}$/u.test(value.contentSha256) &&
-    typeof value.errorCode === 'string' && value.errorCode.length <= 128
+    typeof value.errorCode === 'string' && value.errorCode.length <= 128 &&
+    (value.retryAfterSeconds === undefined || (Number.isInteger(value.retryAfterSeconds) &&
+      value.retryAfterSeconds >= 1 && value.retryAfterSeconds <= 3600))
 }
 
 function positiveBound(value: number, name: string): number {
