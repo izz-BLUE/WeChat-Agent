@@ -1,6 +1,6 @@
 # C2-IMAGE-ADMISSION-A
 
-本阶段实现一张近期已解析 GROUP 图片，在同群、同 requester 后续真实 @ Type1 文本请求中参与图片理解。Type3 自身继续拒绝，零 Agent transport、零 outbound。默认禁用；两个 Draft PR 均 **DO NOT MERGE**。
+本阶段实现一张近期已解析 GROUP 图片，在同群、同 requester 后续真实 @ Type1 文本请求中参与图片理解。Type3 自身继续拒绝，零 Agent transport、零 outbound。默认禁用。本文档是该阶段的实现与验收记录；Agent 侧实现已通过 PR#21 合入 main，下文的 stage 分支、worktree 路径与 runbook 仅作历史证据保留。
 
 ## 基线与合同
 

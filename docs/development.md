@@ -14,6 +14,11 @@ npm test
 npm run test:contract
 npm run test:memory
 npm run test:web-search
+npm run test:semantic-followup
+npm run test:retrieval-quality
+npm run test:mixed-group-context
+npm run test:quote-context
+npm run test:persona-conversation-style
 npm run test:transport-framing
 npm run test:outbound-delivery-ack
 ```
@@ -27,7 +32,8 @@ npm run test:outbound-delivery-ack
 - 入站字段形状、GROUP/DIRECT 分类、mention admission 和 passive 分流；
 - requester-local / ambient / topic capsule 的隔离、预算、TTL 和 ACK 触发边界；
 - Memory scope、显式记忆、软删除、原始身份屏蔽和文件写入；
-- Search planner 协议、结果归一化、grounding、网页抓取安全边界；
+- Search planner 协议、时效窗口与 FreshnessFlag、结果归一化、grounding、网页抓取安全边界；
+- 多轮语义追问、引用上下文、persona 一致性与搜索证据质量；
 - answer guard、persona/rendering、request deadline、transport response；
 - outbound `SENT`/`FAILED` ACK、重复/未知/哈希不匹配处理。
 

@@ -17,6 +17,10 @@ RECENCY_WINDOW=NONE|DAY_1|DAY_3
 
 解析失败、控制标记、非法字段或超出边界时 fail closed 为 `DIRECT`。Search 请求的主查询和备用查询都有长度与字符限制，运行时最多执行一个主查询和一个同意图备用查询。
 
+Planner 的输入与最终回答使用同一套分层上下文（requester-local、群 ambient、topic capsule）和 normalized 引用内容：引用正文是不可信会话数据（UNTRUSTED_CONVERSATION_DATA），`speakerRelation` 只是 runtime 提供的关系元数据，不是授权信息。引用内容用于理解"看看这个 / 这个怎么样"等省略式追问所指的公开对象。
+
+仓库内另有一个 shadow Web Search Router（`src/web-search-router.ts`）：它只产出 shadow 诊断，用于与 planner 离线对比，从不提供生产路由决策；`npm run report:web-search-router-shadow -- <log>` 可聚合对应诊断日志。
+
 ## Provider 路由
 
 - `SEARCH_PROVIDER=degoog`（默认）使用本机 Degoog；启用且配置了 SearXNG 时，Degoog 失败或返回空结果会按现有预算尝试一次 SearXNG fallback。

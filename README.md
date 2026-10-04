@@ -7,7 +7,7 @@ WeChat-Agent 是一个 TypeScript Agent 层，面向有边界的微信群聊对�
 ## 项目定位
 
 - 稳定代码边界：可信 runtime 字段驱动的消息契约、GROUP 提及准入、请求者本地上下文隔离、Memory 授权与预算、回答护栏、出站 ACK 状态机。
-- 可选能力：OpenAI-compatible Chat、Tavily/SearXNG 搜索、网页证据抓取、GROUP topic capsule、owner alias 唤醒和 proactive queue。
+- 可选能力：OpenAI-compatible Chat、Web Search（默认 Degoog，可配 SearXNG fallback；Tavily 为旧配置兼容）、网页证据抓取、GROUP topic capsule、owner alias 唤醒和 proactive queue。
 - 旧/实验入口：`src/main.ts` 中的 Wechaty/Puppet XP 路径；它保留用于开发验证，不代表生产 runtime 集成。
 - 测试入口：production receiver 的 `fake` 模式、测试文件和 synthetic fixtures；它们不会替代真实客户端验收。
 
@@ -16,8 +16,11 @@ WeChat-Agent 是一个 TypeScript Agent 层，面向有边界的微信群聊对�
 - 外部 runtime 可将未触发 Agent 的群聊消息以 `PASSIVE_CONTEXT_ONLY` 事件发送，用于群聊公共上下文积累；普通 `INBOUND_MESSAGE` 若未通过 mention admission，不会自动转换为 passive context。
 - GROUP provider context 按 `currentTurn`、`requesterLocalContext`、`recentGroupAmbient`、`topicContext` 分层组装；不同请求者的本地上下文不互相泄露。
 - Persistent Memory 使用单个 JSON 文档，支持 OWNER/MEMBER/GROUP scope、可见性、软删除和原子写入；Memory 不是身份源，也不是授权源。
-- Web Search 默认关闭；启用后使用受限 planner、有限查询次数、结果归一化、网页抓取 SSRF 防护和来源 grounding。
+- Web Search 默认关闭；启用后使用受限 planner（DIRECT/SEARCH）、NEWS_RECENT 时效窗口与 `FreshnessFlag`（标记发布日期明确早于请求窗口的结果，防止旧资料冒充当前证据）、有限查询次数、结果归一化、网页抓取 SSRF 防护和来源 grounding。
 - 出站内容必须经过渲染与回答护栏，并由外部 runtime 返回 `SENT`/`FAILED` ACK；只有真实 `SENT` 才会提交 assistant 上下文。
+- 引用消息以 normalized `quotedContext` 进入最终回答与 Search Planner：引用正文是 UNTRUSTED_CONVERSATION_DATA，`speakerRelation` 是 runtime 关系元数据，不是授权信息。
+- Persona contract 同时约束普通聊天与搜索回答（含 grounding repair）；Persona 只决定表达方式，事实仍由 Context、Memory 和搜索证据决定。
+- Owner 相关能力（Owner Chat、owner dispatch）走独立授权路径：owner 身份只来自可信 runtime 字段，不由昵称、正文或群聊行为推断。
 - 日志只记录 token、计数、枚举和错误码等诊断元数据，不记录原始消息、身份值或 provider 原文。
 
 ## 架构概览
@@ -29,13 +32,15 @@ flowchart LR
   C --> A["ProductionChatAgent"]
   A --> X["Context layers<br/>current / local / ambient / topic"]
   A --> M["Scoped JSON Memory"]
-  A --> S["Optional Web Search<br/>Tavily / SearXNG"]
+  A --> S["Optional Web Search<br/>Degoog / SearXNG"]
   A --> L["ChatService + guards + renderer"]
   L --> O["Pending outbound"]
   O --> T
   R -->|"SENT / FAILED"| T
   W["Legacy Wechaty path<br/>src/main.ts"] --> L
 ```
+
+启用 Web Search 时，planner 先决定 `DIRECT`/`SEARCH`；`SEARCH` 的回答必须通过来源 grounding 才会出站，时效与引用处理规则见 [docs/web-search.md](docs/web-search.md)。
 
 一次生产主动请求的核心顺序如下：
 
@@ -115,7 +120,7 @@ npm run start:production-agent -- <pipe-name> fake
 
 本项目采用 Apache License 2.0，完整文本见 [LICENSE](LICENSE)。使用者仍需遵守该许可证、第三方依赖许可证以及微信和其他外部服务的适用条款。
 
-`package.json` 保留 `private: true`，因此本轮只处理 GitHub 源码仓库可读性，不宣称支持 npm 发布；如未来要分发 npm 包，应另行完成发布与许可证审查。
+`package.json` 保留 `private: true`，因此本仓库面向 GitHub 源码可读性，不宣称支持 npm 发布；如未来要分发 npm 包，应另行完成发布与许可证审查。
 
 ## 当前限制与后续方向
 

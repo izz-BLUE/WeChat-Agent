@@ -81,7 +81,7 @@ alias wake 是独立的可选行为：它使用有限别名、冷却时间和共
 - 稳定的代码/测试边界：契约校验、mention admission、上下文隔离、Memory scope/软删除、搜索结果边界、answer guard、outbound ACK。
 - 可选或实验性：Wechaty legacy 入口、Web Search、网页抓取、topic capsule、owner alias wake、proactive outbound。它们的存在不代表已完成线上验收。
 - 测试专用：receiver `fake` 模式、各测试文件中的 synthetic identity/path、`summaryPath`、`maxMessages` 和非法 outbound 测试参数。
-- 外部依赖：Node/npm、Wechaty/Puppet XP（legacy 入口）、OpenAI-compatible endpoint、Tavily/SearXNG（启用时）、Windows Named Pipe client，以及拥有可信字段并负责发送/ACK 的 C# / Native runtime。
+- 外部依赖：Node/npm、Wechaty/Puppet XP（legacy 入口）、OpenAI-compatible endpoint、Degoog/SearXNG（默认搜索链路，启用时）、Tavily（旧配置兼容）、Windows Named Pipe client，以及拥有可信字段并负责发送/ACK 的 C# / Native runtime。
 
 ## 运行时数据与日志
 
