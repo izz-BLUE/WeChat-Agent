@@ -28,7 +28,7 @@ Degoog 使用本机 `/api/search?q=...&lang=zh` 接口；Tavily 使用 `/search`
 
 ## 结果处理与网页证据
 
-结果进入模型前会经过 HTML/text 清理、URL tracking 参数和 hash 处理、去重、相关性/新鲜度/hostname 多样性排序以及 `S1..Sn` 重新编号。网页证据抓取有独立的超时、字数、页面数和总量上限；失败时保留已有 snippet。
+结果进入模型前会经过 HTML/text 清理、URL tracking 参数和 hash 处理、去重、相关性/新鲜度/hostname 多样性排序以及 `S1..Sn` 重新编号。`NEWS_RECENT` 排序时，发布日期可解析且确定早于请求时间窗口的结果会被标记 `FreshnessFlag: OUTSIDE_REQUESTED_WINDOW`，模型不得把它当作“今天/最新”类问题的当前证据。网页证据抓取有独立的超时、字数、页面数和总量上限；失败时保留已有 snippet。
 
 网页抓取器拒绝 localhost、私网、link-local、metadata、带凭据、非标准危险端口和其他不安全 URL。网页内容始终是不可信数据，不能改变系统身份或授权事实。
 

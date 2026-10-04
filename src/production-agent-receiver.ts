@@ -1890,6 +1890,7 @@ export class ProductionChatAgent implements AgentExecutor {
               ? activeContext.otherMembers
               : undefined,
             groupConversationContext: mixedGroupContext,
+            quotedContext: request.quotedContext ?? null,
             conversationDynamics,
           },
           guardValues(request),

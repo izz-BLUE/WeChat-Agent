@@ -31,6 +31,12 @@ export interface WebSearchResult {
   pageFetchStatus?: 'PASS' | 'FAILED' | 'SKIPPED'
   /** Internal request-local metadata used only while merging retrieval rounds. */
   retrievalRound?: 1 | 2
+  /**
+   * Internal ranking metadata: a parseable publish date is provably older than
+   * the requested NEWS_RECENT window. Recomputed on every ranking pass; not
+   * carried across normalization boundaries.
+   */
+  freshnessFlag?: 'OUTSIDE_REQUESTED_WINDOW'
 }
 
 export interface WebSearchResponse {
@@ -211,6 +217,8 @@ export interface WebSearchQualityReport {
   uniqueHostCount: number
   mode: WebSearchMode
   datedResultCount: number
+  /** Results flagged as provably older than the requested NEWS_RECENT window. */
+  staleResultCount: number
   duplicateDroppedCount: number
 }
 
@@ -370,6 +378,10 @@ function dateDistanceInDays(runtimeLocalDate: string, publishedLocalDate: string
   return Math.floor((runtime - published) / 86_400_000)
 }
 
+function windowDaySpan(window: WebSearchWindow): number {
+  return window === 'DAY_1' ? 0 : window === 'DAY_3' ? 2 : Number.POSITIVE_INFINITY
+}
+
 function freshnessRank(
   parsed: ParsedPublishedAt | null,
   runtimeLocalDate: string | undefined,
@@ -382,13 +394,30 @@ function freshnessRank(
   if (distance === null || distance < 0) {
     return 4
   }
-  const windowDays = window === 'DAY_1' ? 0 : window === 'DAY_3' ? 2 : Number.POSITIVE_INFINITY
-  if (distance > windowDays) {
+  if (distance > windowDaySpan(window)) {
     return 4
   }
   if (distance === 0) return 0
   if (distance === 1) return 1
   return 2
+}
+
+/** A result is stale only when its parseable publish date proves it predates the requested window. */
+function isOutsideRequestedWindow(
+  published: ParsedPublishedAt | null,
+  mode: WebSearchMode,
+  window: WebSearchWindow,
+  runtimeLocalDate: string | undefined,
+): boolean {
+  if (mode !== 'NEWS_RECENT' || published === null || runtimeLocalDate === undefined) {
+    return false
+  }
+  const windowDays = windowDaySpan(window)
+  if (!Number.isFinite(windowDays)) {
+    return false
+  }
+  const distance = dateDistanceInDays(runtimeLocalDate, published.localDate)
+  return distance !== null && distance >= 0 && distance > windowDays
 }
 
 function compareNumbers(left: number, right: number): number {
@@ -432,12 +461,17 @@ export function rankWebSearchResults(
   const deduped = deduplicateQualityResults(input)
   const runtimeTimeZone = options.runtimeTimeZone ?? 'UTC'
   const window = options.window ?? (options.mode === 'NEWS_RECENT' ? 'DAY_3' : 'GENERAL')
-  const decorated = deduped.map((item, providerIndex) => ({
-    item,
-    providerIndex,
-    relevance: combinedRelevanceScore(options, item),
-    published: parsedPublishedAt(item.publishedAt, runtimeTimeZone),
-  }))
+  const decorated = deduped.map((item, providerIndex) => {
+    const published = parsedPublishedAt(item.publishedAt, runtimeTimeZone)
+    return {
+      item: isOutsideRequestedWindow(published, options.mode, window, options.runtimeLocalDate)
+        ? { ...item, freshnessFlag: 'OUTSIDE_REQUESTED_WINDOW' as const }
+        : item,
+      providerIndex,
+      relevance: combinedRelevanceScore(options, item),
+      published,
+    }
+  })
   const sorted = [...decorated].sort((left, right) => {
     if (options.mode === 'NEWS_RECENT') {
       const freshness = compareNumbers(
@@ -476,6 +510,7 @@ export function rankWebSearchResults(
       uniqueHostCount,
       mode: options.mode,
       datedResultCount,
+      staleResultCount: decorated.filter((entry) => entry.item.freshnessFlag === 'OUTSIDE_REQUESTED_WINDOW').length,
       duplicateDroppedCount: input.length - deduped.length,
     },
   }
@@ -969,8 +1004,11 @@ export function buildWebSearchContext(results: readonly WebSearchResult[], maxCh
       break
     }
     const publishedAt = item.publishedAt ? `PublishedAt: ${item.publishedAt}\n` : ''
+    const freshnessFlag = item.freshnessFlag === 'OUTSIDE_REQUESTED_WINDOW'
+      ? 'FreshnessFlag: OUTSIDE_REQUESTED_WINDOW\n'
+      : ''
     const pageEvidence = item.pageText ? `PageEvidence: ${item.pageText}\n` : ''
-    const block = `[${item.sourceId}]\n${publishedAt}Title: ${item.title}\nSnippet: ${item.snippet}\n${pageEvidence}`
+    const block = `[${item.sourceId}]\n${publishedAt}${freshnessFlag}Title: ${item.title}\nSnippet: ${item.snippet}\n${pageEvidence}`
     const remaining = budget - text.length
     if (block.length <= remaining) {
       text += block

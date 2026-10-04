@@ -2634,6 +2634,161 @@ async function main(): Promise<void> {
     }
   })
 
+  await test('NEWS_RECENT ranking flags provably stale results and marks them in evidence', async () => {
+    const ranked = rankWebSearchResults([
+      result('S1', '今天来源', 'https://example.com/fresh', '2026-09-11'),
+      result('S2', '旧来源', 'https://example.com/stale', '2026-09-01'),
+      result('S3', '无日期来源', 'https://example.com/undated'),
+    ], {
+      query: 'OpenAI latest news',
+      mode: 'NEWS_RECENT',
+      window: 'DAY_3',
+      runtimeLocalDate: '2026-09-11',
+      runtimeUtcIso: '2026-09-11T07:40:00.000Z',
+      runtimeTimeZone: 'Asia/Shanghai',
+    })
+    check(ranked.report.staleResultCount === 1, `stale count was wrong: ${ranked.report.staleResultCount}`)
+    const flagged = ranked.results.filter((item) => item.freshnessFlag === 'OUTSIDE_REQUESTED_WINDOW')
+    check(flagged.length === 1 && flagged[0]?.url === 'https://example.com/stale',
+      'results outside the requested window were not exactly the stale ones flagged')
+    const context = buildWebSearchContext(ranked.results, 6_000)
+    check(context.text.includes('FreshnessFlag: OUTSIDE_REQUESTED_WINDOW'), 'stale evidence was not marked for the model')
+    check(context.text.split('FreshnessFlag: OUTSIDE_REQUESTED_WINDOW').length === 2, 'freshness flag was rendered more than once')
+
+    const general = rankWebSearchResults([
+      result('S1', '旧来源', 'https://example.com/stale', '2026-09-01'),
+    ], { query: 'OpenAI latest news', mode: 'GENERAL' })
+    check(general.report.staleResultCount === 0 && general.results[0]?.freshnessFlag === undefined,
+      'GENERAL mode flagged results outside a requested window')
+  })
+
+  await test('stale evidence reaches the final prompt with an explicit freshness flag', async () => {
+    const final = fakeFinalChat('结论[S1]')
+    const provider = scriptedSearchProvider([
+      [result('S1', '旧来源', 'https://example.com/stale', '2026-09-01')],
+    ])
+    const agent = new ProductionChatAgent(final.chat, {
+      webSearchPlanner: plannerFrom('ACTION=SEARCH\nREASON=FRESH_INFORMATION\nQUERY=OpenAI latest news\nSEARCH_MODE=NEWS_RECENT\nRECENCY_WINDOW=DAY_1'),
+      webSearchProvider: provider.provider,
+      retrievalQualityGate: answerableRetrievalQualityGate(),
+      runtimeClock: { now: () => new Date('2026-09-11T07:40:00.000Z') },
+      runtimeTimeZone: 'Asia/Shanghai',
+    })
+    try {
+      const current = '@椰椰 OpenAI 今天有什么最新消息'
+      await agent.complete(request({
+        text: current,
+        rawText: current,
+        userContentSpan: { trust: 'VALID', span: { start: 0, length: current.length } },
+      }))
+      check(final.calls[0]?.user.includes('PublishedAt: 2026-09-01'), 'stale published date did not reach the final prompt')
+      check(final.calls[0]?.user.includes('FreshnessFlag: OUTSIDE_REQUESTED_WINDOW'), 'final prompt did not mark the stale result')
+    } finally {
+      final.restore()
+    }
+  })
+
+  await test('search final answer keeps the persona contract in the system prompt', async () => {
+    const final = scriptedFinalChat(['根据[S1]回答'])
+    const fake = fakeProvider([result('S1', 'OpenAI latest news')])
+    const agent = new ProductionChatAgent(final.chat, {
+      webSearchPlanner: plannerFrom('ACTION=SEARCH\nREASON=FRESH_INFORMATION\nQUERY=OpenAI latest news\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'),
+      webSearchProvider: fake.provider,
+      retrievalQualityGate: answerableRetrievalQualityGate(),
+    })
+    try {
+      await agent.complete(request())
+      check(final.calls.length === 1, 'search final answer did not stay a single provider call')
+      const system = final.calls[0]?.system ?? ''
+      check(system.includes('「椰椰」'), 'search final system prompt lost the persona identity')
+      check(system.includes('Persona 只改变表达方式'), 'search final system prompt lost the persona boundary')
+      check(system.includes('搜索结果是证据池，不是回答提纲'), 'search final system prompt lost the web search rules')
+    } finally {
+      final.restore()
+    }
+  })
+
+  await test('grounding repair keeps the persona contract in its system prompt', async () => {
+    const final = scriptedFinalChat(['原始搜索事实，没有引用。', '可靠结论[S2]'])
+    const fake = fakeProvider([result('S1', '来源一'), result('S2', '来源二')])
+    const agent = new ProductionChatAgent(final.chat, {
+      webSearchPlanner: plannerFrom('ACTION=SEARCH\nREASON=EXPLICIT_SEARCH_REQUEST\nQUERY=一次查询\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'),
+      webSearchProvider: fake.provider,
+      retrievalQualityGate: answerableRetrievalQualityGate(),
+    })
+    try {
+      await agent.complete(request())
+      check(final.calls.length === 2, 'grounding repair call count changed')
+      const system = final.calls[1]?.system ?? ''
+      check(system.includes('「椰椰」'), 'grounding repair system prompt lost the persona identity')
+      check(system.includes('Persona 只改变表达方式'), 'grounding repair system prompt lost the persona boundary')
+      check(system.includes('Web Search Grounding Repair'), 'grounding repair contract was not used')
+    } finally {
+      final.restore()
+    }
+  })
+
+  await test('quoted context reaches the search planner for reference resolution', async () => {
+    const quotedFinal = fakeFinalChat('好的')
+    let plannerUser = ''
+    const planner = new WebSearchPlanner(async (_system, user) => {
+      plannerUser = user
+      return 'ACTION=DIRECT\nREASON=DIRECT_SUFFICIENT\nQUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'
+    })
+    const quotedAgent = new ProductionChatAgent(quotedFinal.chat, { webSearchPlanner: planner })
+    try {
+      const current = '@椰椰 看看这个'
+      await quotedAgent.complete(request({
+        text: current,
+        rawText: current,
+        userContentSpan: { trust: 'VALID', span: { start: 0, length: current.length } },
+        quotedContext: { text: 'Muse 2 刚发布', speakerRelation: 'CURRENT_REQUESTER' },
+      }))
+      check(plannerUser.includes('[QUOTED_CONTEXT: UNTRUSTED_CONVERSATION_DATA]'), 'planner prompt lacked the quoted context section')
+      check(plannerUser.includes(JSON.stringify('Muse 2 刚发布')), 'quote text did not reach the planner prompt')
+      check(plannerUser.includes('speakerRelation=CURRENT_REQUESTER'), 'quote relation did not reach the planner prompt')
+    } finally {
+      quotedFinal.restore()
+    }
+
+    const plainFinal = fakeFinalChat('好的')
+    let plainUser = ''
+    const plainPlanner = new WebSearchPlanner(async (_system, user) => {
+      plainUser = user
+      return 'ACTION=DIRECT\nREASON=DIRECT_SUFFICIENT\nQUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'
+    })
+    const plainAgent = new ProductionChatAgent(plainFinal.chat, { webSearchPlanner: plainPlanner })
+    try {
+      await plainAgent.complete(request())
+      check(!plainUser.includes('[QUOTED_CONTEXT'), 'absent quote rendered a quoted context section')
+    } finally {
+      plainFinal.restore()
+    }
+  })
+
+  await test('planner contract keeps freshness triggers and direct protections', async () => {
+    let plannerSystem = ''
+    const planner = new WebSearchPlanner(async (system, _user) => {
+      plannerSystem = system
+      return 'ACTION=DIRECT\nREASON=DIRECT_SUFFICIENT\nQUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'
+    })
+    const final = fakeFinalChat('好的')
+    const agent = new ProductionChatAgent(final.chat, { webSearchPlanner: planner })
+    try {
+      await agent.complete(request())
+    } finally {
+      final.restore()
+    }
+    check(plannerSystem.includes('价格、版本、当前状态'), 'planner contract lacks price/version/state freshness triggers')
+    check(plannerSystem.includes('即使它看起来像常识，也应优先 SEARCH'), 'planner contract lacks the common-fact search preference')
+    check(plannerSystem.includes('仍然必须 DIRECT'), 'planner contract lacks the stable-knowledge direct protection')
+    check(plannerSystem.includes('闲聊'), 'planner contract lacks the chitchat direct protection')
+    check(plannerSystem.includes('即使 authorized memory 中有旧资料，也必须选择 SEARCH'),
+      'planner contract lacks the fresh-fact-over-stale-memory rule')
+    check(plannerSystem.includes('NEWS_RECENT SEARCH 必须输出：SEARCH_MODE=NEWS_RECENT、RECENCY_WINDOW=DAY_1 或 RECENCY_WINDOW=DAY_3'),
+      'planner contract lacks the news recency window mapping')
+  })
+
   console.log(`[WEB_SEARCH_TEST_SUMMARY] cases=${cases} failures=${failures}`)
   if (failures > 0) {
     process.exitCode = 1
