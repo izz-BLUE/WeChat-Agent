@@ -909,11 +909,21 @@ export class ProductionChatAgent implements AgentExecutor {
     try {
       const answer = await this.completeWithinDeadline(request, deadline, msgIdToken, deadlineDiagnostics, false, currentRequestMedia)
       deadline.throwIfExpired()
-      return finalizeYeyeReply(
+      const finalAnswer = finalizeYeyeReply(
         answer,
         true,
         this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
       )
+      // Deterministic handlers return before normal Chat staging. Register their
+      // final text here, while reusing replies already staged by the usual path.
+      if (finalAnswer && request.conversationType === 'GROUP' && request.mentionState === 'MENTIONED' &&
+          !this.pendingOutbound.getIdentityFor(request.messageId, finalAnswer)) {
+        if (this.pendingOutbound.hasPendingForRequest(request.messageId)) {
+          throw new Error('PENDING_OUTBOUND_TEXT_MISMATCH')
+        }
+        this.stageOutbound(request, finalAnswer, msgIdToken)
+      }
+      return finalAnswer
     } catch (error) {
       this.restartContinuity?.discardRequest(request.messageId)
       this.continuationSessions.releaseRequest(request.messageId, true)

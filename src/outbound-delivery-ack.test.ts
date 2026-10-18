@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { createConnection } from 'node:net'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { sha256Utf8, PendingOutboundReplyStore, type OutboundDeliveryAck } from './outbound-delivery.js'
 import { applyMentionPolicy, runRawAgentPipeline, runRawPassiveContextPipeline, toAgentRequest, toOutboundCommand, type AgentRequest } from './agent-adapter.js'
 import { ChatService, REQUEST_DEADLINE_FALLBACK_REPLY } from './chat.js'
@@ -11,7 +14,11 @@ import { ProactiveGroupQueue } from './proactive-group-queue.js'
 import { YEYE_REPLY_SIGNATURE } from './chat-renderer.js'
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { DIRECT_OWNER_FIELD_VERIFIED, type InboundMessage, type RawHookMessage } from './message-contract.js'
-import type { MemoryService } from './memory-service.js'
+import { MemoryService } from './memory-service.js'
+import { MemoryStore } from './memory-store.js'
+import { MemoryExtractor } from './memory-extractor.js'
+import { ContinuationSessionStore } from './continuation-session.js'
+import { RestartContinuityStore } from './restart-continuity.js'
 
 const ROOM = 'delivery-ack@chatroom'
 const REQUEST_ID = 'request-delivery-1'
@@ -346,17 +353,23 @@ async function testRestartClearsPendingState(): Promise<void> {
   assert.equal(restarted.settle({ ...identity, status: 'SENT', errorCode: '' }).reason, 'UNKNOWN_OUTBOUND')
 }
 
-async function testExplicitMemoryReplyIsNotDeliveryEligible(): Promise<void> {
+async function testExplicitMemoryReplyCommitsOnlyAfterSent(): Promise<void> {
   const memory = {
     tryHandleExplicit: async () => ({ handled: true, reply: '已记住' }),
   } as unknown as MemoryService
+  const ambient = new GroupAmbientContext({ now: () => BASE_REQUEST.timestamp })
   const agent = new ProductionChatAgent(chatReturning('provider must not run'), {
     memory,
-    ambientContext: new GroupAmbientContext({ now: () => BASE_REQUEST.timestamp }),
+    ambientContext: ambient,
   })
   const answer = await agent.complete(BASE_REQUEST)
   assert.equal(answer, `已记住${YEYE_REPLY_SIGNATURE}`)
-  assert.equal(agent.takeOutboundIdentity(BASE_REQUEST, answer), null)
+  const identity = agent.takeOutboundIdentity(BASE_REQUEST, answer)
+  assert(identity, 'explicit memory reply must be registered before delivery')
+  assertNoAssistant(ambient)
+  assert.deepEqual(agent.observeOutboundDelivery({ ...identity, status: 'SENT', errorCode: '' }),
+    { accepted: true, reason: 'SENT_COMMITTED' })
+  assert.equal(ambient.entries(ROOM).filter((line) => line.speakerType === 'ASSISTANT').length, 1)
 }
 
 async function testPassivePathHasNoOutboundOrProvider(): Promise<void> {
@@ -404,7 +417,11 @@ function run(): void {
     .then(testRequestAndHashMismatchFailClosed)
     .then(testMalformedAckIsRejected)
     .then(testRestartClearsPendingState)
-    .then(testExplicitMemoryReplyIsNotDeliveryEligible)
+    .then(testExplicitMemoryReplyCommitsOnlyAfterSent)
+    .then(testDeterministicReplyDeliveryThroughAdapter)
+    .then(testDeterministicReplyPendingConflictFailsClosed)
+    .then(testDeterministicReplyStagingFailureFailsClosed)
+    .then(testDeterministicReplyExpiredAck)
     .then(testPassivePathHasNoOutboundOrProvider)
     .then(() => testLengthPreserved(799))
     .then(() => testLengthPreserved(800))
@@ -449,7 +466,8 @@ function run(): void {
     .then(testEmptyReplyHasNoFailureFeedback)
     .then(testNormalSuccessStillStagesOnce)
     .then(() => console.log('REQUEST_FAILURE_FEEDBACK_TESTS=PASS cases=16'))
-    .then(() => console.log('OUTBOUND_DELIVERY_ACK_TESTS=PASS cases=37'))
+    .then(() => console.log('DETERMINISTIC_REPLY_ACK_TESTS=PASS cases=21'))
+    .then(() => console.log('OUTBOUND_DELIVERY_ACK_TESTS=PASS cases=58'))
     .catch((error: unknown) => {
       console.error(error)
       process.exitCode = 1
@@ -805,6 +823,147 @@ async function testNormalSuccessStillStagesOnce(): Promise<void> {
     assert.equal(pendingCount(agent), 1)
   })
   assertNoFailureFeedback(lines)
+}
+
+async function testDeterministicReplyDeliveryThroughAdapter(): Promise<void> {
+  const cases = [
+    { text: '查看我的记忆', memory: true, expected: /持久个人记忆/u },
+    { text: '查看我的记忆 第2页', memory: true, expected: /第2页/u },
+    { text: '以后叫我小林', memory: true, expected: /好，以后叫你小林/u },
+    { text: '以后回答简短一点', memory: true, expected: /好，以后我尽量简短一点/u },
+    { text: '恢复默认回答长度', memory: true, expected: /没有保存这个偏好/u },
+    { text: '取消我的称呼', memory: true, expected: /没有保存自定义称呼/u },
+    { text: '查看我的记忆', memory: false, expected: /记忆功能现在不可用/u },
+    { text: '以后回答简短一点', memory: false, expected: /记忆功能现在不可用/u },
+    { text: '记住本群的规则', memory: false, expected: /这个我现在处理不了/u },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    for (const status of ['SENT', 'FAILED'] as const) {
+      const directory = mkdtempSync(join(tmpdir(), 'wechat-deterministic-ack-'))
+      const filePath = join(directory, 'memory.json')
+      writeFileSync(filePath, JSON.stringify({ version: 1, records: [] }))
+      let backgroundCalls = 0
+      const memory = new MemoryService({
+        store: new MemoryStore({ filePath, log: () => {} }), enableTimer: false, log: () => {},
+        extractor: new MemoryExtractor(async () => { backgroundCalls += 1; return '[]' }),
+        mutate: async () => { backgroundCalls += 1; return '{"operation":"NONE"}' },
+      })
+      const continuation = new ContinuationSessionStore()
+      const restart = new RestartContinuityStore({ filePath: join(directory, 'restart.json') })
+      let restartStages = 0
+      restart.stage = () => { restartStages += 1; return false }
+      const { agent, calls, ambient, requesterLocal } = failureFixture({
+        memory: entry.memory ? memory : null,
+        continuationSessionStore: continuation, restartContinuityStore: restart,
+      })
+      const store = pendingStore(agent)
+      const stage = store.stage.bind(store)
+      let stages = 0
+      store.stage = (input) => { stages += 1; return stage(input) }
+      try {
+        const content = `@椰椰\u2005${entry.text}`
+        const result = await runRawAgentPipeline({
+          ...rawMessage(`deterministic-${index}-${status}`, content),
+          requesterRole: 'MEMBER', userContentSpan: { start: 0, length: content.length },
+        }, agent)
+        assert.equal(result.status, 'AGENT_RESULT')
+        if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted deterministic request')
+        const command = result.outboundCommand
+        assert(command)
+        assert.match(command.text, entry.expected)
+        assert.equal(command.contentSha256, sha256Utf8(command.text))
+        assert.equal(agent.takeOutboundIdentity(result.request, command.text)?.outboundId, command.outboundId,
+          'adapter must use the registered pending identity')
+        assert.equal(stages, 1)
+        assert.equal(pendingCount(agent), 1)
+        assertNoAssistant(ambient)
+        assertNoAssistantLocal(requesterLocal)
+        const savedMemory = readFileSync(filePath, 'utf8')
+        const ack: OutboundDeliveryAck = { ...command, status, errorCode: '' }
+        if (status === 'SENT') {
+          assert.equal(agent.observeOutboundDelivery({ ...ack, requestMessageId: 'wrong-request' }).reason, 'REQUEST_ID_MISMATCH')
+          assert.equal(agent.observeOutboundDelivery({ ...ack, contentSha256: sha256Utf8('wrong text') }).reason, 'CONTENT_HASH_MISMATCH')
+          assert.equal(pendingCount(agent), 1)
+          assertNoAssistant(ambient)
+          assertNoAssistantLocal(requesterLocal)
+        }
+        assert.deepEqual(agent.observeOutboundDelivery(ack), {
+          accepted: true, reason: status === 'SENT' ? 'SENT_COMMITTED' : 'FAILED_DISCARDED',
+        })
+        assert.equal(agent.observeOutboundDelivery(ack).reason, 'DUPLICATE_ACK')
+        assert.equal(pendingCount(agent), 0)
+        const assistants = ambient.entries(ROOM).filter((line) => line.speakerType === 'ASSISTANT')
+        const localAssistants = requesterLocal.entries(ROOM, BASE_REQUEST.requesterId).filter((line) => line.senderId === 'ASSISTANT')
+        assert.equal(assistants.length, status === 'SENT' ? 1 : 0)
+        assert.equal(localAssistants.length, status === 'SENT' ? 1 : 0)
+        if (status === 'SENT') {
+          assert.equal(assistants[0]?.text, command.text)
+          assert.equal(localAssistants[0]?.text, command.text)
+          assert.equal(assistants[0]?.assistantOrigin, 'GROUP_REPLY')
+        }
+        assert.equal(requesterLocal.entries(ROOM, 'other-requester').length, 0)
+        assert.equal(requesterLocal.entries('other-room@chatroom', BASE_REQUEST.requesterId).length, 0)
+        assert.equal(readFileSync(filePath, 'utf8'), savedMemory, 'ACK must not mutate or roll back memory')
+        assert.equal(restartStages, 0)
+        assert.equal(continuation.getActive({ groupConversationId: ROOM, requesterId: BASE_REQUEST.requesterId }), null)
+        assert.equal(backgroundCalls, 0)
+        assert.deepEqual(calls, { final: 0, structured: 0, planner: 0, search: 0 })
+      } finally {
+        memory.close()
+        rmSync(directory, { recursive: true, force: true })
+      }
+    }
+  }
+}
+
+async function testDeterministicReplyPendingConflictFailsClosed(): Promise<void> {
+  const { agent, calls } = failureFixture()
+  pendingStore(agent).stage({ requestMessageId: REQUEST_ID, conversationId: ROOM,
+    conversationType: 'GROUP', text: 'existing reply', timestamp: BASE_REQUEST.timestamp })
+  const content = '@椰椰\u2005查看我的记忆'
+  const result = await runRawAgentPipeline({ ...rawMessage(REQUEST_ID, content),
+    userContentSpan: { start: 0, length: content.length } }, agent)
+  assert.equal(result.status, 'AGENT_RESULT')
+  if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted request')
+  assert.equal(result.agentResult.kind, 'ERROR')
+  assert.equal(result.outboundCommand, null)
+  assert.equal(pendingCount(agent), 1)
+  assert.deepEqual(calls, { final: 0, structured: 0, planner: 0, search: 0 })
+}
+
+async function testDeterministicReplyStagingFailureFailsClosed(): Promise<void> {
+  const { agent, calls } = failureFixture()
+  const store = pendingStore(agent)
+  const stage = store.stage.bind(store)
+  let stages = 0
+  store.stage = (input) => { stages += 1; stage(input); throw new Error('synthetic staged-then-failed') }
+  const content = '@椰椰\u2005查看我的记忆'
+  const result = await runRawAgentPipeline({ ...rawMessage(REQUEST_ID, content),
+    userContentSpan: { start: 0, length: content.length } }, agent)
+  assert.equal(result.status, 'AGENT_RESULT')
+  if (result.status !== 'AGENT_RESULT') throw new Error('expected admitted request')
+  assert.equal(result.agentResult.kind, 'ERROR')
+  assert.equal(result.outboundCommand, null)
+  assert.equal(stages, 1)
+  assert.equal(pendingCount(agent), 1)
+  assert(store.getIdentityFor(REQUEST_ID, `记忆功能现在不可用，暂时没法查看。${YEYE_REPLY_SIGNATURE}`))
+  assert.deepEqual(calls, { final: 0, structured: 0, planner: 0, search: 0 })
+}
+
+async function testDeterministicReplyExpiredAck(): Promise<void> {
+  const { agent, calls, ambient, requesterLocal } = failureFixture()
+  const content = '@椰椰\u2005查看我的记忆'
+  const result = await runRawAgentPipeline({ ...rawMessage(REQUEST_ID, content),
+    userContentSpan: { start: 0, length: content.length } }, agent)
+  assert.equal(result.status, 'AGENT_RESULT')
+  if (result.status !== 'AGENT_RESULT' || !result.outboundCommand) throw new Error('expected deterministic outbound')
+  assert.equal(result.outboundCommand.text, `记忆功能现在不可用，暂时没法查看。${YEYE_REPLY_SIGNATURE}`)
+  // Advance only this store's clock, without sleeping or changing process time.
+  ;(pendingStore(agent) as unknown as { clock: () => number }).clock = () => Date.now() + 10 * 60_000
+  assert.equal(agent.observeOutboundDelivery({ ...result.outboundCommand, status: 'SENT', errorCode: '' }).reason, 'PENDING_EXPIRED')
+  assertNoAssistant(ambient)
+  assertNoAssistantLocal(requesterLocal)
+  assert.deepEqual(calls, { final: 0, structured: 0, planner: 0, search: 0 })
 }
 
 run()
