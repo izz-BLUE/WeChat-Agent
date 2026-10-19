@@ -201,17 +201,17 @@ export function buildWebSearchPlannerUserPrompt(input: WebSearchPlanInput): stri
     ? '[Current Requester Active Context]\n' + formatActive(currentRequesterActiveContext) +
       '\n\n[Other Members Active Context]\n' + formatActive(otherMemberActiveContext)
     : formatActive(currentRequesterActiveContext)
-  const requesterLocalAssistantIds = mixedGroupContext === undefined
+  const requesterLocalEventIds = mixedGroupContext === undefined
     ? new Set<string>()
     : new Set(
         mixedGroupContext.requesterLocalContext
-          .filter((message) => message.senderName === ASSISTANT_LABEL)
-          .map((message) => message.messageId),
+          .map((message) => message.messageId)
+          .filter((messageId): messageId is string => typeof messageId === 'string' && messageId.trim().length > 0),
       )
   const ambientLines = mixedGroupContext === undefined
     ? input.ambient
     : mixedGroupContext.recentGroupAmbient.filter((line) => {
-        return line.messageId === undefined || !requesterLocalAssistantIds.has(line.messageId)
+        return line.messageId === undefined || !requesterLocalEventIds.has(line.messageId)
       })
   const ambient = ambientLines.length === 0
     ? '（无）'

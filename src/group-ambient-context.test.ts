@@ -467,10 +467,13 @@ async function caseEightCurrentRequesterLabelAndNoRawIdentity(): Promise<void> {
 
     const prompt = harness.provider.calls[0].user
     const section = ambientSection(prompt)
+    const localSection = prompt.split('[Current Requester Recent Context]')[1]?.split('[GROUP_TOPIC_CONTEXT]')[0] ?? ''
     assert(
-      /speakerToken=MEMBER_\d+ isCurrentRequester=true origin=GROUP_AMBIENT speakerType=MEMBER displayName=null\n\s*text="earlier from C"/u.test(section),
-      'the current requester ambient line was not linked to the current speaker token',
+      /speakerToken=MEMBER_\d+ isCurrentRequester=true origin=REQUESTER_RECENT displayName=null\n\s*text="earlier from C"/u.test(localSection),
+      'the current requester local line was not linked to the current speaker token',
     )
+    assert(!section.includes('earlier from C'), 'the requester local event was repeated in ambient')
+    assert(countOccurrences(prompt, 'earlier from C') === 1, 'the requester event must appear exactly once')
     assert(
       section.includes(`speakerToken=${AMBIENT_SPEAKER_PREFIX}1 isCurrentRequester=false origin=GROUP_AMBIENT`),
       'another member was not rendered with an ambient speaker token',

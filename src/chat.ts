@@ -1229,8 +1229,8 @@ export function buildUserPrompt(
     ? new Set<string>()
     : new Set(
         mixedGroupContext.requesterLocalContext
-          .filter((message) => message.senderName === ASSISTANT_LABEL)
-          .map((message) => message.messageId),
+          .map((message) => message.messageId)
+          .filter((messageId): messageId is string => typeof messageId === 'string' && messageId.trim().length > 0),
       )
   const mixedAmbientLines = mixedGroupContext === undefined
     ? request.ambient

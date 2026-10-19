@@ -8,7 +8,9 @@ import {
 } from './chat.js'
 import type { GroupMessage } from './context.js'
 import { GroupAmbientContext } from './group-ambient-context.js'
-import { GroupConversationContextAssembler } from './group-conversation-context.js'
+import { GroupConversationContextAssembler, type GroupConversationContext } from './group-conversation-context.js'
+import { buildWebSearchPlannerUserPrompt } from './web-search-planner.js'
+import { createRuntimeTimeFacts } from './runtime-time.js'
 import { runRawPassiveContextPipeline } from './agent-adapter.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
 import { RequesterLocalContext } from './requester-local-context.js'
@@ -109,6 +111,94 @@ function assemble(
 }
 
 async function main(): Promise<void> {
+  const current = message('current', REQUESTER_A, '结合刚才条件安排一下', NOW, 'MEMBER_1')
+  const renderers = {
+    Chat: (mixed: GroupConversationContext) => buildUserPrompt([], current, baseRequest({ groupConversationContext: mixed })),
+    Planner: (mixed: GroupConversationContext) => buildWebSearchPlannerUserPrompt({
+      question: current.text,
+      recentContext: [],
+      ambient: mixed.recentGroupAmbient,
+      authorizedMemory: [],
+      runtimeTime: createRuntimeTimeFacts({ now: () => new Date(NOW) }, 'UTC'),
+      groupConversationContext: mixed,
+    }),
+  }
+  for (const [provider, render] of Object.entries(renderers)) {
+    await check(`${provider} renders a passive local/ambient event once without changing either view`, () => {
+      const s = stores()
+      appendBoth(s, GROUP_A, REQUESTER_A, message('M1', REQUESTER_A, '周六自驾杭州，三人，预算两千。'))
+      appendBoth(s, GROUP_A, REQUESTER_B, message('M2', REQUESTER_B, '建议早点出发。'))
+      appendBoth(s, GROUP_A, 'requester-c', message('M3', 'requester-c', '记得提前订房。'))
+      const mixed = assemble(s, GROUP_A, REQUESTER_A, current)
+      const before = JSON.stringify(mixed)
+      const prompt = render(mixed)
+      const occurrences = prompt.split('周六自驾杭州，三人，预算两千。').length - 1
+      console.log(`[TOP2_PROMPT] provider=${provider} eventOccurrences=${occurrences} chars=${prompt.length}`)
+      assert.equal(JSON.stringify(mixed), before)
+      assert(s.local.entries(GROUP_A, REQUESTER_A).some((item) => item.messageId === 'M1'))
+      assert(s.ambient.select(GROUP_A, {}).lines.some((item) => item.messageId === 'M1'))
+      assert(mixed.requesterLocalContext.some((item) => item.messageId === 'M1'))
+      assert(mixed.recentGroupAmbient.some((item) => item.messageId === 'M1'))
+      assert.equal(prompt.split('建议早点出发。').length - 1, 1)
+      assert.equal(prompt.split('记得提前订房。').length - 1, 1)
+      assert.equal(occurrences, 1)
+    })
+
+    await check(`${provider} keeps identical text with different event IDs`, () => {
+      const s = stores()
+      s.local.append(GROUP_A, REQUESTER_A, message('M1', REQUESTER_A, '可以'))
+      appendBoth(s, GROUP_A, REQUESTER_B, message('M2', REQUESTER_B, '可以'))
+      const mixed = assemble(s, GROUP_A, REQUESTER_A, current)
+      assert.equal(render(mixed).split('可以').length - 1, 2)
+    })
+
+    await check(`${provider} keeps events with missing or blank IDs without guessing`, () => {
+      const empty = assemble(stores(), GROUP_A, REQUESTER_A, current)
+      for (const senderName of ['MEMBER_1', 'ASSISTANT']) {
+        for (const messageId of [undefined, '', '   ']) {
+          const mixed: GroupConversationContext = {
+            ...empty,
+            requesterLocalContext: [{ senderName, text: '无有效ID的原文', timestamp: NOW, messageId }],
+            recentGroupAmbient: [{ label: senderName, text: '无有效ID的原文', messageId }],
+          }
+          assert.equal(render(mixed).split('无有效ID的原文').length - 1, 2, `${senderName} id=${JSON.stringify(messageId)}`)
+        }
+      }
+    })
+
+    await check(`${provider} preserves assistant overlap exclusion and unrelated assistant events`, () => {
+      const empty = assemble(stores(), GROUP_A, REQUESTER_A, current)
+      const mixed: GroupConversationContext = {
+        ...empty,
+        requesterLocalContext: [{ senderName: 'ASSISTANT', text: '本地助手回复', timestamp: NOW, messageId: 'assistant-1' }],
+        recentGroupAmbient: [
+          { label: 'ASSISTANT', text: '本地助手回复', messageId: 'assistant-1', replyTarget: 'CURRENT_REQUESTER' },
+          { label: 'ASSISTANT', text: '其他成员助手回复', messageId: 'assistant-2', replyTarget: 'OTHER_MEMBER' },
+        ],
+      }
+      const prompt = render(mixed)
+      assert.equal(prompt.split('本地助手回复').length - 1, 1)
+      assert.equal(prompt.split('其他成员助手回复').length - 1, 1)
+      assert(prompt.includes('ASSISTANT_REPLY_TARGET=OTHER_MEMBER'))
+    })
+
+    await check(`${provider} leaves nonoverlapping prompt content unchanged`, () => {
+      const s = stores()
+      s.local.append(GROUP_A, REQUESTER_A, message('M1', REQUESTER_A, '请求者独有条件'))
+      appendBoth(s, GROUP_A, REQUESTER_B, message('M2', REQUESTER_B, '其他成员独有建议'))
+      const mixed = assemble(s, GROUP_A, REQUESTER_A, current)
+      const prompt = render(mixed)
+      // Event IDs are correlation metadata only; distinct IDs must not affect rendering.
+      assert.equal(prompt, render({
+        ...mixed,
+        requesterLocalContext: mixed.requesterLocalContext.map((item) => ({ ...item, messageId: undefined })),
+        recentGroupAmbient: mixed.recentGroupAmbient.map((item) => ({ ...item, messageId: undefined })),
+      }))
+      assert.equal(prompt.split('请求者独有条件').length - 1, 1)
+      assert.equal(prompt.split('其他成员独有建议').length - 1, 1)
+    })
+  }
+
   await check('same requester local and public ambient are both assembled', () => {
     const s = stores()
     appendBoth(s, GROUP_A, REQUESTER_A, message('a1', REQUESTER_A, 'A1'))
