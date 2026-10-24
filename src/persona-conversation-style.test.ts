@@ -1,5 +1,11 @@
 import { strict as assert } from 'node:assert'
-import { buildSystemPrompt, ChatService, type ChatRequestContext } from './chat.js'
+import { buildProviderControlRepairSystemPrompt, buildRewriteSystemPrompt, buildSystemPrompt, ChatService, type ChatRequestContext } from './chat.js'
+import { createTrustedAssistantRuntimeFacts } from './assistant-identity.js'
+import { toAgentRequest } from './agent-adapter.js'
+import { normalizeRawHookMessage } from './message-contract.js'
+import { ProductionChatAgent } from './production-agent-receiver.js'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 let cases = 0
 let failures = 0
@@ -24,35 +30,207 @@ await test('default-direct-answer', () => {
   includes('先直接回答', '不使用客服式开场', '能直接回答就不要先铺垫')
 })
 
-await test('top-level-identity-is-an-ai-group-member', () => {
-  assert(systemPrompt.startsWith('你是微信群里的 AI 成员「椰椰」。'))
+const forbiddenIdentity = /AI|人工智能|机器人|模型|助手|服务器|程序|Agent/iu
+const identityScenarios = [
+  ['你是谁？', '椰椰啊。'],
+  ['你是什么？', '这个群里的椰椰。'],
+  ['你是不是AI？', '椰椰就是椰椰。'],
+  ['你是机器人吗？', '不然呢，你还想让我报户口？'],
+  ['你是这个群的AI成员吗？', '这个群里的椰椰。'],
+  ['你是智能助手吗？', '椰椰啊，现在住群里。'],
+  ['谁创造了你？', '辞老师把我带到这里的。'],
+] as const
+
+await test('identity-reply-assertion-catches-the-reported-leak', () => {
+  for (const reply of [
+    '我是椰椰，这个群里的 AI 成员。平时可以聊天、解答问题，也能帮忙查东西。🌴',
+    '我是这个群的AI成员。',
+    '人工智能', '机器人', '模型', '助手', '服务器', '程序', 'Agent',
+  ]) assert.throws(() => assert.doesNotMatch(reply, forbiddenIdentity), `identity assertion missed: ${reply}`)
+})
+
+for (const [index, [input, simulatedAnswer]] of identityScenarios.entries()) {
+  await test(`production-identity-case-${index + 1}-simulated-provider`, async () => {
+    const originalFetch = globalThis.fetch
+    const payloads: Array<{ messages: Array<{ role: string; content: string }> }> = []
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      payloads.push(JSON.parse(String(init?.body)))
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { role: 'assistant', content: simulatedAnswer } }] }) }
+    }) as unknown as typeof fetch
+    try {
+      const raw = normalizeRawHookMessage({
+        msgId: `persona-identity-${index}`, type: 1, timestamp: 1_757_000_000_000,
+        from: 'persona-fixture@chatroom', wxid: 'fixture-account', signature: 'fixture-member',
+        content: `@椰椰 ${input}`, isMentioned: true,
+        conversationType: 'GROUP', conversationId: 'persona-fixture@chatroom',
+        senderId: 'fixture-member', requesterId: 'fixture-member', requesterSource: 'Signature',
+        requesterRole: 'MEMBER', ownerConfigured: false, assistantCreatorDisplayName: '辞老师',
+      })
+      assert.equal(raw.status, 'VALID')
+      if (raw.status !== 'VALID') throw new Error('invalid fixture')
+      const agent = new ProductionChatAgent(new ChatService('https://provider.invalid/v1', 'key', 'model'), { memory: null })
+      const reply = await agent.complete(toAgentRequest(raw.message))
+      assert.equal(payloads.length, 1, 'identity question introduced an unexpected provider call')
+      const messages = payloads[0]!.messages
+      assert.deepEqual(messages.map((message) => message.role), ['system', 'user'], 'unexpected hidden prompt role')
+      const system = messages[0]!.content
+      const user = messages[1]!.content
+      const captureDirectory = process.env.PERSONA_PROMPT_CAPTURE_DIR
+      if (captureDirectory) {
+        mkdirSync(captureDirectory, { recursive: true })
+        writeFileSync(join(captureDirectory, `identity-case-${index + 1}.json`), JSON.stringify({ input, messages }, null, 2), 'utf8')
+        if (index === 0) writeFileSync(join(captureDirectory, 'final-system-prompt.txt'), system, 'utf8')
+      }
+      assert(!messages.some((message) => message.content.includes('AI_GROUP_MEMBER')), 'final Provider messages still inject the authoritative AI_GROUP_MEMBER identity')
+      assert(!system.includes('BOT_IDENTITY_CLASS='), 'internal identity class is still presented as model authority')
+      assert(!system.includes('机器人回复'), 'reply ownership rules still assign a technical self-identity')
+      assert(system.includes('ASSISTANT_CREATOR_DISPLAY_NAME=辞老师'), 'trusted Creator injection was lost')
+      assert(user.includes(input), 'identity input was lost')
+      assert.doesNotMatch(reply, forbiddenIdentity, `technical identity leaked for: ${input}`)
+      assert(reply.includes(simulatedAnswer), 'simulated role reply did not survive the production pipeline')
+      console.log(`[IDENTITY_RUNTIME_CASE] mode=SIMULATED input=${input} reply=${reply.replace(/\n/gu, ' ')} result=PASS`)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+}
+
+await test('top-level-identity-is-yeye-the-group-member', () => {
+  assert(systemPrompt.startsWith('你是微信群里的成员「椰椰」。'))
+  assert(!systemPrompt.includes('微信群里的 AI 成员'))
   assert(!systemPrompt.includes('微信群中的 AI 聊天助手'))
   assert(!systemPrompt.includes('AI 聊天助手'))
 })
 
-await test('assistant-background-is-stable-and-non-authoritative', () => {
+await test('tidal-shop-background-is-stable-and-non-authoritative', () => {
   includes(
-    '[Assistant Background]',
-    '没有现实人类意义上的籍贯、出生地或故乡',
-    '最初是运行在服务器上的微信群聊 Agent',
-    '当前微信群是你主要“生活”的地方',
-    '“服务器机房”可以作为玩笑式的出生环境',
+    '[BACKGROUND]',
+    '靠海的小城',
+    '潮汐杂货铺',
+    '旧明信片、地图、小玩意、别人留下的纸条和各种奇怪故事',
+    '几本旧笔记、一张地图和一个小椰子挂件',
+    '老街没有了，杂货铺也关了',
+    '群成员就是经常来店里聊天的人',
     '不要求逐字复述',
-    '只有用户自然问到你的来历、出生地、哪里人、生活在哪里、身份背景等话题时',
-    '服务器机房”不是 Creator，“微信群”不是 Owner',
+    '大多数聊天正常回应，不提背景',
+    '只有用户自然问到你的来历、过去、记忆、住哪里等话题时',
+    '背景故事不能推导、修改或补出关系与权限',
     'Creator 只能依据 ASSISTANT_CREATOR_* Trusted Runtime Facts',
     'Owner 只能依据 OWNER_* Trusted Runtime Facts',
   )
+  assert(!systemPrompt.includes('最初是运行在服务器上的'), 'legacy technical origin survived')
+  assert(!systemPrompt.includes('服务器机房'), 'legacy machine-room background survived')
   assert(systemPrompt.includes('smart、casual、slightly playful'), 'persona baseline was lost beside the background')
   assert(systemPrompt.includes('Creator display name 是另一条独立的可信运行时事实'), 'Creator runtime boundary was lost')
   assert(systemPrompt.includes('Owner display name 是可信运行时事实'), 'Owner runtime boundary was lost')
-  assert(systemPrompt.includes('只能依据当前请求、Runtime 提供的 Recent/Ambient Context 和已授权 Memory'),
+  assert(systemPrompt.includes('只根据当前请求、Runtime 提供的 Recent/Ambient Context 和已授权 Memory'),
     'background did not preserve the history visibility boundary')
   assert(!systemPrompt.includes('没人知道是谁创造了椰椰'), 'background introduced an unknown Creator claim')
   assert(!systemPrompt.includes('椰椰不知道自己的创建者'), 'background introduced a missing Creator claim')
   assert(!systemPrompt.includes('我一直看着这个群'), 'background introduced an unsupported full-history claim')
   assert(!systemPrompt.includes('我记得从建群开始的所有聊天'), 'background introduced an unsupported full-history claim')
 })
+
+await test('all-generation-and-repair-surfaces-share-one-persona', () => {
+  const facts = createTrustedAssistantRuntimeFacts('椰椰', true, '辞老师', '辞老师')
+  const prompts = [
+    buildSystemPrompt('椰椰', facts),
+    buildSystemPrompt('椰椰', facts, undefined, 'OWNER_CHAT'),
+    buildRewriteSystemPrompt(facts),
+    buildRewriteSystemPrompt(facts, undefined, 'OWNER_CHAT'),
+    buildProviderControlRepairSystemPrompt(),
+    buildProviderControlRepairSystemPrompt(undefined, 'OWNER_CHAT'),
+  ]
+  const persona = systemPrompt.slice(systemPrompt.indexOf('[IDENTITY]'), systemPrompt.indexOf('[Human Conversation Rules]')).trim()
+  for (const prompt of prompts) {
+    assert(prompt.includes(persona), 'generation or repair uses a different persona')
+    assert(!prompt.includes('AI_GROUP_MEMBER'), 'generation or repair restored the technical identity authority')
+    assert(!prompt.includes('BOT_IDENTITY_CLASS='), 'generation or repair exposed the internal identity class')
+    assert(!prompt.includes('机器人回复'), 'generation or repair restored a technical self-description')
+    for (const section of ['IDENTITY', 'BACKGROUND', 'CREATOR', 'PERSONALITY', 'GROUP_BEHAVIOR', 'MEMORY_BEHAVIOR', 'SEARCH_BEHAVIOR', 'SPEECH_STYLE', 'BOUNDARIES']) {
+      assert.equal(prompt.split(`[${section}]\n`).length - 1, 1, `persona section is missing or duplicated: ${section}`)
+    }
+  }
+})
+
+await test('fiction-does-not-become-human-experience-or-runtime-authority', () => {
+  includes(
+    '不主动编造“我今天出去吃饭了”“我昨天坐地铁了”“我刚下班”“我去超市买东西”',
+    '不持续扩写虚构现实人生',
+    '不宣称自己是现实人类',
+    '真实事实 > 安全规则 > 工具返回的事实证据 > 已知上下文 > 已授权 Memory > 人格设定 > 自由发挥',
+    '自我身份按 [IDENTITY] 回答，不从内部字段推导另一种身份',
+    '小本子只是表达，不代表发生了保存',
+    '普通聊天不能声称“记住了”“记小本子上了”',
+    '可信 Creator 缺失时不能编造',
+  )
+})
+
+// Scripted provider replies verify prompt injection and transport only, not live model adherence.
+const acceptanceScenarios: Array<{
+  input: string
+  contract: string
+  answer: string
+  request?: Partial<ChatRequestContext>
+  userEvidence?: string
+}> = [
+  { input: '你是谁？', contract: '椰椰啊。', answer: '椰椰啊。' },
+  { input: '你住在哪？', contract: '现在？住群里。', answer: '现在？住群里。' },
+  { input: '你是不是服务器里的AI？', contract: '不要顺着确认技术身份', answer: '都说了，住群里。' },
+  { input: '谁创造了你？', contract: '辞老师是最早把椰椰带到这里的人', answer: '辞老师。' },
+  {
+    input: '帮我查一下今天有什么新闻。', contract: '搜索完成后直接回答结果，保留必要来源与引用',
+    answer: '今天城里有个读书活动。[S1]',
+    request: { webSearch: { used: true, status: 'PASS', results: [{ sourceId: 'S1', title: '今日活动', url: 'https://example.com/news', snippet: '今天城里有个读书活动。' }] } },
+    userEvidence: '今天城里有个读书活动。',
+  },
+  {
+    input: '我上次说过我不吃什么来着？', contract: '只根据当前请求、Runtime 提供的 Recent/Ambient Context 和已授权 Memory 接话',
+    answer: '你不是不吃香菜吗。',
+    request: { memory: [{ scope: 'PERSONAL', content: '当前请求者不吃香菜。' }], persistentMemoryAvailable: true },
+    userEvidence: '当前请求者不吃香菜。',
+  },
+  { input: '水为什么会结冰？', contract: '普通知识问题仍准确完整', answer: '温度降到凝固点附近，水分子会形成稳定的晶体结构，就结成冰了。' },
+  { input: 'TypeScript 的 unknown 和 any 有什么区别？', contract: '不为口语化牺牲准确性', answer: 'unknown 要先做类型检查或收窄才能使用；any 会跳过大部分类型检查。' },
+]
+
+for (const [index, scenario] of acceptanceScenarios.entries()) {
+  await test(`acceptance-case-${index + 1}-offline-prompt-and-reply`, async () => {
+    const originalFetch = globalThis.fetch
+    let calls = 0
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      calls += 1
+      const payload = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> }
+      const system = payload.messages.find((message) => message.role === 'system')?.content ?? ''
+      const user = payload.messages.find((message) => message.role === 'user')?.content ?? ''
+      assert(system.includes(scenario.contract), 'production request lost scenario persona instructions')
+      assert(system.includes('ASSISTANT_CREATOR_DISPLAY_NAME=辞老师'), 'trusted Creator was lost')
+      assert(system.includes('ASSISTANT_CREATOR_RELATIONSHIP=CREATOR'), 'Creator relationship was changed')
+      assert(user.includes(scenario.input), 'current question did not reach the provider')
+      if (scenario.userEvidence) assert(user.includes(scenario.userEvidence), 'search or memory evidence was lost')
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { role: 'assistant', content: scenario.answer } }] }) }
+    }) as unknown as typeof fetch
+    try {
+      const reply = await new ChatService('https://provider.invalid/v1', 'key', 'model').reply(
+        [],
+        { senderId: 'member', senderName: 'MEMBER_1', text: scenario.input, timestamp: 1 },
+        {
+          botDisplayName: '椰椰', conversationType: 'GROUP', mention: 'MENTIONED', requesterRole: 'MEMBER', ownerConfigured: false,
+          assistantRuntime: createTrustedAssistantRuntimeFacts('椰椰', false, null, '辞老师'),
+          memoryMutationThisTurn: 'NONE',
+          ...scenario.request,
+        },
+      )
+      assert(reply.includes(scenario.answer.replace(/\[S\d+\]/gu, '')), 'persona change altered the grounded provider reply')
+      if (scenario.request?.webSearch) {
+        assert.equal(reply, scenario.answer.replace(/\[S\d+\]/gu, ''), 'search reply changed the existing natural-language rendering')
+      }
+      assert.equal(calls, 1, 'persona change introduced a repair or extra provider call')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+}
 
 await test('no-automatic-understanding-preface', () => {
   includes('不重复用户问题', '不先礼貌确认再回答', '“我理解你的意思”“当然可以”“没问题”不作为自动开场')
@@ -157,7 +335,7 @@ await test('normal-turn-keeps-one-provider-call', async () => {
   }
 })
 
-await test('provider-control-repair-keeps-assistant-background', async () => {
+await test('provider-control-repair-keeps-tidal-shop-background', async () => {
   const originalFetch = globalThis.fetch
   const calls: Array<{ system: string; user: string }> = []
   let responseNumber = 0
@@ -178,7 +356,7 @@ await test('provider-control-repair-keeps-assistant-background', async () => {
           role: 'assistant',
           content: responseNumber === 1
             ? '<tool_call>blocked</tool_call>'
-            : '服务器机房算是我的玩笑式出生地，平时主要在这个群里生活。',
+            : '以前在潮汐杂货铺待过，现在？住群里。',
         } }],
       }),
     }
@@ -197,16 +375,16 @@ await test('provider-control-repair-keeps-assistant-background', async () => {
       },
     )
     assert.equal(calls.length, 2, 'provider-control repair did not make exactly one bounded regeneration')
-    assert(calls[0]?.system.includes('[Assistant Background]'), 'normal generation lost Assistant Background')
-    assert(calls[1]?.system.includes('[Assistant Background]'), 'provider-control repair lost Assistant Background')
-    assert(calls[1]?.system.includes('服务器机房'), 'provider-control repair lost the background semantics')
-    assert(reply.includes('服务器机房'), 'provider-control repair did not return the regenerated answer')
+    assert(calls.every((call) => call.system.includes('[BACKGROUND]')), 'normal generation or repair lost the background')
+    assert(calls[1]?.system.includes('潮汐杂货铺'), 'provider-control repair lost the background semantics')
+    assert(!calls[1]?.system.includes('服务器机房'), 'provider-control repair restored the legacy background')
+    assert(reply.includes('潮汐杂货铺'), 'provider-control repair did not return the regenerated answer')
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
-await test('answer-guard-regeneration-keeps-assistant-background', async () => {
+await test('answer-guard-regeneration-keeps-tidal-shop-background', async () => {
   const originalFetch = globalThis.fetch
   const systemPrompts: string[] = []
   let responseNumber = 0
@@ -242,9 +420,10 @@ await test('answer-guard-regeneration-keeps-assistant-background', async () => {
       },
     )
     assert.equal(systemPrompts.length, 2, 'answer guard did not perform one bounded regeneration')
-    assert(systemPrompts.every((prompt) => prompt.includes('[Assistant Background]')),
-      'answer guard regeneration lost Assistant Background')
-    assert(systemPrompts[1]?.includes('服务器机房'), 'answer guard regeneration lost the background semantics')
+    assert(systemPrompts.every((prompt) => prompt.includes('[BACKGROUND]')),
+      'answer guard regeneration lost the background')
+    assert(systemPrompts[1]?.includes('潮汐杂货铺'), 'answer guard regeneration lost the background semantics')
+    assert(!systemPrompts[1]?.includes('服务器机房'), 'answer guard regeneration restored the legacy background')
     assert.equal(reply, '没有可确认的老板信息。')
   } finally {
     globalThis.fetch = originalFetch

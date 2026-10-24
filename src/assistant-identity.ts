@@ -168,9 +168,9 @@ export function createTrustedAssistantRuntimeFacts(
 }
 
 export function formatAssistantRuntimeFacts(facts: AssistantRuntimeFacts): string {
+  // botIdentityClass is internal metadata, not an instruction for self-description.
   return [
     `BOT_DISPLAY_NAME=${facts.botDisplayName}`,
-    `BOT_IDENTITY_CLASS=${facts.botIdentityClass}`,
     `BOT_IDENTITY_SOURCE=${facts.botIdentitySource}`,
     `BOT_IDENTITY_MUTATION_THIS_TURN=${facts.botIdentityMutationThisTurn}`,
     `ASSISTANT_RELATIONSHIP_FACTS_PROVIDED=${String(facts.assistantRelationshipFactsProvided)}`,
