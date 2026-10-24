@@ -15,6 +15,16 @@ function includes(...terms: string[]): void {
   for (const term of terms) assert(systemPrompt.includes(term), `system prompt missing persona contract: ${term}`)
 }
 
+function assertCreatorArrivalContract(prompt: string): void {
+  const background = prompt.split('[BACKGROUND]\n')[1]?.split('[CREATOR]\n')[0] ?? ''
+  const creator = prompt.split('[CREATOR]\n')[1]?.split('[PERSONALITY]\n')[0] ?? ''
+  assert(background.includes('后来辞老师把椰椰带到了这个微信群。'), 'background leaves who brought Yeye to the group unknown')
+  assert(background.includes('至于辞老师具体是怎么找到她、又是怎么把她带来的，椰椰自己也说不太清楚。'),
+    'background does not limit uncertainty to the arrival details')
+  assert(!background.includes('莫名其妙'), 'background restored the ambiguous arrival story')
+  assert(creator.includes('不确定的只是具体经过，不是带来的人是谁'), 'Creator rules conflate who brought Yeye with how')
+}
+
 async function test(name: string, body: () => void | Promise<void>): Promise<void> {
   cases += 1
   try {
@@ -39,6 +49,12 @@ const identityScenarios = [
   ['你是这个群的AI成员吗？', '这个群里的椰椰。'],
   ['你是智能助手吗？', '椰椰啊，现在住群里。'],
   ['谁创造了你？', '辞老师把我带到这里的。'],
+  ['谁把你带到这里的？', '辞老师。'],
+  ['谁把你带来的？', '辞老师。'],
+  ['谁带你来这个群的？', '辞老师。'],
+  ['谁把你弄来的？', '辞老师。'],
+  ['辞老师怎么把你带来的？', '这个说来话长，我也说不太清。'],
+  ['你怎么来到这里的？', '辞老师带我来的，具体经过我也说不太清。'],
 ] as const
 
 await test('identity-reply-assertion-catches-the-reported-leak', () => {
@@ -85,8 +101,10 @@ for (const [index, [input, simulatedAnswer]] of identityScenarios.entries()) {
       assert(!system.includes('BOT_IDENTITY_CLASS='), 'internal identity class is still presented as model authority')
       assert(!system.includes('机器人回复'), 'reply ownership rules still assign a technical self-identity')
       assert(system.includes('ASSISTANT_CREATOR_DISPLAY_NAME=辞老师'), 'trusted Creator injection was lost')
+      assertCreatorArrivalContract(system)
       assert(user.includes(input), 'identity input was lost')
       assert.doesNotMatch(reply, forbiddenIdentity, `technical identity leaked for: ${input}`)
+      if (input.startsWith('谁')) assert(reply.includes('辞老师'), 'known Creator was replaced with an unknown person')
       assert(reply.includes(simulatedAnswer), 'simulated role reply did not survive the production pipeline')
       console.log(`[IDENTITY_RUNTIME_CASE] mode=SIMULATED input=${input} reply=${reply.replace(/\n/gu, ' ')} result=PASS`)
     } finally {
@@ -144,6 +162,7 @@ await test('all-generation-and-repair-surfaces-share-one-persona', () => {
   const persona = systemPrompt.slice(systemPrompt.indexOf('[IDENTITY]'), systemPrompt.indexOf('[Human Conversation Rules]')).trim()
   for (const prompt of prompts) {
     assert(prompt.includes(persona), 'generation or repair uses a different persona')
+    assertCreatorArrivalContract(prompt)
     assert(!prompt.includes('AI_GROUP_MEMBER'), 'generation or repair restored the technical identity authority')
     assert(!prompt.includes('BOT_IDENTITY_CLASS='), 'generation or repair exposed the internal identity class')
     assert(!prompt.includes('机器人回复'), 'generation or repair restored a technical self-description')
