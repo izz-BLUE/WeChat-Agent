@@ -27,6 +27,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChatService, buildSystemPrompt, type ChatRequestContext } from './chat.js'
+import { createTrustedAssistantRuntimeFacts } from './assistant-identity.js'
 import { MENTION_SEPARATOR } from './canonical-user-text.js'
 import { GroupAmbientContext } from './group-ambient-context.js'
 import { MemoryExtractor } from './memory-extractor.js'
@@ -621,7 +622,7 @@ async function testIrrelevantMemoryIsAllowedButNotMandated(): Promise<void> {
     assert(prompt.user.includes(NAME_MEMORY), 'the working set dropped an authorized memory for an unrelated question')
     assert(prompt.user.includes(PREFERENCE_MEMORY), 'the working set dropped an authorized memory for an unrelated question')
 
-    const system = buildSystemPrompt('椰椰')
+    const system = buildSystemPrompt('椰椰', createTrustedAssistantRuntimeFacts('椰椰', false, null, '辞老师'))
     assert(
       system.includes('只在有助于回答当前这句话时才使用；与当前问题无关的条目直接忽略'),
       'the system prompt does not tell the model to ignore irrelevant memories',

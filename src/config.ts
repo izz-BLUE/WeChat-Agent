@@ -66,6 +66,8 @@ export const config = {
   puppet: process.env.WECHATY_PUPPET ?? 'xp',
   botMode: botMode as BotMode,
   botDisplayName: process.env.BOT_DISPLAY_NAME?.trim() || '椰椰',
+  /** Trusted product Creator for runtimes that omit the optional wire label. */
+  assistantCreatorDisplayName: '辞老师',
   openAiApiBase: process.env.OPENAI_API_BASE?.replace(/\/$/, '') ?? '',
   openAiApiKey: process.env.OPENAI_API_KEY ?? '',
   openAiModel: process.env.OPENAI_MODEL ?? '',

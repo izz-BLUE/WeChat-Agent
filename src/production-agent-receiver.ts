@@ -1028,7 +1028,7 @@ export class ProductionChatAgent implements AgentExecutor {
       config.botDisplayName,
       request.ownerConfigured,
       request.ownerDisplayName,
-      request.assistantCreatorDisplayName,
+      request.assistantCreatorDisplayName ?? config.assistantCreatorDisplayName,
     )
     const label = this.speakerLabels.labelFor({
       conversationType: request.conversationType,
