@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { memoryFileIn } from './memory-store.js'
 import { validateRuntimeTimeZone } from './runtime-time.js'
+import { resolveInteractionCorpusDir } from './interaction-corpus.js'
 
 export type BotMode = 'smoke' | 'chat'
 export type SearchProviderName = 'degoog' | 'searxng' | 'tavily'
@@ -62,6 +63,8 @@ const configuredSearchProvider = process.env.SEARCH_PROVIDER?.trim()
   || 'degoog'
 
 export const config = {
+  interactionCorpusEnabled: (process.env.WECHAT_INTERACTION_CORPUS_ENABLED ?? 'false').trim().toLowerCase() === 'true',
+  interactionCorpusDir: resolveInteractionCorpusDir(),
   restartContinuityFilePath: resolveRestartContinuityFilePath(),
   puppet: process.env.WECHATY_PUPPET ?? 'xp',
   botMode: botMode as BotMode,

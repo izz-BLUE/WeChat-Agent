@@ -70,6 +70,9 @@ import { config } from './config.js'
 import { renderSelfAppearance } from './self-appearance.js'
 
 export interface ChatReplyOutcome {
+  /** Observed final-answer metadata only; never includes provider bodies. */
+  model?: string
+  webSearchUsed?: boolean
   text: string
   normalActiveGroupChat: boolean
   continuationCandidate: boolean
@@ -1989,6 +1992,8 @@ export class ChatService {
         !ownerChatSurface && effectiveRequest.conversationType === 'GROUP' &&
         effectiveRequest.mention === 'MENTIONED' && effectiveRequest.ownerAliasWake !== true
       onOutcome?.({ text: finalText, normalActiveGroupChat, boundaryType,
+        model: currentRequestMedia === undefined ? this.model : config.openAiImageModel,
+        webSearchUsed: effectiveRequest.webSearch?.used ?? false,
         naturalLanguageBounded: normalActiveGroupChat && naturalLanguageBounded,
         continuationCandidate: normalActiveGroupChat && naturalLanguageBounded })
       return finalText

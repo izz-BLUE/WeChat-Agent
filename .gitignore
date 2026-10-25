@@ -17,3 +17,6 @@ coverage/
 *.temp
 *.swp
 *~
+interaction-corpus/
+**/.identity-salt
+**/v1/*/*.jsonl

@@ -53,6 +53,7 @@ import {
   type TopicCapsuleStructuredCompletion,
 } from './group-topic-capsule.js'
 import { config, validateChatConfig } from './config.js'
+import { InteractionCorpusCollector, type CorpusTurn } from './interaction-corpus.js'
 import type {
   AgentExecutor,
   AgentPassiveContext,
@@ -386,6 +387,8 @@ function dateDaysBefore(localDate: string, days: number): string {
 }
 
 export interface ProductionChatAgentOptions {
+  /** Installed only by the real production factory; tests must inject a temp root. */
+  interactionCorpus?: InteractionCorpusCollector
   /** Persistent memory. Absent means memory is disabled (tests, fake mode). */
   memory?: MemoryService | null
   speakerLabels?: SpeakerLabelRegistry
@@ -455,6 +458,8 @@ interface WebSearchResolution {
 }
 
 export class ProductionChatAgent implements AgentExecutor {
+  private readonly corpus: InteractionCorpusCollector | undefined
+  private readonly corpusTurns = new WeakMap<AgentRequest, CorpusTurn>()
   public readonly ownerChatHandler: OwnerChatHandler
   private readonly ownerDispatchDelivery = new OwnerDispatchDeliveryTracker()
 
@@ -501,6 +506,7 @@ export class ProductionChatAgent implements AgentExecutor {
     private readonly chatService: ChatService,
     options: ProductionChatAgentOptions = {},
   ) {
+    this.corpus = options.interactionCorpus
     this.speakerLabels = options.speakerLabels ?? new SpeakerLabelRegistry()
     this.memory = options.memory ?? null
     this.restartContinuity = options.restartContinuityStore ?? null
@@ -859,6 +865,7 @@ export class ProductionChatAgent implements AgentExecutor {
         }
       }
     }, (pending) => {
+      this.corpus?.delivered(pending.outboundId, ack.status)
       if (pending.assistantOrigin === 'OWNER_COMMANDED_DISPATCH') this.ownerDispatchDelivery.settle(ack)
     })
     if (result.accepted) {
@@ -923,8 +930,16 @@ export class ProductionChatAgent implements AgentExecutor {
         }
         this.stageOutbound(request, finalAnswer, msgIdToken)
       }
+      const turn = this.corpusTurns.get(request)
+      if (turn) {
+        const identity = this.pendingOutbound.getIdentityFor(request.messageId, finalAnswer)
+        if (identity && finalAnswer) this.corpus?.generated(turn, finalAnswer, identity)
+        else this.corpus?.failed(turn)
+      }
       return finalAnswer
     } catch (error) {
+      const turn = this.corpusTurns.get(request)
+      if (turn) this.corpus?.failed(turn)
       this.restartContinuity?.discardRequest(request.messageId)
       this.continuationSessions.releaseRequest(request.messageId, true)
       if (!isRequestDeadlineExceeded(error)) {
@@ -960,6 +975,7 @@ export class ProductionChatAgent implements AgentExecutor {
       this.stageOutbound(request, fallback, msgIdToken)
       return fallback
     } finally {
+      this.corpusTurns.delete(request)
       currentRequestMedia?.bytes.fill(0)
       this.continuationSessions.releaseRequest(request.messageId)
       const elapsedMs = Date.now() - deadline.startedAt
@@ -1049,6 +1065,10 @@ export class ProductionChatAgent implements AgentExecutor {
     const questionText = request.conversationType === 'GROUP' && userContentSpan.trust !== 'VALID'
       ? redactUntrustedGroupIds(canonicalText, request)
       : canonicalText
+    if (!aliasWake) {
+      const turn = this.corpus?.begin(request, questionText)
+      if (turn) this.corpusTurns.set(request, turn)
+    }
     const question: GroupMessage = {
       senderId: request.senderId,
       // Never the raw runtime identity: the label is role/pseudonym based.
@@ -1304,6 +1324,8 @@ export class ProductionChatAgent implements AgentExecutor {
     }
 
     if (!aliasWake && await this.tryOwnerDispatch(request, question.text, deadline, msgIdToken)) {
+      // Owner dispatch produces a separate proactive send, not a reply to this mention.
+      this.corpusTurns.delete(request)
       return ''
     }
 
@@ -1337,6 +1359,8 @@ export class ProductionChatAgent implements AgentExecutor {
         })
       : []
     const preferredAddressName = preferredAddressNameFromMemory(memory)
+    const corpusTurn = this.corpusTurns.get(request)
+    if (corpusTurn) corpusTurn.memoryUsed = memory.length > 0
     if (request.conversationType === 'GROUP' && !aliasWake) {
       emitDiagnostic(
         (line: string) => console.log(line),
@@ -1497,7 +1521,13 @@ export class ProductionChatAgent implements AgentExecutor {
       this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-chat') : undefined,
       request.messageId,
       deadline,
-      (outcome) => { replyOutcome.value = outcome },
+      (outcome) => {
+        replyOutcome.value = outcome
+        if (corpusTurn) {
+          corpusTurn.webSearchUsed = outcome.webSearchUsed ?? null
+          corpusTurn.model = outcome.model ?? null
+        }
+      },
       currentRequestMedia,
     )
 
@@ -2764,6 +2794,15 @@ export function createProductionAgent(options: ProductionReceiverOptions): Agent
     searchProvider = searxngSearchProvider
   }
   return new ProductionChatAgent(chatService, {
+    interactionCorpus: config.interactionCorpusEnabled && options.pipeName === 'WeChat-Agent-Production' &&
+      options.maxMessages === undefined && options.invalidOutboundMessageId === undefined
+      ? new InteractionCorpusCollector({
+          root: config.interactionCorpusDir,
+          log: (fields) => emitDiagnostic(console.log,
+            options.persistentLog ? new PersistentRuntimeLogSink(options.persistentLog, 'agent-corpus') : undefined,
+            'INTERACTION_CORPUS', fields),
+        })
+      : undefined,
     restartContinuityStore: new RestartContinuityStore({
       filePath: config.restartContinuityFilePath,
       sink: options.persistentLog ? new PersistentRuntimeLogSink(options.persistentLog, 'agent-continuity') : undefined,
