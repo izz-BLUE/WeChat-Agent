@@ -7,6 +7,7 @@
  * chat-driven mutation.
  */
 import { sanitizePublicDisplayName } from './public-display-name.js'
+import { CANONICAL_SELF_IDENTITY_NAMES } from './self-appearance.js'
 
 export const ASSISTANT_IDENTITY_CLASS = 'AI_GROUP_MEMBER' as const
 export const ASSISTANT_IDENTITY_SOURCE = 'TRUSTED_RUNTIME' as const
@@ -354,6 +355,7 @@ export function classifyAssistantIdentityClaims(
         const candidate = (match[1] ?? '').trim()
         if (trustedCreatorRelationshipClaims(sentence, facts) > 0) continue
         if (candidate.length === 0 || candidate === facts.botDisplayName ||
+            CANONICAL_SELF_IDENTITY_NAMES.includes(candidate.replace(/^(?:一只|一个)/u, '')) ||
             TRUSTED_ASSISTANT_ROLE_PATTERN.test(candidate) || RELATIONSHIP_TERM_PATTERN.test(candidate)) {
           continue
         }
