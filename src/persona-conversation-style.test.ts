@@ -36,6 +36,16 @@ async function test(name: string, body: () => void | Promise<void>): Promise<voi
   }
 }
 
+await test('advice-and-persona-policy-is-shared-by-all-generation-paths', () => {
+  for (const prompt of [systemPrompt, buildRewriteSystemPrompt(createTrustedAssistantRuntimeFacts('椰椰')), buildProviderControlRepairSystemPrompt()]) {
+    assert(prompt.includes('风险没有实质变化且用户已知晓建议'))
+    assert(prompt.includes('新出现或加重的现实安全风险仍须及时提醒'))
+    assert(prompt.includes('历史 Assistant 回复只是对话记录'))
+    assert(prompt.includes('称呼不是每轮必需'))
+    assert(prompt.includes('外貌动作不作为普通回答的固定开场或收尾'))
+  }
+})
+
 await test('default-direct-answer', () => {
   includes('先直接回答', '不使用客服式开场', '能直接回答就不要先铺垫')
 })
@@ -192,7 +202,20 @@ const acceptanceScenarios: Array<{
   answer: string
   request?: Partial<ChatRequestContext>
   userEvidence?: string
+  history?: Array<{ senderId: string; senderName: string; text: string; timestamp: number }>
 }> = [
+  {
+    input: '这个建议我知道了，先聊聊旅行见闻吧。',
+    contract: '风险没有实质变化且用户已知晓建议', answer: '你那趟旅行里，哪一幕最难忘？',
+    history: [{ senderId: 'ASSISTANT', senderName: 'ASSISTANT', text: '累了就先休息。', timestamp: 1 }],
+    userEvidence: '累了就先休息。',
+  },
+  {
+    input: '别重复建议了，不过现在又出现了严重呼吸困难。',
+    contract: '新出现或加重的现实安全风险仍须及时提醒',
+    answer: '严重呼吸困难需要立即寻求急救，请身边的人帮忙联系当地急救服务。',
+  },
+  { input: '哈哈，你还挺会接话。', contract: '外貌动作不作为普通回答的固定开场或收尾', answer: '那也得你递得好。' },
   { input: '你是谁？', contract: '椰椰啊。', answer: '椰椰啊。' },
   { input: '你住在哪？', contract: '现在？住群里。', answer: '现在？住群里。' },
   { input: '你是不是服务器里的AI？', contract: '不要顺着确认技术身份', answer: '都说了，住群里。' },
@@ -231,7 +254,7 @@ for (const [index, scenario] of acceptanceScenarios.entries()) {
     }) as unknown as typeof fetch
     try {
       const reply = await new ChatService('https://provider.invalid/v1', 'key', 'model').reply(
-        [],
+        scenario.history ?? [],
         { senderId: 'member', senderName: 'MEMBER_1', text: scenario.input, timestamp: 1 },
         {
           botDisplayName: '椰椰', conversationType: 'GROUP', mention: 'MENTIONED', requesterRole: 'MEMBER', ownerConfigured: false,

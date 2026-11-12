@@ -251,6 +251,40 @@ async function main(): Promise<void> {
     assert.equal(result.currentTurn.text, 'only once')
   })
 
+  await check('default local continuity survives 32 minutes with bounded isolated history', () => {
+    let now = NOW
+    const local = new RequesterLocalContext({ now: () => now })
+    const ambient = new GroupAmbientContext({ now: () => now })
+    const assembler = new GroupConversationContextAssembler(local, ambient)
+    local.append(GROUP_A, REQUESTER_A, message('prior', REQUESTER_A, '合成场景：正在准备换工作'))
+    local.append(GROUP_A, REQUESTER_B, message('other-user', REQUESTER_B, '其他人的经历'))
+    local.append(GROUP_B, REQUESTER_A, message('other-group', REQUESTER_A, '另一个群的话题'))
+    now += 32 * 60_000
+    const input = { groupConversationId: GROUP_A, requesterIdentity: REQUESTER_A,
+      currentEventId: 'follow-up', currentSpeakerLabel: 'MEMBER_1',
+      currentTurn: message('follow-up', REQUESTER_A, '接着聊刚才的事', now) }
+    assert.deepEqual(assembler.assemble(input).requesterLocalContext.map((item) => item.messageId), ['prior'])
+    for (let index = 0; index < 60; index += 1) {
+      local.append(GROUP_A, REQUESTER_A, message(`bounded-${index}`, REQUESTER_A, '合成预算内容'.repeat(20), now))
+    }
+    assert.equal(local.count(GROUP_A, REQUESTER_A), 50)
+    const bounded = assembler.assemble(input)
+    assert(bounded.requesterLocalContext.length <= 50)
+    assert(bounded.requesterLocalContext.reduce((sum, item) => sum + item.senderName.length + item.text.length + 3, 0) <= 8000)
+    assert.equal(bounded.requesterLocalContext.at(-1)?.messageId, 'bounded-59')
+    assert(bounded.requesterLocalContext.every((item) => item.messageId?.startsWith('bounded-')))
+    now += 120 * 60_000 + 1
+    assert.equal(assembler.assemble(input).requesterLocalContext.length, 0)
+  })
+
+  await check('explicit 30 minute TTL remains supported', () => {
+    let now = NOW
+    const local = new RequesterLocalContext({ now: () => now, ttlMs: 30 * 60_000 })
+    local.append(GROUP_A, REQUESTER_A, message('prior', REQUESTER_A, '合成内容'))
+    now += 32 * 60_000
+    assert.equal(local.select(GROUP_A, REQUESTER_A).selectedCount, 0)
+  })
+
   await check('local budget keeps newest events and restores chronological order', () => {
     const s = stores({ localMaxChars: 10 })
     appendBoth(s, GROUP_A, REQUESTER_A, message('a1', REQUESTER_A, 'one', 1_001))

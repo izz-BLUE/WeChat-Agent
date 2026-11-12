@@ -37,7 +37,7 @@ export interface RequesterLocalContextOptions {
 }
 
 export const DEFAULT_REQUESTER_LOCAL_MAX_ENTRIES = 50
-export const DEFAULT_REQUESTER_LOCAL_TTL_MS = 30 * 60 * 1000
+export const DEFAULT_REQUESTER_LOCAL_TTL_MS = 120 * 60 * 1000
 export const DEFAULT_REQUESTER_LOCAL_MAX_CHARS = 8_000
 
 interface LocalEntry {

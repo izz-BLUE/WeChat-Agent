@@ -7,7 +7,7 @@
 | 层 | 范围 | 内容 | 生命周期/预算 | 是否持久化 | 可信度与用途 |
 | --- | --- | --- | --- | --- | --- |
 | Current turn | 当前请求 | 当前消息及其受信结构化字段 | 单次请求 | 否 | 由 runtime contract 提供，参与当前请求 |
-| `REQUESTER_LOCAL` | `(groupConversationId, requesterId)` | 同一 GROUP、同一请求者的近期事件 | 默认 30 分钟、50 条、8000 字符 | 否 | 只作为当前请求者上下文，不是身份授权 |
+| `REQUESTER_LOCAL` | `(groupConversationId, requesterId)` | 同一 GROUP、同一请求者的近期事件 | 默认 120 分钟、50 条、8000 字符 | 否 | 只作为当前请求者上下文，不是身份授权 |
 | `GROUP_AMBIENT` | GROUP | 群内公共消息和已 `SENT` 的 assistant 消息 | 默认 30 分钟、30 条、4000 字符 | 否 | 公共但不可信；用于群聊连续性 |
 | `TOPIC_CAPSULE` | GROUP | 旧 ambient 的有限主题压缩 | 默认 24 小时；每群最多 8 个，单次最多取 3 个、总 2400 字符 | 否 | 低优先级、不含个人归属证明 |
 | Persistent Memory | OWNER/MEMBER/GROUP scope | 经过规则允许的偏好、事实或显式记忆 | JSON 文件；由 scope、软删除和代码预算约束 | 是 | 可被检索的应用数据，不是身份源/授权源 |

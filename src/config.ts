@@ -4,6 +4,7 @@ import { isAbsolute, join } from 'node:path'
 import { memoryFileIn } from './memory-store.js'
 import { validateRuntimeTimeZone } from './runtime-time.js'
 import { resolveInteractionCorpusDir } from './interaction-corpus.js'
+import { DEFAULT_REQUESTER_LOCAL_TTL_MS } from './requester-local-context.js'
 
 export type BotMode = 'smoke' | 'chat'
 export type SearchProviderName = 'degoog' | 'searxng' | 'tavily'
@@ -88,7 +89,7 @@ export const config = {
   ambientTtlMs: positiveInteger('GROUP_AMBIENT_TTL_MINUTES', 30) * 60_000,
   ambientMaxChars: positiveInteger('GROUP_AMBIENT_MAX_CHARS', 4_000),
   requesterLocalMaxEntries: positiveInteger('GROUP_REQUESTER_LOCAL_MAX_ENTRIES', 50),
-  requesterLocalTtlMs: positiveInteger('GROUP_REQUESTER_LOCAL_TTL_MINUTES', 30) * 60_000,
+  requesterLocalTtlMs: positiveInteger('GROUP_REQUESTER_LOCAL_TTL_MINUTES', DEFAULT_REQUESTER_LOCAL_TTL_MS / 60_000) * 60_000,
   requesterLocalMaxChars: positiveInteger('GROUP_REQUESTER_LOCAL_MAX_CHARS', 8_000),
   topicCapsuleEnabled: (process.env.GROUP_TOPIC_CAPSULE_ENABLED ?? '1').trim() !== '0',
   topicCapsuleTriggerEventCount: positiveInteger('GROUP_TOPIC_CAPSULE_TRIGGER_EVENT_COUNT', 8),

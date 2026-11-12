@@ -32,7 +32,7 @@
 | `GROUP_AMBIENT_TTL_MINUTES` | 否 | `30` | ambient TTL | 普通 | 分钟 |
 | `GROUP_AMBIENT_MAX_CHARS` | 否 | `4000` | ambient 字符上限 | 普通 | process-local |
 | `GROUP_REQUESTER_LOCAL_MAX_ENTRIES` | 否 | `50` | requester-local 条数 | 普通 | 按 group/requester 隔离 |
-| `GROUP_REQUESTER_LOCAL_TTL_MINUTES` | 否 | `30` | requester-local TTL | 普通 | 分钟 |
+| `GROUP_REQUESTER_LOCAL_TTL_MINUTES` | 否 | `120` | requester-local TTL | 普通 | 分钟；显式配置优先，条数及字符预算不变 |
 | `GROUP_REQUESTER_LOCAL_MAX_CHARS` | 否 | `8000` | requester-local 字符上限 | 普通 | 按 group/requester 隔离 |
 
 ## Topic Capsule
