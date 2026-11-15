@@ -38,6 +38,8 @@ const BASE_REQUEST: AgentRequest = {
   rawText: '你好',
   timestamp: 1_757_000_000_000,
   mentionState: 'MENTIONED',
+  explicitlyAddressed: true,
+  activationSource: 'NATIVE_MENTION',
   botMentionSpans: { trust: 'VALID', spans: [] },
   userContentSpan: { trust: 'VALID', span: { start: 0, length: 2 } },
   metadata: { rawMessageType: 1 },
@@ -101,6 +103,8 @@ function inboundMessage(messageId: string, text: string): InboundMessage {
     text,
     rawText: text,
     isMentioned: true,
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     timestamp: BASE_REQUEST.timestamp,
     rawMessageType: 1,
     botMentionSpans: { trust: 'VALID', spans: [] },
@@ -726,7 +730,13 @@ async function testDirectOwnerExceptionHasNoFailureFeedback(): Promise<void> {
 async function testUnmentionedExceptionHasNoFailureFeedback(): Promise<void> {
   const { agent } = failureFixture()
   const lines = await captureDiagnostics(async () => {
-    await assert.rejects(agent.complete({ ...BASE_REQUEST, mentionState: 'NOT_MENTIONED' }), { message: PRIVATE_ERROR_TEXT })
+    // "Unmentioned" under the unified address contract means BOTH the native
+    // verdict and the unified verdict are negative: overriding only `mentionState`
+    // would leave `explicitlyAddressed: true` behind, i.e. an addressed turn.
+    await assert.rejects(
+      agent.complete({ ...BASE_REQUEST, mentionState: 'NOT_MENTIONED', explicitlyAddressed: false, activationSource: 'NONE' }),
+      { message: PRIVATE_ERROR_TEXT },
+    )
     assert.equal(pendingCount(agent), 0)
   })
   assertNoFailureFeedback(lines)

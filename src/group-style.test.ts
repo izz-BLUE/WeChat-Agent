@@ -162,6 +162,8 @@ await test('production-profile-uses-history-and-excludes-current-request', async
       rawText: '当前请求不应进入历史风格样本',
       timestamp: now + 1,
       mentionState: 'MENTIONED',
+      explicitlyAddressed: true,
+      activationSource: 'NATIVE_MENTION',
       metadata: { rawMessageType: 1 },
     }
     await agent.complete(request)

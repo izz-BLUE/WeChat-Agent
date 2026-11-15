@@ -106,6 +106,8 @@ function request(messageId: string, text: string, requesterId = 'requester-a'): 
     rawText: text,
     timestamp: Date.now(),
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     metadata: { rawMessageType: 1 },
   }
 }

@@ -99,6 +99,8 @@ function foregroundRequest(messageId: string): AgentRequest {
     text: '你好',
     timestamp: Date.now(),
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: 2 } },
     metadata: { rawMessageType: 1 },

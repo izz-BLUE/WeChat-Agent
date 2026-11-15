@@ -93,6 +93,8 @@ function request(question = '2+3', overrides: Partial<AgentRequest> = {}): Agent
     senderId: 'REQUESTER_SENTINEL', requesterId: 'REQUESTER_SENTINEL', requesterSource: 'Signature', requesterRole: 'MEMBER',
     ownerConfigured: false, ownerDisplayName: null, senderName: 'DISPLAY_SENTINEL', publicDisplayName: 'PUBLIC_NAME_SENTINEL',
     messageId: 'MESSAGE_SENTINEL', timestamp: Date.now(), text, rawText: text, mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: 4 }] }, userContentSpan: { trust: 'VALID', span: { start: 0, length: text.length } },
     metadata: { rawMessageType: 1 }, ...overrides }
 }

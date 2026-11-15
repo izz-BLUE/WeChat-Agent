@@ -292,6 +292,8 @@ function request(text: string, overrides: Partial<AgentRequest> = {}): AgentRequ
     requesterRole: 'MEMBER', ownerConfigured: true, ownerDisplayName: null,
     publicDisplayName: '测试成员', publicDisplayNameSource: 'LOCAL_BINDING', senderName: 'Synthetic',
     text: rawText, rawText, timestamp: Date.now(), mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: 4 }] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: rawText.length } }, metadata: { rawMessageType: 1 }, ...overrides }
 }

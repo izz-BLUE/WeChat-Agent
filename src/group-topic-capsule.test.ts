@@ -135,6 +135,8 @@ function activeRequest(messageId: string, conversationId = GROUP_A, conversation
     text: '刚才 FDE 那件事呢？',
     timestamp: NOW,
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: 12 } },
     metadata: { rawMessageType: 1 },

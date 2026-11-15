@@ -83,6 +83,8 @@ const SIGNATURE_REQUEST: AgentRequest = {
   rawText: '你好',
   timestamp: 1,
   mentionState: 'MENTIONED',
+  explicitlyAddressed: true,
+  activationSource: 'NATIVE_MENTION',
   botMentionSpans: { trust: 'VALID', spans: [] },
   userContentSpan: { trust: 'VALID', span: { start: 0, length: 2 } },
   metadata: { rawMessageType: 1 },

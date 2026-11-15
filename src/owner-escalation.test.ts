@@ -59,6 +59,8 @@ function request(overrides: Partial<AgentRequest> = {}): AgentRequest {
     rawText: text,
     timestamp: 1_757_000_000_000,
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'ABSENT', spans: [] },
     userContentSpan: { trust: 'ABSENT', span: null },
     metadata: { rawMessageType: 1 },

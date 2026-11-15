@@ -68,6 +68,8 @@ function agentRequest(question: string, overrides: Partial<AgentRequest> = {}): 
     conversationId: ROOM, senderId: A, requesterId: A, requesterSource: 'WIRE_REQUESTER', requesterRole: 'MEMBER',
     ownerConfigured: false, ownerDisplayName: null, publicDisplayName: 'Owner', senderName: 'Owner',
     text: question, rawText, timestamp: Date.now(), mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: prefix.length }] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: rawText.length } }, metadata: { rawMessageType: 1 },
     ...overrides,

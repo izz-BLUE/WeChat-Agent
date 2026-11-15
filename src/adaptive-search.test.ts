@@ -54,6 +54,8 @@ function request(text: string): AgentRequest {
     rawText: text,
     timestamp: 1_757_000_000_000,
     mentionState: 'NOT_MENTIONED',
+    explicitlyAddressed: false,
+    activationSource: 'NONE',
     botMentionSpans: { trust: 'VALID', spans: [] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: text.length } },
     metadata: { rawMessageType: 1 },

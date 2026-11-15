@@ -82,6 +82,8 @@ function request(messageId = 'current-1'): AgentRequest {
     rawText: '@椰椰 当前请求正文不应进入 dynamics',
     timestamp: 2,
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     metadata: { rawMessageType: 1 },
   }
 }

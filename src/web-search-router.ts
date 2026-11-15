@@ -141,6 +141,12 @@ export function classifyWebSearchShadowCandidate(input?: WebSearchShadowInput): 
         typeof admission.userContentSpanTrust !== 'string' || typeof admission.rawMessageType !== 'number') {
       return fallback('MISSING_METADATA')
     }
+    // `mentionState` here is the native mention verdict, and it is deliberately
+    // paired with the native span proof in `metadataComplete` (which requires a
+    // positive span count). This is an R1 shadow ROUTE proof over a
+    // runtime-proven native token, not an address gate: it never supplies a
+    // production routing decision, and a hand-written "@bot" is refused here for
+    // the same reason a native mention with an unprovable span claim is.
     if (admission.plannerEligible !== true || admission.plannerEnabled !== true || admission.metadataComplete !== true ||
         admission.conversationType !== 'GROUP' || admission.mentionState !== 'MENTIONED' ||
         admission.userContentSpanTrust !== 'VALID' || admission.rawMessageType !== 1 ||

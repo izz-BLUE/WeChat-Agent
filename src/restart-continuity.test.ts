@@ -305,6 +305,8 @@ function request(text: string, overrides: Partial<AgentRequest> = {}): AgentRequ
     senderId: SCOPE.requesterId, requesterSource: 'Signature', requesterRole: 'MEMBER', ownerConfigured: false,
     ownerDisplayName: null, publicDisplayName: 'PRIVATE_DISPLAY_METADATA', senderName: 'PRIVATE_SENDER_METADATA',
     text: rawText, rawText, timestamp: Date.now() + sequence, mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: 4 }] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: rawText.length } }, metadata: { rawMessageType: 1 }, ...overrides }
 }

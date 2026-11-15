@@ -71,6 +71,8 @@ function validQuoteRequest(): AgentRequest {
     rawText: normalized.message.rawText,
     timestamp: normalized.message.timestamp,
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: normalized.message.botMentionSpans,
     userContentSpan: normalized.message.userContentSpan,
     quotedContext: normalized.message.quotedContext,

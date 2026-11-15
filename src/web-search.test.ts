@@ -64,6 +64,8 @@ function request(overrides: Partial<AgentRequest> = {}): AgentRequest {
     rawText: '@椰椰 你好',
     timestamp: 1_757_000_000_000,
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: 3 }] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: 8 } },
     metadata: { rawMessageType: 1 },

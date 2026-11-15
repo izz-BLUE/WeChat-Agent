@@ -549,14 +549,21 @@ export class MemoryService {
   }
 
   /**
-   * Whether the runtime confirmed that this message carries the bot's own mention
-   * token.
+   * Whether the runtime proved that this message carries the bot's own native
+   * mention token.
    *
    * All three facts are required, and the span count must be positive: a claim of
    * "mentioned, but here are zero tokens" is internally contradictory, so it is
    * treated exactly like a missing claim rather than as permission. This is a safety
    * boundary over a runtime fact, not a language rule — nothing here looks at the
    * text.
+   *
+   * DELIBERATELY a native-token PROOF gate, not an address gate: it consumes
+   * `mentionState`, which keeps its exact native meaning. A hand-written `@bot` is a
+   * real explicit address and drives the whole reply path
+   * (`explicitlyAddressed`), but it does not fabricate the native token, so a
+   * persistent memory mutation stays refused for it — the conservative,
+   * fail-closed direction.
    */
   private hasTrustedBotMention(request: ExplicitMemoryRequest): boolean {
     return request.mentionState === 'MENTIONED' &&

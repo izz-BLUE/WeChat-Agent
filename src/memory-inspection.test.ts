@@ -74,6 +74,8 @@ function agentRequest(text: string, overrides: Partial<AgentRequest> = {}): Agen
     requesterSource: 'WIRE_REQUESTER', requesterRole: 'MEMBER', ownerConfigured: false,
     ownerDisplayName: null, senderName: 'Owner', publicDisplayName: 'Owner',
     text, rawText, timestamp: Date.now(), mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: prefix.length }] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: rawText.length } },
     metadata: { rawMessageType: 1 }, ...overrides,

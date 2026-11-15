@@ -6,6 +6,7 @@ import {
   normalizeRawHookMessage,
   isVerifiedOwnerDirect,
   isGroupConversationId,
+  type ActivationSource,
   type ConversationType,
   type InboundMessage,
   type ImageAssociationStatus,
@@ -65,6 +66,17 @@ export interface AgentRequest {
   quotedContext?: QuotedContext | null
   timestamp: number
   mentionState: MentionState
+  /**
+   * THE unified admission fact, carried downstream unchanged.
+   *
+   * Every decision that means "the user addressed the bot" reads this and nothing
+   * else. `mentionState` keeps its exact native meaning next to it, so the two
+   * sources of an address — the runtime's own token and a hand-written `@` + the
+   * bot's name — are indistinguishable from here on.
+   */
+  explicitlyAddressed: boolean
+  /** Why, for logs and diagnosis only; never an input to a decision. */
+  activationSource: ActivationSource
   /**
    * The runtime's bot mention span claim for this message, already validated
    * against the raw body. Absent means an older runtime that makes no claim.
@@ -204,8 +216,14 @@ export function toPassiveContext(message: PassiveContextMessage): AgentPassiveCo
 }
 
 /**
- * The single active admission decision. GROUP + a runtime-confirmed mention and
+ * The single active admission decision. GROUP + an explicit address of the bot and
  * the additive verified owner DIRECT contract are the only admitted forms.
+ *
+ * "Explicit address" is the runtime's unified verdict (`explicitlyAddressed`): it
+ * covers both the runtime's own mention token and a hand-written `@` + the bot's
+ * display name in the current user body. Admission never re-parses text, never
+ * looks at `isMentioned` and never distinguishes the two sources — that is what
+ * makes NATIVE_MENTION and TEXT_MENTION one path from here on.
  *
  * Ordinary DIRECT remains refused. Its conversation, requester and self contracts
  * are unverified; only the explicit DIRECT_OWNER_FIELD_VERIFIED wire source can
@@ -219,7 +237,7 @@ export function applyMentionPolicy(message: InboundMessage): MentionPolicyResult
     return { status: 'IGNORED', reason: 'DIRECT_IDENTITY_UNVERIFIED' }
   }
 
-  if (message.isMentioned === true) {
+  if (message.explicitlyAddressed === true) {
     return { status: 'PROCESS' }
   }
 
@@ -257,6 +275,8 @@ export function toAgentRequest(message: InboundMessage): AgentRequest {
     ...(message.quotedContext == null ? {} : { quotedContext: message.quotedContext }),
     timestamp: message.timestamp,
     mentionState: toMentionState(message),
+    explicitlyAddressed: message.explicitlyAddressed,
+    activationSource: message.activationSource,
     botMentionSpans: message.botMentionSpans,
     userContentSpan: message.userContentSpan,
     metadata: {

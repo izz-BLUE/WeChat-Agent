@@ -202,6 +202,8 @@ function request(): AgentRequest {
     senderId: 'PRIVATE_REQUESTER', requesterId: 'PRIVATE_REQUESTER', requesterSource: 'Signature', requesterRole: 'MEMBER',
     ownerConfigured: false, ownerDisplayName: null, senderName: 'PRIVATE_DISPLAY', publicDisplayName: 'PRIVATE_PUBLIC_NAME',
     messageId: 'PRIVATE_MSG', timestamp: Date.now(), text: '@BOT 2+3', rawText: '@BOT 2+3', mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: 4 }] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: 8 } }, metadata: { rawMessageType: 1 } }
 }

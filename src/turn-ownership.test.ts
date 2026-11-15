@@ -96,6 +96,8 @@ function request(messageId: string, requesterId: string, text = '@椰椰 当前�
     rawText: text,
     timestamp: Date.now(),
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     metadata: { rawMessageType: 1 },
   }
 }

@@ -24,6 +24,7 @@ function request(id = 'fictional-message-1', group = 'fictional-room-a@chatroom'
     messageId: id, senderId: person, requesterId: person, requesterSource: 'Signature',
     requesterRole: 'MEMBER', ownerConfigured: false, ownerDisplayName: null, senderName: null,
     text: '你好', rawText: '你好', timestamp, mentionState: 'MENTIONED',
+    explicitlyAddressed: true, activationSource: 'NATIVE_MENTION',
     metadata: { rawMessageType: 1 },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: 2 } },
     botMentionSpans: { trust: 'VALID', spans: [] } }

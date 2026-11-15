@@ -254,6 +254,8 @@ async function main(): Promise<void> {
       rawText: '当前请求',
       timestamp: NOW + 100,
       mentionState: 'MENTIONED',
+      explicitlyAddressed: true,
+      activationSource: 'NATIVE_MENTION',
       metadata: { rawMessageType: 1 },
     })
     assert.equal(calls, 1)

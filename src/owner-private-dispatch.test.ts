@@ -45,6 +45,8 @@ function directRequest(overrides: Partial<AgentRequest> = {}): AgentRequest {
     rawText: '帮我跟群里说一下今晚十点开会，别迟到',
     timestamp: 1_757_000_000_000,
     mentionState: 'UNKNOWN',
+    explicitlyAddressed: false,
+    activationSource: 'NONE',
     metadata: { rawMessageType: 1 },
     ...overrides,
   }
@@ -68,6 +70,8 @@ function groupRequest(room: string, messageId: string): AgentRequest {
     rawText,
     timestamp: 1_757_000_000_000,
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: 4 }] },
     userContentSpan: { trust: 'VALID', span: { start: 0, length: rawText.length } },
     metadata: { rawMessageType: 1 },

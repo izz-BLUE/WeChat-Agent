@@ -292,6 +292,8 @@ function agentRequest(options: TurnOptions): AgentRequest {
     rawText: body,
     timestamp: FIXED_NOW,
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     botMentionSpans: options.botMention === true
       ? { trust: 'VALID', spans: [{ start: 0, length: BOT_TOKEN.length }] }
       : { trust: 'ABSENT', spans: [] },

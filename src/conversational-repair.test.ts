@@ -189,6 +189,8 @@ await test('repair-message-does-not-write-error-fact-to-memory', async () => {
       rawText: '不是 Redis，是 MySQL。',
       timestamp: 1,
       mentionState: 'MENTIONED',
+      explicitlyAddressed: true,
+      activationSource: 'NATIVE_MENTION',
       metadata: { rawMessageType: 1 },
     })
     assert.equal(memory.recordCount, 0)

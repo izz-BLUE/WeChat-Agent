@@ -45,6 +45,11 @@ function request(): AgentRequest {
   if (normalized.status !== 'VALID') throw new Error('invalid fixture')
   return toAgentRequest(normalized.message)
 }
+function handTypedRaw(overrides: Partial<RawHookMessage> = {}): RawHookMessage {
+  const content = 'synthetic-sender:\n@椰椰 这张图是什么？'
+  return raw({ content, isMentioned: false, explicitlyAddressed: true, activationSource: 'TEXT_MENTION',
+    botMentionSpans: [], userContentSpan: { start: 18, length: content.length - 18 }, ...overrides })
+}
 const chatRequest: ChatRequestContext = { botDisplayName: '椰椰', conversationType: 'GROUP', mention: 'MENTIONED', requesterRole: 'MEMBER', ownerConfigured: false, memoryMutationThisTurn: 'NONE' }
 const question = { senderId: 'synthetic-sender', senderName: 'MEMBER_1', text: '这张图是什么？', timestamp: Date.now() }
 const chat = new ChatService('https://synthetic.invalid', 'synthetic-key', 'synthetic-text')
@@ -136,6 +141,39 @@ try {
       calls++; assert.equal(r.media?.senderRelation, 'OTHER_MEMBER'); assert.equal(r.requesterId, 'synthetic-sender'); return '图里是猫。'
     } })
     assert.equal(calls, 1)
+  })
+  for (const senderRelation of ['CURRENT_REQUESTER', 'OTHER_MEMBER'] as const)
+    await test(`hand-typed address carries ${senderRelation} image through provider and SENT ACK`, async () => {
+      mockProvider()
+      const agent = new ProductionChatAgent(chat)
+      const result = await runRawMediaAgentPipeline(handTypedRaw(), { ...wire, senderRelation }, agent)
+      assert.equal(result.status, 'AGENT_RESULT')
+      if (result.status === 'AGENT_RESULT') {
+        assert.equal(result.request.mentionState, 'NOT_MENTIONED')
+        assert.equal(result.request.explicitlyAddressed, true)
+        assert.equal(result.request.botMentionSpans?.spans.length, 0)
+        assert(result.outboundCommand)
+        assert.equal(agent.observeOutboundDelivery({ ...result.outboundCommand, status: 'SENT', errorCode: '' }).accepted, true)
+      }
+      assert.equal(bodies.length, 1)
+      assert.equal(bodies[0].model, 'synthetic-vision')
+      assert(bodies[0].messages[0].content.includes(`media.senderRelation=${senderRelation}`))
+      assert.equal(bodies[0].messages[1].content[1].type, 'image_url')
+    })
+  await test('hand-typed address clarifies selection failures without provider and commits SENT once', async () => {
+    for (const imageAssociationStatus of ['AMBIGUOUS', 'UNAVAILABLE', 'UNSUPPORTED_REFERENCE'] as const) {
+      mockProvider()
+      const agent = new ProductionChatAgent(chat)
+      const result = await runRawAgentPipeline(handTypedRaw({ imageAssociationStatus }), agent)
+      assert.equal(result.status, 'AGENT_RESULT')
+      if (result.status === 'AGENT_RESULT') {
+        assert(result.outboundCommand)
+        const ack = { ...result.outboundCommand, status: 'SENT' as const, errorCode: '' }
+        assert.equal(agent.observeOutboundDelivery(ack).accepted, true)
+        assert.equal(agent.observeOutboundDelivery(ack).reason, 'DUPLICATE_ACK')
+      }
+      assert.equal(bodies.length, 0)
+    }
   })
   await test('OTHER_MEMBER provider and repair requests never attribute picture to requester', async () => {
     mockProvider(['<tool_call><invoke>secret</invoke></tool_call>', '图中是一只猫。'])

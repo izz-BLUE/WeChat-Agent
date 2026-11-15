@@ -211,6 +211,10 @@ function toOwnerAliasPresentationRequest(context: OwnerAliasWakeContext): AgentR
     rawText: context.text,
     timestamp: context.timestamp,
     mentionState: 'NOT_MENTIONED',
+    // An owner-alias wake is NOT an explicit address of the bot: it is a separate,
+    // deterministic group-level trigger, and it keeps its own path.
+    explicitlyAddressed: false,
+    activationSource: 'NONE',
     botMentionSpans: ABSENT_BOT_MENTION_SPANS,
     userContentSpan: {
       trust: 'VALID',
@@ -298,15 +302,29 @@ async function withSearchStageBudget<T>(
 }
 
 /**
- * The mention fact handed to the model. A group message only reaches the Agent
- * after the runtime admitted it as mentioned, so the model is told that fact
- * instead of re-reading the text to decide whether it was addressed.
+ * The mention fact handed to the model.
+ *
+ * The premise is unchanged: a group message only reaches the Agent after the
+ * runtime admitted it as addressed, so the model is told that fact instead of
+ * re-reading the text to decide whether it was addressed.
+ *
+ * What changed with the unified address contract is WHICH fact answers the
+ * question. The runtime admits two sources — the WeChat picker's structured
+ * mention and a hand-typed `@bot` — and both mean the same thing to the model:
+ * "the user addressed you". Reporting the narrower native verdict here would tell
+ * the model "本条消息没有 @ 你" for a message it was summoned by, while the system
+ * prompt simultaneously forbids it from re-reading the body to notice the `@`
+ * (see `chat.ts`: `CurrentBotMentioned=true 时，正文中的「@椰椰」指的就是你自己`).
+ * That contradiction is what `explicitlyAddressed` removes.
+ *
+ * This reads the unified verdict, not the wire field: `mentionState` and
+ * `isMentioned` keep their exact native meaning on the contract.
  */
 function mentionFact(request: AgentRequest): ChatMentionFact {
   if (request.conversationType === 'DIRECT') {
     return 'NOT_APPLICABLE'
   }
-  return request.mentionState
+  return request.explicitlyAddressed ? 'MENTIONED' : request.mentionState
 }
 
 /**
@@ -778,6 +796,11 @@ export class ProductionChatAgent implements AgentExecutor {
           preFinalRemainingMs: deadlineDiagnostics.preFinalRemainingMs,
           result,
           phase: deadline.phase,
+          // Provenance of the unified admission verdict. Diagnosis only: it is
+          // recorded here so a field trace can say WHICH source admitted the turn,
+          // while every decision above read `explicitlyAddressed` alone.
+          mentionState: request.mentionState,
+          activationSource: request.activationSource,
           msgIdToken,
         },
       )
@@ -901,7 +924,7 @@ export class ProductionChatAgent implements AgentExecutor {
   public async complete(request: AgentRequest): Promise<string> {
     const currentRequestMedia = request.media
     if (currentRequestMedia !== undefined) {
-      if (request.conversationType !== 'GROUP' || request.mentionState !== 'MENTIONED' || request.metadata.rawMessageType !== 1) {
+      if (request.conversationType !== 'GROUP' || !request.explicitlyAddressed || request.metadata.rawMessageType !== 1) {
         throw new Error('INVALID_MEDIA_ADMISSION')
       }
       this.chatService.assertImageAdmission(currentRequestMedia)
@@ -923,7 +946,7 @@ export class ProductionChatAgent implements AgentExecutor {
       )
       // Deterministic handlers return before normal Chat staging. Register their
       // final text here, while reusing replies already staged by the usual path.
-      if (finalAnswer && request.conversationType === 'GROUP' && request.mentionState === 'MENTIONED' &&
+      if (finalAnswer && request.conversationType === 'GROUP' && request.explicitlyAddressed &&
           !this.pendingOutbound.getIdentityFor(request.messageId, finalAnswer)) {
         if (this.pendingOutbound.hasPendingForRequest(request.messageId)) {
           throw new Error('PENDING_OUTBOUND_TEXT_MISMATCH')
@@ -944,7 +967,7 @@ export class ProductionChatAgent implements AgentExecutor {
       this.continuationSessions.releaseRequest(request.messageId, true)
       if (!isRequestDeadlineExceeded(error)) {
         result = 'FAILED'
-        const supported = request.conversationType === 'GROUP' && request.mentionState === 'MENTIONED'
+        const supported = request.conversationType === 'GROUP' && request.explicitlyAddressed
         // Staging itself or the later diagnostics/signature work may throw after
         // a reply is already pending. Never create a second reply for this request.
         const pendingAlreadyExists = this.pendingOutbound.hasPendingForRequest(request.messageId)
@@ -1083,7 +1106,7 @@ export class ProductionChatAgent implements AgentExecutor {
       timestamp: request.timestamp,
       messageId: request.messageId,
     }
-    const continuationTurn = !aliasWake && request.conversationType === 'GROUP' && request.mentionState === 'MENTIONED'
+    const continuationTurn = !aliasWake && request.conversationType === 'GROUP' && request.explicitlyAddressed
       ? this.continuationSessions.beginRequest({ groupConversationId: request.conversationId,
           requesterId: request.requesterId }, request.messageId, question.text)
       : undefined
@@ -1126,7 +1149,7 @@ export class ProductionChatAgent implements AgentExecutor {
               .filter((messageId): messageId is string => messageId !== undefined),
             currentTurn: question,
             currentSpeakerLabel: label,
-            restartContinuityAllowed: !aliasWake && request.mentionState === 'MENTIONED',
+            restartContinuityAllowed: !aliasWake && request.explicitlyAddressed,
           }),
           window.messages,
         )
@@ -1244,7 +1267,7 @@ export class ProductionChatAgent implements AgentExecutor {
 
     // A trusted Runtime failure to select an image is not a question for the
     // text model to guess at. Use the existing deterministic reply/ACK path.
-    if (request.conversationType === 'GROUP' && request.mentionState === 'MENTIONED' && !aliasWake) {
+    if (request.conversationType === 'GROUP' && request.explicitlyAddressed && !aliasWake) {
       switch (request.metadata.imageAssociationStatus) {
         case 'AMBIGUOUS': return '你指的是哪张图片？请明确一下，或重发要看的图片再问我。'
         case 'UNAVAILABLE': return '我这边没有可用的图片，暂时无法确定你指的是哪张。请重发图片后再问我。'
@@ -1264,8 +1287,8 @@ export class ProductionChatAgent implements AgentExecutor {
         requesterRole: request.requesterRole,
         question: question.text,
         textShape,
-        // The side-effect gate needs the runtime's own mention verdict: a persistent
-        // memory write may only be admitted when this message really carries a
+        // The explicit-mutation gate needs the runtime's own mention verdict: an
+        // explicit memory write requires this message to carry a
         // trusted bot mention token.
         mentionState: request.mentionState,
         botMentionSpanTrust: spanFacts.trust,

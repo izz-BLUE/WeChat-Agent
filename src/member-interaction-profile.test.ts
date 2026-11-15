@@ -256,6 +256,8 @@ await test('production-wires-current-requester-profile-to-final-prompt', async (
     rawText: text,
     timestamp,
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     metadata: { rawMessageType: 1 },
   })
 
@@ -427,6 +429,8 @@ await test('production-acknowledged-assistant-turn-is-context-but-not-profile-ev
     rawText: text,
     timestamp: 1_000,
     mentionState: 'MENTIONED',
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION',
     metadata: { rawMessageType: 1 },
   })
   const first = request('profile-first', '收到。')

@@ -45,6 +45,17 @@ export const DIRECT_OWNER_FIELD_VERIFIED = 'DIRECT_OWNER_FIELD_VERIFIED'
 
 export type ConversationType = 'DIRECT' | 'GROUP'
 
+/**
+ * Why the runtime's unified explicit-address verdict holds.
+ *
+ * Provenance ONLY — for logs, tests, forensics and statistics. Every decision
+ * reads `explicitlyAddressed`; NATIVE_MENTION and TEXT_MENTION are
+ * indistinguishable from the moment the verdict is normalized, so they share one
+ * mention policy, one dispatch path, one context/suppression/continuity path, one
+ * model call and one outbound path. Nothing may branch on this value.
+ */
+export type ActivationSource = 'NATIVE_MENTION' | 'TEXT_MENTION' | 'NONE'
+
 export type PublicDisplayNameSource = 'ROOM_DATA' | 'LOCAL_BINDING' | 'LEGACY_RUNTIME' | 'NONE'
 
 /** The only roles the trusted runtime can decide. */
@@ -103,6 +114,21 @@ export interface RawHookMessage {
   botMentionSpans?: ReadonlyArray<{ start?: unknown; length?: unknown }> | null
   /** Trusted GROUP user-content suffix coordinates over the raw `content`. */
   userContentSpan?: { start?: unknown; length?: unknown } | null
+  /**
+   * The runtime's UNIFIED "the user explicitly addressed the bot" verdict.
+   *
+   * It covers both the runtime's own mention token and a hand-written `@` + the
+   * bot's display name in the current user body. Optional additive field: an older
+   * runtime omits it, and the Agent then derives the verdict from the existing
+   * `isMentioned` convention, so a native mention can never be lost to the upgrade.
+   *
+   * It is deliberately NOT a substitute for `isMentioned`: a text mention carries
+   * `isMentioned === false`, so nothing can mistake a hand-written name for a
+   * runtime-proven native token.
+   */
+  explicitlyAddressed?: boolean | null
+  /** Provenance of `explicitlyAddressed`; never an input to any decision. */
+  activationSource?: string | null
 }
 
 export interface InboundMessage {
@@ -143,6 +169,16 @@ export interface InboundMessage {
   /** Explicitly quoted conversation data; never identity, authority or current text. */
   quotedContext?: QuotedContext | null
   isMentioned: boolean | null
+  /**
+   * THE unified admission fact: the runtime decided the user explicitly addressed
+   * the bot, natively or with a hand-written `@` + its name.
+   *
+   * It is the only field the mention policy may read. `isMentioned` keeps its exact
+   * native meaning next to it, for evidence and diagnostics.
+   */
+  explicitlyAddressed: boolean
+  /** Why, for provenance only; `NONE` when `explicitlyAddressed` is false. */
+  activationSource: ActivationSource
   timestamp: number
   rawMessageType: number
   /**
@@ -323,10 +359,41 @@ function resolveIdentity(
   }
 }
 
+/**
+ * Normalizes the runtime's unified explicit-address verdict.
+ *
+ * Two wire shapes are supported and they must never disagree about admission:
+ *
+ *  - a current runtime publishes `explicitlyAddressed` (with `activationSource`);
+ *  - an older runtime publishes only `isMentioned`, which was the single native
+ *    admission fact before this contract existed.
+ *
+ * A native mention is the stronger, structurally proven signal, so
+ * `isMentioned === true` implies the verdict whatever else arrives — an upgrade
+ * can therefore never lose an existing native mention, and a contradictory
+ * `explicitlyAddressed: false` never revokes one. A `TEXT_MENTION` source label is
+ * only ever attached to a verdict that is true, and only when the wire did not
+ * claim a native one.
+ */
+export function resolveExplicitAddress(
+  raw: Pick<RawHookMessage, 'isMentioned' | 'explicitlyAddressed' | 'activationSource'>,
+): { explicitlyAddressed: boolean; activationSource: ActivationSource } {
+  if (raw.isMentioned === true) {
+    return { explicitlyAddressed: true, activationSource: 'NATIVE_MENTION' }
+  }
+  if (raw.explicitlyAddressed === true) {
+    return {
+      explicitlyAddressed: true,
+      activationSource: 'TEXT_MENTION',
+    }
+  }
+  return { explicitlyAddressed: false, activationSource: 'NONE' }
+}
+
 export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResult {
   if (raw.imageAssociationStatus !== undefined &&
       (!['AMBIGUOUS', 'UNAVAILABLE', 'UNSUPPORTED_REFERENCE'].includes(raw.imageAssociationStatus) ||
-       raw.conversationType !== 'GROUP' || raw.isMentioned !== true)) {
+       raw.conversationType !== 'GROUP' || !resolveExplicitAddress(raw).explicitlyAddressed)) {
     return { status: 'INVALID', reason: 'INVALID_IMAGE_ASSOCIATION_STATUS', rawMessageType: raw.type }
   }
   if (raw.type !== SUPPORTED_TEXT_MESSAGE_TYPE && raw.type !== SUPPORTED_QUOTED_TEXT_MESSAGE_TYPE) {
@@ -365,6 +432,14 @@ export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResul
     return { status: 'INVALID', reason: identity.reason, rawMessageType: raw.type }
   }
 
+  // The unified verdict is normalized next to the identity decision it belongs to,
+  // so every consumer downstream reads the same fact. A DIRECT message can never
+  // carry it: only the verified-owner DIRECT contract is admitted there, and that
+  // path has its own policy branch.
+  const activation = conversationType === 'GROUP'
+    ? resolveExplicitAddress(raw)
+    : { explicitlyAddressed: false as const, activationSource: 'NONE' as const }
+
   return {
     status: 'VALID',
     message: {
@@ -391,6 +466,8 @@ export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResul
       rawText,
       quotedContext,
       isMentioned: raw.isMentioned ?? null,
+      explicitlyAddressed: activation.explicitlyAddressed,
+      activationSource: activation.activationSource,
       timestamp: raw.timestamp,
       rawMessageType: raw.type,
       // Resolved against the RAW body: the spans index that string, so validating
@@ -456,11 +533,14 @@ export function isGroupConversationId(value: string | null | undefined): boolean
  *
  * The runtime already decided that this message is a supported, non-mentioned
  * group text; the Agent re-checks exactly the invariants it depends on and fails
- * closed on everything else. Three checks are the contract:
+ * closed on everything else. Four checks are the contract:
  *
  *  - `isMentioned` must be present and false. A passive event that carries a real
  *    mention is a producer defect, and reclassifying it here would let group
  *    chatter take the active path.
+ *  - `explicitlyAddressed` must not be true. The unified verdict is what admits an
+ *    active request, so a hand-written `@bot` routed into the ambience envelope is
+ *    the same defect and fails closed the same way.
  *  - the conversation must be GROUP. Ambient context is group-scoped; a DIRECT or
  *    unclassifiable envelope never enters it.
  *  - GROUP identity keeps the active path's invariant (`senderId === requesterId`,
@@ -499,6 +579,13 @@ export function normalizePassiveContextMessage(raw: RawHookMessage): PassiveNorm
   }
   if (raw.isMentioned !== false) {
     return { status: 'INVALID', reason: 'PASSIVE_CONTEXT_MENTION_FLAG_MISSING', rawMessageType }
+  }
+  // An explicit address is an admitted request. A producer that routes one into
+  // the ambience envelope is defective, and honouring it here would let a message
+  // the user addressed travel as context with no reply. Fail closed, exactly like
+  // a passive event carrying a real mention.
+  if (raw.explicitlyAddressed === true) {
+    return { status: 'INVALID', reason: 'PASSIVE_CONTEXT_EXPLICIT_ADDRESS_CONFLICT', rawMessageType }
   }
   if (userContentSpan.trust !== 'VALID') {
     return { status: 'INVALID', reason: 'PASSIVE_CONTEXT_USER_CONTENT_SPAN_UNTRUSTED', rawMessageType }

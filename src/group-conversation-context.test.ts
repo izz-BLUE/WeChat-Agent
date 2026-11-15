@@ -631,6 +631,8 @@ function activeRequest(
     rawText: '当前请求',
     timestamp: NOW,
     mentionState: 'MENTIONED' as const,
+    explicitlyAddressed: true,
+    activationSource: 'NATIVE_MENTION' as const,
     metadata: { rawMessageType: 1 },
   }
 }

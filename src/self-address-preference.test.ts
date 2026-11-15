@@ -601,6 +601,8 @@ async function testRestartAndProductionFastPath(): Promise<void> {
         rawText,
         timestamp: 1,
         mentionState: 'MENTIONED',
+        explicitlyAddressed: true,
+        activationSource: 'NATIVE_MENTION',
         botMentionSpans: {
           trust: 'VALID',
           spans: [{ start: 0, length: botMentionLength }],
@@ -660,6 +662,8 @@ async function testRequesterProfileDiagnosticContainsOnlyTokensAndPresence(): Pr
         rawText,
         timestamp: 1,
         mentionState: 'MENTIONED',
+        explicitlyAddressed: true,
+        activationSource: 'NATIVE_MENTION',
         botMentionSpans: { trust: 'VALID', spans: [{ start: 0, length: '@椰椰'.length }] },
         userContentSpan: { trust: 'VALID', span: { start: 0, length: rawText.length } },
         metadata: { rawMessageType: 1 },
