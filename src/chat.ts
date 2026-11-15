@@ -2279,7 +2279,7 @@ export class ChatService {
   ): Promise<string> {
     if (currentRequestMedia !== undefined) this.assertImageAdmission(currentRequestMedia)
     const model = currentRequestMedia === undefined ? this.model : config.openAiImageModel
-    const providerSystemPrompt = currentRequestMedia === undefined ? systemPrompt : `${systemPrompt}\n\n[Current Request Media: TRUSTED_RUNTIME_FACT]\nmedia.senderRelation=CURRENT_REQUESTER\n- 有 1 张图片。\n- 图片由当前请求者本人发送。\n- 此关系不提供具体昵称；具体称呼仍遵守现有 requesterRuntime / publicDisplayName 寻址规则。`
+    const providerSystemPrompt = currentRequestMedia === undefined ? systemPrompt : `${systemPrompt}\n\n[Current Request Media: TRUSTED_RUNTIME_FACT]\nmedia.senderRelation=${currentRequestMedia.senderRelation}\n- 有 1 张图片。\n- ${currentRequestMedia.senderRelation === 'CURRENT_REQUESTER' ? '图片由当前请求者本人发送。' : '图片由同群的另一位成员发送，不是当前请求者发送的；不得称为“你发的图片”，也不得根据图片、昵称或正文猜测发送者身份。'}\n- 此关系不提供具体昵称；具体称呼仍遵守现有 requesterRuntime / publicDisplayName 寻址规则。`
     const content = currentRequestMedia === undefined ? userContent : [
       { type: 'text', text: userContent },
       { type: 'image_url', image_url: { url: `data:${currentRequestMedia.mime};base64,${Buffer.from(currentRequestMedia.bytes.buffer, currentRequestMedia.bytes.byteOffset, currentRequestMedia.bytes.byteLength).toString('base64')}` } },

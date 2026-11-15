@@ -8,6 +8,7 @@ import {
   isGroupConversationId,
   type ConversationType,
   type InboundMessage,
+  type ImageAssociationStatus,
   type NormalizationResult,
   type PassiveContextMessage,
   type PublicDisplayNameSource,
@@ -73,6 +74,7 @@ export interface AgentRequest {
   userContentSpan?: UserContentSpanFacts
   metadata: {
     rawMessageType: number
+    imageAssociationStatus?: ImageAssociationStatus
   }
 }
 
@@ -259,6 +261,7 @@ export function toAgentRequest(message: InboundMessage): AgentRequest {
     userContentSpan: message.userContentSpan,
     metadata: {
       rawMessageType: message.rawMessageType,
+      ...(message.imageAssociationStatus === undefined ? {} : { imageAssociationStatus: message.imageAssociationStatus }),
     },
   }
 }
@@ -344,7 +347,7 @@ export async function runRawMediaAgentPipeline(
   mediaWire: unknown,
   agent: AgentExecutor,
 ): Promise<AgentPipelineResult> {
-  if (raw.type !== 1 || raw.conversationType !== 'GROUP') throw new Error('INVALID_MEDIA_ADMISSION')
+  if (raw.type !== 1 || raw.conversationType !== 'GROUP' || raw.imageAssociationStatus !== undefined) throw new Error('INVALID_MEDIA_ADMISSION')
   const normalization = normalizeRawHookMessage(raw)
   if (normalization.status !== 'VALID') return { status: normalization.status, normalization }
   if (normalization.message.requesterSource !== 'Signature' || !isGroupConversationId(normalization.message.conversationId)) {

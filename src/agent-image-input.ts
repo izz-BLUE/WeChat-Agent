@@ -3,7 +3,7 @@ export interface AgentImageInput {
   kind: 'IMAGE'
   mime: 'image/jpeg' | 'image/png' | 'image/webp'
   bytes: Uint8Array
-  senderRelation: 'CURRENT_REQUESTER'
+  senderRelation: 'CURRENT_REQUESTER' | 'OTHER_MEMBER'
 }
 
 export const MEDIA_INBOUND_KIND = 'INBOUND_MESSAGE_WITH_MEDIA' as const
@@ -12,7 +12,7 @@ export const MAX_INBOUND_FRAME_BYTES = 4 * 1024 * 1024
 const MAX_BASE64_CHARS = 4 * Math.ceil(MAX_AGENT_IMAGE_BYTES / 3)
 
 export function validateAgentImage(image: AgentImageInput): void {
-  if (image.kind !== 'IMAGE' || image.senderRelation !== 'CURRENT_REQUESTER' || !(image.bytes instanceof Uint8Array) ||
+  if (image.kind !== 'IMAGE' || !['CURRENT_REQUESTER', 'OTHER_MEMBER'].includes(image.senderRelation) || !(image.bytes instanceof Uint8Array) ||
       image.bytes.length === 0 || image.bytes.length > MAX_AGENT_IMAGE_BYTES) {
     throw new Error('INVALID_IMAGE_SIZE')
   }
@@ -33,7 +33,7 @@ export function decodeAgentImage(value: unknown): AgentImageInput {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('INVALID_MEDIA')
   const wire = value as Record<string, unknown>
   if (Object.keys(wire).some((key) => !['kind', 'mime', 'bytesBase64', 'senderRelation'].includes(key)) ||
-      wire.kind !== 'IMAGE' || wire.senderRelation !== 'CURRENT_REQUESTER' || !['image/jpeg', 'image/png', 'image/webp'].includes(wire.mime as string) ||
+      wire.kind !== 'IMAGE' || !['CURRENT_REQUESTER', 'OTHER_MEMBER'].includes(wire.senderRelation as string) || !['image/jpeg', 'image/png', 'image/webp'].includes(wire.mime as string) ||
       typeof wire.bytesBase64 !== 'string') throw new Error('INVALID_MEDIA')
   const encoded = wire.bytesBase64
   if (encoded.length === 0 || encoded.length > MAX_BASE64_CHARS || encoded.length % 4 !== 0 ||
@@ -47,7 +47,7 @@ export function decodeAgentImage(value: unknown): AgentImageInput {
   const bytes = Buffer.from(encoded, 'base64')
   try {
     if (bytes.length !== expectedSize || bytes.toString('base64') !== encoded) throw new Error('INVALID_IMAGE_BASE64')
-    const image = { kind: 'IMAGE', mime: wire.mime, bytes, senderRelation: 'CURRENT_REQUESTER' } as AgentImageInput
+    const image = { kind: 'IMAGE', mime: wire.mime, bytes, senderRelation: wire.senderRelation } as AgentImageInput
     validateAgentImage(image)
     return image
   } catch (error) {

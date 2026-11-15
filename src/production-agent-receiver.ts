@@ -1242,6 +1242,16 @@ export class ProductionChatAgent implements AgentExecutor {
       this.context.append(request.conversationId, question, request.messageId)
     }
 
+    // A trusted Runtime failure to select an image is not a question for the
+    // text model to guess at. Use the existing deterministic reply/ACK path.
+    if (request.conversationType === 'GROUP' && request.mentionState === 'MENTIONED' && !aliasWake) {
+      switch (request.metadata.imageAssociationStatus) {
+        case 'AMBIGUOUS': return '你指的是哪张图片？请明确一下，或重发要看的图片再问我。'
+        case 'UNAVAILABLE': return '我这边没有可用的图片，暂时无法确定你指的是哪张。请重发图片后再问我。'
+        case 'UNSUPPORTED_REFERENCE': return '我目前无法读取这条图片引用，请重发要看的图片后再问我。'
+      }
+    }
+
     if (this.memory && !aliasWake) {
       deadline.mark('MEMORY_EXPLICIT')
       // Historical order: explicit memory intent short-circuits the chat turn,

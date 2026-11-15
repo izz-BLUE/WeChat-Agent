@@ -92,7 +92,7 @@ try {
     assert.throws(() => decodeAgentImage({ ...wire, path: 'synthetic-path' }))
   })
   await test('sender relation is an exact runtime enum, never a wire string or identity', () => {
-    for (const senderRelation of ['OTHER_MEMBER', 'OWNER', 'ASSISTANT', 'UNKNOWN', 'current_requester', 'CURRENT_REQUESTER ', undefined, 'synthetic-sender']) {
+    for (const senderRelation of ['OTHER_MEMBER ', 'other_member', 'OWNER', 'ASSISTANT', 'UNKNOWN', 'current_requester', 'CURRENT_REQUESTER ', undefined, 'synthetic-sender']) {
       assert.throws(() => decodeAgentImage({ ...wire, senderRelation }))
     }
     assert.throws(() => decodeAgentImage([wire, wire]))
@@ -127,6 +127,51 @@ try {
   })
   await test('image provider content is an array and uses explicit vision model', async () => {
     mockProvider(); await reply(image); assert.equal(bodies.length, 1); assertMultimodal(bodies[0])
+  })
+  await test('OTHER_MEMBER survives decoding and media pipeline without changing requester identity', async () => {
+    const decoded = decodeAgentImage({ ...wire, senderRelation: 'OTHER_MEMBER' })
+    assert.equal(decoded.senderRelation, 'OTHER_MEMBER'); decoded.bytes.fill(0)
+    let calls = 0
+    await runRawMediaAgentPipeline(raw(), { ...wire, senderRelation: 'OTHER_MEMBER' }, { complete: async (r) => {
+      calls++; assert.equal(r.media?.senderRelation, 'OTHER_MEMBER'); assert.equal(r.requesterId, 'synthetic-sender'); return '图里是猫。'
+    } })
+    assert.equal(calls, 1)
+  })
+  await test('OTHER_MEMBER provider and repair requests never attribute picture to requester', async () => {
+    mockProvider(['<tool_call><invoke>secret</invoke></tool_call>', '图中是一只猫。'])
+    await reply({ ...image, senderRelation: 'OTHER_MEMBER' })
+    assert.equal(bodies.length, 2)
+    for (const body of bodies) {
+      assert.equal(body.model, 'synthetic-vision')
+      assert(body.messages[0].content.includes('media.senderRelation=OTHER_MEMBER'))
+      assert(body.messages[0].content.includes('图片由同群的另一位成员发送'))
+      assert.equal(body.messages[0].content.includes('图片由当前请求者本人发送'), false)
+      assert.equal(body.messages[1].content[1].type, 'image_url')
+    }
+  })
+  for (const imageAssociationStatus of ['AMBIGUOUS', 'UNAVAILABLE', 'UNSUPPORTED_REFERENCE'] as const)
+    await test(`${imageAssociationStatus} gives a deterministic clarification without provider calls`, async () => {
+      mockProvider()
+      const agent = new ProductionChatAgent(chat)
+      const result = await runRawAgentPipeline(raw({ imageAssociationStatus }), agent)
+      assert.equal(result.status, 'AGENT_RESULT')
+      if (result.status === 'AGENT_RESULT') {
+        assert(result.outboundCommand?.text.includes(imageAssociationStatus === 'AMBIGUOUS' ? '你指的是哪张图片' : imageAssociationStatus === 'UNAVAILABLE' ? '没有可用的图片' : '无法读取这条图片引用'))
+        const command = result.outboundCommand!
+        const ack = { ...command, status: 'SENT' as const, errorCode: '' }
+        assert.equal(agent.observeOutboundDelivery(ack).accepted, true)
+        assert.equal(agent.observeOutboundDelivery(ack).reason, 'DUPLICATE_ACK')
+      }
+      assert.equal(bodies.length, 0)
+      await assert.rejects(() => runRawMediaAgentPipeline(raw({ imageAssociationStatus }), wire, { complete: async () => 'must not run' }))
+    })
+  await test('selection status is closed, active GROUP only, and never recovered from message text', () => {
+    for (const overrides of [
+      { imageAssociationStatus: 'GUESS' }, { imageAssociationStatus: null },
+      { imageAssociationStatus: 'AMBIGUOUS', isMentioned: false },
+      { imageAssociationStatus: 'AMBIGUOUS', conversationType: 'DIRECT' },
+    ]) assert.equal(normalizeRawHookMessage(raw(overrides as Partial<RawHookMessage>)).status, 'INVALID')
+    assert.equal(request().metadata.imageAssociationStatus, undefined)
   })
   await test('provider control repair retains same image', async () => {
     mockProvider(['<tool_call><invoke>secret</invoke></tool_call>', '图中是一只猫。']); await reply(image)

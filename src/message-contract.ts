@@ -50,8 +50,12 @@ export type PublicDisplayNameSource = 'ROOM_DATA' | 'LOCAL_BINDING' | 'LEGACY_RU
 /** The only roles the trusted runtime can decide. */
 export type RequesterRole = 'OWNER' | 'MEMBER'
 
+export type ImageAssociationStatus = 'AMBIGUOUS' | 'UNAVAILABLE' | 'UNSUPPORTED_REFERENCE'
+
 /** Raw fields emitted by the current WeixinHook message event. */
 export interface RawHookMessage {
+  /** Trusted Runtime selection outcome, separate from untrusted chat text. */
+  imageAssociationStatus?: ImageAssociationStatus
   msgId: string | number
   type: number
   timestamp: number
@@ -102,6 +106,7 @@ export interface RawHookMessage {
 }
 
 export interface InboundMessage {
+  imageAssociationStatus?: ImageAssociationStatus
   messageId: string
   conversationType: ConversationType
   conversationId: string
@@ -319,6 +324,11 @@ function resolveIdentity(
 }
 
 export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResult {
+  if (raw.imageAssociationStatus !== undefined &&
+      (!['AMBIGUOUS', 'UNAVAILABLE', 'UNSUPPORTED_REFERENCE'].includes(raw.imageAssociationStatus) ||
+       raw.conversationType !== 'GROUP' || raw.isMentioned !== true)) {
+    return { status: 'INVALID', reason: 'INVALID_IMAGE_ASSOCIATION_STATUS', rawMessageType: raw.type }
+  }
   if (raw.type !== SUPPORTED_TEXT_MESSAGE_TYPE && raw.type !== SUPPORTED_QUOTED_TEXT_MESSAGE_TYPE) {
     return {
       status: 'UNSUPPORTED',
@@ -358,6 +368,7 @@ export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResul
   return {
     status: 'VALID',
     message: {
+      ...(raw.imageAssociationStatus === undefined ? {} : { imageAssociationStatus: raw.imageAssociationStatus }),
       messageId,
       conversationType,
       conversationId,
