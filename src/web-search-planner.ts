@@ -65,7 +65,7 @@ export interface WebSearchPlannerResult {
 }
 
 export interface StructuredCompletion {
-  (systemPrompt: string, userContent: string, deadline?: RequestDeadline, msgIdToken?: string, phase?: ProviderPhase): Promise<string>
+  (systemPrompt: string, userContent: string, deadline?: RequestDeadline, msgIdToken?: string, phase?: ProviderPhase, signal?: AbortSignal): Promise<string>
 }
 
 export interface WebSearchPlannerLike {

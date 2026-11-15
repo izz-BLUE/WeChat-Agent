@@ -132,6 +132,7 @@ import {
 } from './owner-private-dispatch-planner.js'
 import { isGroupConversationId, isVerifiedOwnerDirect, SUPPORTED_TEXT_MESSAGE_TYPE } from './message-contract.js'
 import { isRequestDeadlineExceeded, RequestDeadline, withRequestDeadline } from './request-deadline.js'
+import { ImageIntentPlanner, type ImageIntentRequest, type ImageIntentDecision } from './image-intent-planner.js'
 import { identityToken } from './identity-observer.js'
 import type { AgentImageInput } from './agent-image-input.js'
 import { createTrustedAssistantRuntimeFacts } from './assistant-identity.js'
@@ -921,6 +922,13 @@ export class ProductionChatAgent implements AgentExecutor {
     return result
   }
 
+  /** Read-only preflight: never enters the formal execution or delivery lifecycle. */
+  public async planImageIntent(request: ImageIntentRequest, signal: AbortSignal): Promise<ImageIntentDecision> {
+    const planner = new ImageIntentPlanner((system, user, deadline, token, phase, providerSignal) =>
+      this.chatService.completeStructured(system, user, deadline, token, phase, providerSignal))
+    return planner.plan(request, this.ambient.recentEvents(request.message.conversationId!).map((line) => line.text), signal)
+  }
+
   public async complete(request: AgentRequest): Promise<string> {
     const currentRequestMedia = request.media
     if (currentRequestMedia !== undefined) {
@@ -932,7 +940,9 @@ export class ProductionChatAgent implements AgentExecutor {
       const { media: _media, ...textRequest } = request
       request = textRequest
     }
-    const deadline = this.requestDeadlineFactory(this.requestDeadlineMs)
+    const budget = Math.min(this.requestDeadlineMs, request.requestDeadlineAtMs === undefined ? this.requestDeadlineMs : request.requestDeadlineAtMs - Date.now())
+    if (budget <= 0) throw new Error('REQUEST_DEADLINE_EXPIRED')
+    const deadline = this.requestDeadlineFactory(budget)
     const msgIdToken = this.persistentLog?.shortIdFor(request.messageId) ?? identityToken(request.messageId).slice(0, 6)
     const deadlineDiagnostics: RequestDeadlineDiagnostics = {}
     let result: 'COMPLETED' | 'DEADLINE_FALLBACK' | 'FAILURE_FALLBACK' | 'FAILED' = 'COMPLETED'
@@ -1007,7 +1017,7 @@ export class ProductionChatAgent implements AgentExecutor {
         this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
         'AGENT_REQUEST_DEADLINE',
         {
-          budgetMs: this.requestDeadlineMs,
+          budgetMs: deadline.budgetMs,
           elapsedMs,
           ownerDispatchLatencyMs: deadline.phaseLatencyMs('OWNER_DISPATCH_PLANNER'),
           plannerLatencyMs: deadline.phaseLatencyMs('WEB_SEARCH_PLANNER'),
@@ -1272,6 +1282,7 @@ export class ProductionChatAgent implements AgentExecutor {
         case 'AMBIGUOUS': return '你指的是哪张图片？请明确一下，或重发要看的图片再问我。'
         case 'UNAVAILABLE': return '我这边没有可用的图片，暂时无法确定你指的是哪张。请重发图片后再问我。'
         case 'UNSUPPORTED_REFERENCE': return '我目前无法读取这条图片引用，请重发要看的图片后再问我。'
+        case 'INTENT_UNCERTAIN': return '我还不能确定你是否想让我看刚才的图片。请明确一下要看的图片和问题。'
       }
     }
 
@@ -2941,6 +2952,7 @@ export async function runProductionReceiver(options: ProductionReceiverOptions):
   const transport = new ProductionAgentTransportServer({
     pipeName: options.pipeName,
     agent,
+    imageIntentHandler: agent instanceof ProductionChatAgent ? (request, signal) => agent.planImageIntent(request, signal) : undefined,
     ownerChatHandler: agent.ownerChatHandler,
     summaryPath: options.summaryPath,
     maxMessages: options.maxMessages,

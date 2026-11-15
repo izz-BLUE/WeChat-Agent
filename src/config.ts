@@ -76,6 +76,8 @@ export const config = {
   openAiApiKey: process.env.OPENAI_API_KEY ?? '',
   openAiModel: process.env.OPENAI_MODEL ?? '',
   imageAdmissionEnabled: (process.env.WECHAT_IMAGE_ADMISSION_ENABLED ?? '0').trim() === '1',
+  imageSemanticAdmissionEnabled: (process.env.WECHAT_IMAGE_SEMANTIC_ADMISSION_ENABLED ?? '0').trim() === '1',
+  imageIntentTimeoutMs: Math.min(10_000, strictPositiveInteger('WECHAT_IMAGE_INTENT_TIMEOUT_MS', 5_000)),
   openAiImageModel: process.env.OPENAI_IMAGE_MODEL?.trim() ?? '',
   contextMessageLimit: positiveInteger('CONTEXT_MESSAGE_LIMIT', 50),
   maxContextMessages: positiveInteger('MAX_CONTEXT_MESSAGES', 100),

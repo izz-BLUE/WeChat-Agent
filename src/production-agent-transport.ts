@@ -1,4 +1,8 @@
 import { createServer, type Server, type Socket } from 'node:net'
+import { config } from './config.js'
+import { RequestDeadline, withRequestDeadline } from './request-deadline.js'
+import { IMAGE_INTENT_REQUEST, IMAGE_INTENT_DECISION, parseImageIntentRequest, parseImageIntentDecision,
+  type ImageIntentHandler, type ImageIntentRequest, type ImageIntentResponse } from './image-intent-planner.js'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import {
@@ -43,6 +47,7 @@ import {
 export interface ProductionAgentTransportOptions {
   pipeName: string
   agent: AgentExecutor
+  imageIntentHandler?: ImageIntentHandler
   ownerChatHandler?: NonNullable<AgentExecutor['ownerChatHandler']>
   summaryPath?: string
   maxMessages?: number
@@ -73,6 +78,7 @@ export interface ProductionTransportSummaryEntry {
  * not know the kind rejects it instead of treating group chatter as requested.
  */
 type InboundEnvelope =
+  | ImageIntentRequest
   | ParsedOwnerChatEnvelope
   | { kind: 'INBOUND_MESSAGE'; message: RawHookMessage }
   | { kind: typeof MEDIA_INBOUND_KIND; message: RawHookMessage; media: unknown }
@@ -81,6 +87,7 @@ type InboundEnvelope =
   | { kind: typeof OUTBOUND_DELIVERY_ACK_KIND; payload: OutboundDeliveryAck }
 
 type AgentResponse =
+  | ImageIntentResponse
   | { kind: 'NO_REPLY'; reason?: string }
   | { kind: 'ERROR'; code: string; message?: string }
   | { kind: 'CONTEXT_ACCEPTED' }
@@ -302,6 +309,30 @@ export class ProductionAgentTransportServer {
         { result: 'INVALID_INBOUND', phase: 'parse', errorCode: 'INVALID_INBOUND' },
         message,
       )
+      return
+    }
+
+    if (envelope.kind === IMAGE_INTENT_REQUEST) {
+      if (!config.imageSemanticAdmissionEnabled || !config.imageAdmissionEnabled || !config.openAiImageModel || !this.options.imageIntentHandler) {
+        await this.writeResponse(socket, { kind: 'ERROR', code: 'IMAGE_INTENT_UNSUPPORTED' }, 'NONE')
+        return
+      }
+      const controller = new AbortController()
+      const cancel = () => controller.abort()
+      socket.once('close', cancel)
+      try {
+        const budget = Math.min(config.imageIntentTimeoutMs, envelope.deadlineAtMs - Date.now())
+        if (socket.destroyed || budget <= 0) throw new Error('IMAGE_INTENT_EXPIRED')
+        const deadline = new RequestDeadline(budget)
+        const decision = parseImageIntentDecision(await withRequestDeadline(deadline, () => this.options.imageIntentHandler!(envelope, controller.signal), controller.signal))
+        if (!controller.signal.aborted) await this.writeResponse(socket, { kind: IMAGE_INTENT_DECISION,
+          requestId: envelope.requestId, snapshotToken: envelope.snapshotToken, ...decision }, 'NONE')
+      } catch {
+        if (!controller.signal.aborted) await this.writeResponse(socket, { kind: 'ERROR', code: 'IMAGE_INTENT_FAILED' }, 'NONE')
+      } finally {
+        controller.abort()
+        socket.removeListener('close', cancel)
+      }
       return
     }
 
@@ -649,6 +680,7 @@ function parseInboundEnvelope(value: unknown): InboundEnvelope {
     throw new Error('Inbound kind is invalid')
   }
   const kind = value.kind
+  if (kind === IMAGE_INTENT_REQUEST) return parseImageIntentRequest(value)
   if (kind !== MEDIA_INBOUND_KIND && ('media' in value || (isRecord(value.message) && 'media' in value.message))) {
     throw new Error('Media requires its own envelope')
   }

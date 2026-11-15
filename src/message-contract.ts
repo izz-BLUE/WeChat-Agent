@@ -61,10 +61,11 @@ export type PublicDisplayNameSource = 'ROOM_DATA' | 'LOCAL_BINDING' | 'LEGACY_RU
 /** The only roles the trusted runtime can decide. */
 export type RequesterRole = 'OWNER' | 'MEMBER'
 
-export type ImageAssociationStatus = 'AMBIGUOUS' | 'UNAVAILABLE' | 'UNSUPPORTED_REFERENCE'
+export type ImageAssociationStatus = 'AMBIGUOUS' | 'UNAVAILABLE' | 'UNSUPPORTED_REFERENCE' | 'INTENT_UNCERTAIN'
 
 /** Raw fields emitted by the current WeixinHook message event. */
 export interface RawHookMessage {
+  requestDeadlineAtMs?: number
   /** Trusted Runtime selection outcome, separate from untrusted chat text. */
   imageAssociationStatus?: ImageAssociationStatus
   msgId: string | number
@@ -132,6 +133,7 @@ export interface RawHookMessage {
 }
 
 export interface InboundMessage {
+  requestDeadlineAtMs?: number
   imageAssociationStatus?: ImageAssociationStatus
   messageId: string
   conversationType: ConversationType
@@ -391,8 +393,12 @@ export function resolveExplicitAddress(
 }
 
 export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResult {
+  if (raw.requestDeadlineAtMs !== undefined && (!Number.isSafeInteger(raw.requestDeadlineAtMs) || raw.requestDeadlineAtMs <= 0 ||
+      raw.type !== 1 || raw.conversationType !== 'GROUP' || !resolveExplicitAddress(raw).explicitlyAddressed)) {
+    return { status: 'INVALID', reason: 'INVALID_REQUEST_DEADLINE', rawMessageType: raw.type }
+  }
   if (raw.imageAssociationStatus !== undefined &&
-      (!['AMBIGUOUS', 'UNAVAILABLE', 'UNSUPPORTED_REFERENCE'].includes(raw.imageAssociationStatus) ||
+      (!['AMBIGUOUS', 'UNAVAILABLE', 'UNSUPPORTED_REFERENCE', 'INTENT_UNCERTAIN'].includes(raw.imageAssociationStatus) ||
        raw.conversationType !== 'GROUP' || !resolveExplicitAddress(raw).explicitlyAddressed)) {
     return { status: 'INVALID', reason: 'INVALID_IMAGE_ASSOCIATION_STATUS', rawMessageType: raw.type }
   }
@@ -444,6 +450,7 @@ export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResul
     status: 'VALID',
     message: {
       ...(raw.imageAssociationStatus === undefined ? {} : { imageAssociationStatus: raw.imageAssociationStatus }),
+      ...(raw.requestDeadlineAtMs === undefined ? {} : { requestDeadlineAtMs: raw.requestDeadlineAtMs }),
       messageId,
       conversationType,
       conversationId,

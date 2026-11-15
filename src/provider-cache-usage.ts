@@ -1,6 +1,7 @@
 export type ProviderPhase =
   | 'FINAL_ANSWER'
   | 'WEB_SEARCH_PLANNER'
+  | 'IMAGE_INTENT_PLANNER'
   | 'MEMORY_EXTRACTOR'
   | 'MEMORY_MUTATION'
   | 'TOPIC_CAPSULE'

@@ -75,11 +75,18 @@ export function isRequestDeadlineExceeded(error: unknown): error is RequestDeadl
 export async function withRequestDeadline<T>(
   deadline: RequestDeadline,
   operation: (signal: AbortSignal) => Promise<T>,
+  parentSignal?: AbortSignal,
 ): Promise<T> {
   deadline.throwIfExpired()
+  if (parentSignal?.aborted) throw new Error('REQUEST_CANCELLED')
   const controller = new AbortController()
   const remainingMs = Math.max(1, deadline.remainingMs())
   let timer: ReturnType<typeof setTimeout> | undefined
+  let cancel: (() => void) | undefined
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    cancel = () => { controller.abort(); reject(new Error('REQUEST_CANCELLED')) }
+    parentSignal?.addEventListener('abort', cancel, { once: true })
+  })
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       controller.abort()
@@ -88,7 +95,7 @@ export async function withRequestDeadline<T>(
   })
 
   try {
-    const result = await Promise.race([operation(controller.signal), timeout])
+    const result = await Promise.race([operation(controller.signal), timeout, cancelled])
     deadline.throwIfExpired()
     return result
   } catch (error) {
@@ -97,6 +104,7 @@ export async function withRequestDeadline<T>(
     }
     throw error
   } finally {
+    if (cancel) parentSignal?.removeEventListener('abort', cancel)
     if (timer !== undefined) {
       clearTimeout(timer)
     }

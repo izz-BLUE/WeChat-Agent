@@ -29,6 +29,7 @@ import { config } from './config.js'
 export type MentionState = 'MENTIONED' | 'NOT_MENTIONED' | 'UNKNOWN'
 
 export interface AgentRequest {
+  requestDeadlineAtMs?: number
   media?: AgentImageInput
   conversationKey: string
   messageId: string
@@ -253,6 +254,7 @@ export function toMentionState(message: Pick<InboundMessage, 'isMentioned'>): Me
 
 export function toAgentRequest(message: InboundMessage): AgentRequest {
   return {
+    ...(message.requestDeadlineAtMs === undefined ? {} : { requestDeadlineAtMs: message.requestDeadlineAtMs }),
     conversationKey: conversationKey(message),
     messageId: message.messageId,
     conversationType: message.conversationType,

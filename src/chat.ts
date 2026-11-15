@@ -2194,6 +2194,7 @@ export class ChatService {
     deadline?: RequestDeadline,
     msgIdToken = 'NONE',
     phase: ProviderPhase = 'STRUCTURED_PROVIDER',
+    signal?: AbortSignal,
   ): Promise<string> {
     const startedAt = Date.now()
     deadline?.mark(phase)
@@ -2223,8 +2224,8 @@ export class ChatService {
 
     try {
       const data = deadline === undefined
-        ? await execute()
-        : await withRequestDeadline(deadline, (signal) => execute(signal))
+        ? await execute(signal)
+        : await withRequestDeadline(deadline, (deadlineSignal) => execute(deadlineSignal), signal)
       emitProviderCacheUsage(data, this.model, phase, systemPrompt, userContent, msgIdToken, this.structuredSink)
       const finalAnswer = extractFinalAnswer(data.choices?.[0]?.message)
       if (finalAnswer.providerControlMarkup) {
