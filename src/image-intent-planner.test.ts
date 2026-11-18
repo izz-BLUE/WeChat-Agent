@@ -46,6 +46,21 @@ try {
       assert.equal(calls, 1)
     })
   }
+  await test('consumed controller then staged cup: original followup accepted with mocked self intent', async () => {
+    const text = '我发的这张你看不到吗'
+    const input = request(text)
+    input.summary = { observationCount: 2, availableCount: 1, currentRequesterCount: 2, otherMemberCount: 0, uncertain: false }
+    let calls = 0
+    const planner = new ImageIntentPlanner(async (_system, user) => {
+      calls++
+      assert.equal(JSON.parse(user).currentRequest, text)
+      assert.deepEqual(JSON.parse(user).summary, input.summary)
+      return '{"action":"REQUEST_IMAGE","selector":"CURRENT_REQUESTER"}'
+    })
+    assert.deepEqual(await planner.plan(parseImageIntentRequest(input as unknown as Record<string, unknown>), [], signal),
+      { action: 'REQUEST_IMAGE', selector: 'CURRENT_REQUESTER' })
+    assert.equal(calls, 1) // Protocol coverage only; the real model is not called.
+  })
   for (const text of ['你好', '今天天气不错', '图片缓存有效期是多少', '如何配置图片模型', '帮我生成一张图片']) {
     await test(`negative fixture remains NONE: ${text}`, async () => {
       const planner = new ImageIntentPlanner(async (_system, user) => {

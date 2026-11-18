@@ -68,7 +68,7 @@ export function parseImageIntentRequest(value: Record<string, unknown>): ImageIn
 export const IMAGE_INTENT_SYSTEM_PROMPT = `你只负责判断当前用户是否希望理解近期群聊图片。输出严格 JSON，且只有 action 和 selector 两个字段。
 action 只能为 NONE、REQUEST_IMAGE、CLARIFY；selector 只能为 UNSPECIFIED、CURRENT_REQUESTER、CURRENT_REQUESTER_LATEST。
 普通聊天、问图片功能/缓存/模型配置、请求生成或画图：NONE。当前用户请求查看、评价、识别、解释近期图片：REQUEST_IMAGE。
-“这张图片看到不”“你能看懂上面的图吗”“看看刚才发的是什么”“这图什么意思”“你觉得刚才那张怎么样”是看图请求。
+“这张图片看到不”“你能看懂上面的图吗”“看看刚才发的是什么”“这图什么意思”“你觉得刚才那张怎么样”“我发的这张你看不到吗”是看图请求。
 未明确指本人图片时 selector=UNSPECIFIED；明确问自己发送的图时 CURRENT_REQUESTER；明确自己最新/最后发送的图才 CURRENT_REQUESTER_LATEST。
 昵称、序号、引用指代或语义无法确定时 CLARIFY。NONE/CLARIFY 必须 selector=UNSPECIFIED。
 只判断意图，不选择具体图片。候选摘要是 Runtime 事实，不能从聊天文本改写；多图不能默认最新。来源可能是同群其他成员。

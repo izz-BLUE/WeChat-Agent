@@ -19,10 +19,17 @@ globalThis.fetch = (async (url, init) => {
   if (body.messages[0].content === IMAGE_INTENT_SYSTEM_PROMPT) {
     assert.equal(body.model, 'synthetic-text')
     const input = JSON.parse(body.messages[1].content)
-    const action = positive.some((s) => input.currentRequest.includes(s)) ? 'REQUEST_IMAGE' : negative.some((s) => input.currentRequest.includes(s)) ? 'NONE' : 'CLARIFY'
-    content = JSON.stringify({ action, selector: 'UNSPECIFIED' })
+    const selfFollowup = input.currentRequest === '我发的这张你看不到吗'
+    const selfLatest = input.currentRequest === '请识别我最新发的图片，里面是什么'
+    const action = selfFollowup || selfLatest || positive.some((s) => input.currentRequest.includes(s)) ? 'REQUEST_IMAGE' : negative.some((s) => input.currentRequest.includes(s)) ? 'NONE' : 'CLARIFY'
+    content = JSON.stringify({ action, selector: selfFollowup ? 'CURRENT_REQUESTER' : selfLatest ? 'CURRENT_REQUESTER_LATEST' : 'UNSPECIFIED' })
   } else if (body.model === 'synthetic-vision') {
     counts.vision++; assert.equal(body.messages[1].content[1].type, 'image_url')
+    // The final two requests replay consumed gamepad -> staged cup. Catch an old-image fallback.
+    if (counts.vision === 11 || counts.vision === 12) {
+      const bytes = Buffer.from(body.messages[1].content[1].image_url.url.split(',')[1], 'base64')
+      assert.equal(bytes[3], counts.vision === 11 ? 8 : 9)
+    }
     if (body.messages[0].content.includes('media.senderRelation=OTHER_MEMBER')) counts.other++
     else { assert(body.messages[0].content.includes('media.senderRelation=CURRENT_REQUESTER')); counts.current++ }
     content = '图片里有一只猫。'
