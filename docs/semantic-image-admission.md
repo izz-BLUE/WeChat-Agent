@@ -1,6 +1,6 @@
 # 群图片语义预判（方案 C）
 
-本功能默认关闭。Agent 基线 `598386a14196907d4c62915ea9c7893bafd746c8`；Runtime 基线 `a2dfa2cc35e9eeec74aff6a356bdad3ca5bfe080`。此文随双端开发分支交付；没有合并、部署或修改生产配置。
+本功能默认关闭。语义主路径正式化基线：Agent `97937eb9fa6fea44778dace2797ce30947e762e1`，Runtime `fa3108e2d7edcec89bf122b47fa04866b2d8ecce`。此文随双端开发分支交付；没有合并、部署或修改生产配置。
 
 ## 运行边界
 
@@ -9,7 +9,7 @@ LLM 只判断本轮用户是否希望理解近期群图片。Runtime 保留群�
 ```text
 Runtime 既有 Type1 身份/寻址 admission
   → 同群非消费观察摘要（含不可用/已消费/覆盖的观察；容量溢出不确定性保守保留）
-  → 没有相关窗口：原有文本/图片关联路径
+  → 没有本群有效观察窗口：普通文本，不调用 Planner 或图片正则
   → 有窗口：IMAGE_INTENT_REQUEST → IMAGE_INTENT_DECISION，第一轮交换结束
       NONE：普通正式文本请求，不再回到图片正则
       REQUEST_IMAGE：Runtime 重验原快照、候选、来源证明、TTL → 现有媒体请求或失败状态
@@ -17,7 +17,7 @@ Runtime 既有 Type1 身份/寻址 admission
   → 正式 complete 最多一次 → 原有 Pending / Outbound / SENT或FAILED ACK
 ```
 
-语义分支准入不调用 `IsImageRequest()`。该谓词保留在关闭开关的兼容路径。默认不从多图中选择最新；本人唯一/本人最新仍须有 Runtime 能验证的既有 canonical 自指表达。模型 selector 是受限提示，不是身份或图片访问凭证。
+语义模式不调用 `IsImageRequest()`；该谓词只在图片能力开启、语义开关关闭时使用。有效窗口要求本群至少一条未过期观察，不要求已有可用图片；全局容量溢出可阻止关联，但不能单独开启预判。默认不从多图中选择最新；本人唯一/本人最新仍须有 Runtime 能验证的既有 canonical 自指表达。模型 selector 是受限提示，不是身份或图片访问凭证。
 
 ## 配置
 
@@ -33,6 +33,8 @@ Runtime 既有 Type1 身份/寻址 admission
 Runtime 的实际预判子预算还取 `min(IntentTimeoutMs, max(1, TotalBudgetMs/5))`，为正式执行保留预算。Agent 继续将预判限制在自己的配置上限内。配置较小总预算时不保证完整模型回答；预算耗尽会明确终止。
 
 两端升级且完成协议检查后，才由用户人工启用。此改动不写 `.env`、启动脚本或生产 artifact。开关关闭时走原有关联路径；Owner Chat、DIRECT、引用与 passive 消息不进入新预判。
+
+人工启用时，前台 Agent 在工作目录的 `.env` 设置 `WECHAT_IMAGE_SEMANTIC_ADMISSION_ENABLED=1`（已继承的同名环境变量优先）；Hook 启动器在 `.local\image-production.json` 的 `HookEnvironment` 中设置同名键为字符串 `"1"`。若使用从该文件注入 Agent 环境的组合启动器，在 `AgentEnvironment` 中也设置同名键为 `"1"`。两端保留 `WECHAT_IMAGE_ADMISSION_ENABLED=1`，Agent 保留有效的 `OPENAI_IMAGE_MODEL`；超时无需改动，未设置时为 `5000` 毫秒。
 
 ## 最终 Pipe 合同
 
@@ -133,7 +135,7 @@ $testHost='.\WeixinHookCs\src\WeixinHook.Bridge.TestHost\bin\Debug\net8.0-window
 & $testHost --semantic-image-agent-e2e '<Agent独立worktree的绝对路径>\dist\semantic-image-pipe.test-fixture.js'
 ```
 
-跨端测试只启动随机 `synthetic-semantic-e2e-*` 的 Node 测试进程，使用本地 fetch mock，自动正常退出，不启动生产接收器、微信或 Hook UI。其15条正式请求应对应15次模拟发送、15次成功 SENT；10次视觉调用（本人1、他人9）、5次普通文本调用；负例后的看图能继续使用原图。
+跨端测试只启动随机 `synthetic-semantic-e2e-*` 的 Node 测试进程，使用本地 fetch mock，自动正常退出，不启动生产接收器、微信或 Hook UI。23 条正式请求对应 22 次预判和 23 次模拟发送/SENT ACK；16 次视觉调用（本人 3、他人 13）、6 次普通文本调用和一次固定澄清。另以不同合成字节验证已消费手柄后选中新杯子；无窗口的「这是啥」不预判，仅凭昵称的指代澄清且不消费。计数验证的是控制流，不是模型语义效果。
 
 Runtime 专项还覆盖：五个漏判表达的原生/手写寻址；五个普通聊天/配置/生图负例；无观察和跨群；自指与多图；原始299999/300000ms边界；预判时过期/新图/已消费/解析完成；过期后只剩另一张图也不换选；错误 ID/token/kind/selector/额外字段/旧协议；预判与正式超时；实际 Bridge 排队跨 TTL/总deadline；一次正式执行/出站/ACK。
 
@@ -141,6 +143,6 @@ Runtime 专项还覆盖：五个漏判表达的原生/手写寻址；五个普�
 
 开发提交通过离线验证后，仍须人工审查/集成两个提交、构建新的独立 candidate 并执行现有 artifact 校验。禁止覆盖 `E:\wxhook-artifacts\production-a2dfa2c-20261115` 或回滚版本。先保持本功能关闭核对原行为，再由用户人工配对启用两端开关及现有图片能力/视觉配置。
 
-真实 Provider 的 JSON遵循率、自然语言正负例质量、耗时和费用，以及真实微信图片内容/来源/发送闭环均尚待人工验收。五个正例与普通聊天负例、多图、过期、跨群必须实际检查；不能用 mock 数字替代。新机制消除了 Runtime 意图关键词入口，但 LLM 仍可能误判，应保守澄清。
+真实 Provider 的 JSON 遵循率、自然语言正负例质量、耗时和费用，以及真实微信图片内容/来源/发送闭环均尚待人工验收。应使用本次自然表达用例和独立聊天负例，并检查多图、过期、跨群；不能用 mock 数字替代。语义模式不依赖 Runtime 意图关键词入口，但 LLM 仍可能误判。
 
 任何微信/Hook UI/Agent 生产生命周期、环境继承、Inject 或真实微信发送均由用户操作。进入该阶段前应输出 MANUAL_RUNTIME_ACTION_REQUIRED 及最小人工步骤/恢复证据；本开发任务到离线代码与提交为止。

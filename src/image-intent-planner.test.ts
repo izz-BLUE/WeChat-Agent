@@ -118,6 +118,7 @@ try {
     for (const input of [ { ...request(), requestId: 'other' }, { ...request(), snapshotToken: 'path' },
       { ...request(), summary: { ...request().summary, senderId: 'forged' } },
       { ...request(), summary: { ...request().summary, availableCount: 2 } },
+      { ...request(), summary: { observationCount: 0, availableCount: 0, currentRequesterCount: 0, otherMemberCount: 0, uncertain: true } },
       { ...request(), message: { ...message(), requesterSource: 'TEST' } },
       { ...request(), message: { ...message(), explicitlyAddressed: false, isMentioned: false } } ]) {
       assert.throws(() => parseImageIntentRequest(input as unknown as Record<string, unknown>))

@@ -9,8 +9,9 @@ import { IMAGE_INTENT_SYSTEM_PROMPT } from './image-intent-planner.js'
 const pipeName = process.argv[2] ?? ''
 assert(/^synthetic-semantic-e2e-[a-f0-9]{32}$/u.test(pipeName), 'fixture requires a random synthetic pipe')
 config.imageSemanticAdmissionEnabled = true; config.imageAdmissionEnabled = true; config.openAiImageModel = 'synthetic-vision'
-const positive = ['这张图片看到不', '你能看懂上面的图吗', '看看刚才发的是什么', '这图什么意思', '你觉得刚才那张怎么样']
-const negative = ['你好', '今天天气不错', '图片缓存有效期是多少', '如何配置图片模型', '帮我生成一张图片']
+const positive = ['这张图片看到不', '你能看懂上面的图吗', '看看刚才发的是什么', '这图什么意思', '你觉得刚才那张怎么样',
+  '这是啥', '你看看这个', '刚发的那个怎么样', '这个东西能买吗']
+const negative = ['你好', '今天天气怎么样', '图片缓存有效期是多少', '如何配置图片模型', '帮我生成一张图片']
 const counts = { preflight: 0, formal: 0, vision: 0, text: 0, sent: 0, current: 0, other: 0 }
 globalThis.fetch = (async (url, init) => {
   assert.equal(url, 'https://synthetic.invalid/chat/completions')
@@ -21,14 +22,17 @@ globalThis.fetch = (async (url, init) => {
     const input = JSON.parse(body.messages[1].content)
     const selfFollowup = input.currentRequest === '我发的这张你看不到吗'
     const selfLatest = input.currentRequest === '请识别我最新发的图片，里面是什么'
-    const action = selfFollowup || selfLatest || positive.some((s) => input.currentRequest.includes(s)) ? 'REQUEST_IMAGE' : negative.some((s) => input.currentRequest.includes(s)) ? 'NONE' : 'CLARIFY'
+    const text = input.currentRequest
+    assert(selfFollowup || selfLatest || positive.includes(text) || negative.includes(text) || text === '辞老师刚发的是什么')
+    const action = selfFollowup || selfLatest || positive.includes(text) ? 'REQUEST_IMAGE' : negative.includes(text) ? 'NONE' : 'CLARIFY'
     content = JSON.stringify({ action, selector: selfFollowup ? 'CURRENT_REQUESTER' : selfLatest ? 'CURRENT_REQUESTER_LATEST' : 'UNSPECIFIED' })
   } else if (body.model === 'synthetic-vision') {
     counts.vision++; assert.equal(body.messages[1].content[1].type, 'image_url')
     // The final two requests replay consumed gamepad -> staged cup. Catch an old-image fallback.
-    if (counts.vision === 11 || counts.vision === 12) {
+    const followupIndex = counts.vision - positive.length - negative.length
+    if (followupIndex > 0) {
       const bytes = Buffer.from(body.messages[1].content[1].image_url.url.split(',')[1], 'base64')
-      assert.equal(bytes[3], counts.vision === 11 ? 8 : 9)
+      assert.equal(bytes[3], 7 + followupIndex)
     }
     if (body.messages[0].content.includes('media.senderRelation=OTHER_MEMBER')) counts.other++
     else { assert(body.messages[0].content.includes('media.senderRelation=CURRENT_REQUESTER')); counts.current++ }
