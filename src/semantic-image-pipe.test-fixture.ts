@@ -4,7 +4,7 @@ import { config } from './config.js'
 import { ChatService } from './chat.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
-import { IMAGE_INTENT_SYSTEM_PROMPT } from './image-intent-planner.js'
+import { IMAGE_INTENT_SYSTEM_PROMPT, type ImageIntentDecision } from './image-intent-planner.js'
 
 const pipeName = process.argv[2] ?? ''
 assert(/^synthetic-semantic-e2e-[a-f0-9]{32}$/u.test(pipeName), 'fixture requires a random synthetic pipe')
@@ -12,6 +12,17 @@ config.imageSemanticAdmissionEnabled = true; config.imageAdmissionEnabled = true
 const positive = ['这张图片看到不', '你能看懂上面的图吗', '看看刚才发的是什么', '这图什么意思', '你觉得刚才那张怎么样',
   '这是啥', '你看看这个', '刚发的那个怎么样', '这个东西能买吗']
 const negative = ['你好', '今天天气怎么样', '图片缓存有效期是多少', '如何配置图片模型', '帮我生成一张图片']
+const followups: { text: string, selector: ImageIntentDecision['selector'], clarifyFirst?: boolean, repeatAfterConsumption?: boolean }[] = [
+  { text: '这个呢', selector: 'UNSPECIFIED', repeatAfterConsumption: true },
+  { text: '那这一幅也帮忙解读一下', selector: 'UNSPECIFIED' },
+  { text: '换这幅，接着说说', selector: 'UNSPECIFIED' },
+  { text: '我刚发的这张', selector: 'CURRENT_REQUESTER' },
+  { text: '我刚发送的这幅图也看看', selector: 'CURRENT_REQUESTER' },
+  { text: '我上传的这个也分析一下', selector: 'CURRENT_REQUESTER' },
+  { text: '我最新发的图片', selector: 'CURRENT_REQUESTER_LATEST' },
+  { text: '我刚发的这张', selector: 'CURRENT_REQUESTER_LATEST', clarifyFirst: true },
+  { text: '我刚发送的这幅图也看看', selector: 'CURRENT_REQUESTER_LATEST' },
+]
 const counts = { preflight: 0, formal: 0, vision: 0, text: 0, sent: 0, current: 0, other: 0 }
 let followupRun = 0
 globalThis.fetch = (async (url, init) => {
@@ -26,14 +37,19 @@ globalThis.fetch = (async (url, init) => {
     const text = input.currentRequest
     const followupStart = text === '分析下这张图片'
     if (followupStart) followupRun++
-    const implicitFollowup = text === '这个呢'
-    const clarificationReply = text === '我刚发的这张'
-    const asksForImage = selfFollowup || selfLatest || followupStart || implicitFollowup || clarificationReply || positive.includes(text)
+    const followup = followups[followupRun - 1]
+    const matchingFollowup = followup?.text === text
+    const needsClarification = followup?.clarifyFirst && text === '这个呢'
+    const repeat = followup?.repeatAfterConsumption && text === '我刚发的这张'
+    if (matchingFollowup || repeat) assert.deepEqual(input.summary, {
+      observationCount: 2, availableCount: repeat ? 0 : 1, currentRequesterCount: 2, otherMemberCount: 0, uncertain: false,
+    })
+    const asksForImage = selfFollowup || selfLatest || followupStart || matchingFollowup || repeat || positive.includes(text)
     const noImage = negative.includes(text)
-    assert(asksForImage || noImage || text === '辞老师刚发的是什么')
-    const needsClarification = implicitFollowup && followupRun === 2
-    const action = noImage ? 'NONE' : asksForImage && !needsClarification ? 'REQUEST_IMAGE' : 'CLARIFY'
-    const selector = selfFollowup ? 'CURRENT_REQUESTER' : selfLatest || clarificationReply ? 'CURRENT_REQUESTER_LATEST' : 'UNSPECIFIED'
+    assert(asksForImage || needsClarification || noImage || text === '辞老师刚发的是什么')
+    const action = noImage ? 'NONE' : asksForImage ? 'REQUEST_IMAGE' : 'CLARIFY'
+    const selector = matchingFollowup ? followup.selector
+      : selfFollowup ? 'CURRENT_REQUESTER' : selfLatest || repeat ? 'CURRENT_REQUESTER_LATEST' : 'UNSPECIFIED'
     content = JSON.stringify({ action, selector })
   } else if (body.model === 'synthetic-vision') {
     counts.vision++; assert.equal(body.messages[1].content[1].type, 'image_url')
@@ -41,7 +57,7 @@ globalThis.fetch = (async (url, init) => {
     const followupIndex = counts.vision - positive.length - negative.length
     if (followupIndex > 0) {
       const bytes = Buffer.from(body.messages[1].content[1].image_url.url.split(',')[1], 'base64')
-      assert.equal(bytes[3], 7 + followupIndex)
+      assert.deepEqual([...bytes], [255, 216, 255, 7 + followupIndex])
     }
     if (body.messages[0].content.includes('media.senderRelation=OTHER_MEMBER')) counts.other++
     else { assert(body.messages[0].content.includes('media.senderRelation=CURRENT_REQUESTER')); counts.current++ }
@@ -63,4 +79,5 @@ console.log('SYNTHETIC_SEMANTIC_READY')
 await new Promise<void>((resolve) => { process.stdin.once('data', () => resolve()); process.stdin.once('end', resolve) })
 process.stdin.destroy()
 await server.stop()
+assert.equal(followupRun, followups.length)
 console.log(`SYNTHETIC_E2E_SUMMARY=${JSON.stringify(counts)}`)

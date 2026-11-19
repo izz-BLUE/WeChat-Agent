@@ -17,7 +17,7 @@ Runtime 既有 Type1 身份/寻址 admission
   → 正式 complete 最多一次 → 原有 Pending / Outbound / SENT或FAILED ACK
 ```
 
-语义模式不调用 `IsImageRequest()`；该谓词只在图片能力开启、语义开关关闭时使用。有效窗口要求本群至少一条未过期观察，不要求已有可用图片；全局容量溢出可阻止关联，但不能单独开启预判。默认不从多图中选择最新；本人唯一/本人最新仍须有 Runtime 能验证的既有 canonical 自指表达。模型 selector 是受限提示，不是身份或图片访问凭证。
+`IsImageRequest()` 只用于图片能力开启、语义开关关闭的旧模式。语义模式要求本群至少一条未过期观察才会发起预判，即使图片暂时不可用。全局容量溢出可阻止关联。LLM 根据当前请求判定 selector，Runtime 用已验证的群、请求者、接收顺序、消费状态和来源证明选图。
 
 ## 配置
 
@@ -77,7 +77,7 @@ UTF-8 换行 JSON；仍由 Runtime 作为 client 发起两次顺序交换。
 
 `action` 只允许 `NONE | REQUEST_IMAGE | CLARIFY`。
 
-`selector` 只允许 `UNSPECIFIED | CURRENT_REQUESTER | CURRENT_REQUESTER_LATEST`；NONE/CLARIFY 必须为 UNSPECIFIED。CURRENT_REQUESTER/LATEST 不能绕过 Runtime 现有自指校验；未被证实的自指返回 INTENT_UNCERTAIN。
+`selector` 只允许 `UNSPECIFIED | CURRENT_REQUESTER | CURRENT_REQUESTER_LATEST`，NONE/CLARIFY 必须为 UNSPECIFIED。`UNSPECIFIED` 保留本群唯一候选与 ACK 续问规则，`CURRENT_REQUESTER` 要求已验证请求者范围内的候选唯一，`CURRENT_REQUESTER_LATEST` 要求该范围内可确认的最新接收已有可信媒体且尚未消费。三种 selector 均受 Runtime 的群、身份、TTL、snapshot 和来源校验约束。
 
 模型只输出 `action`、`selector` 两个字段的 JSON。应用代码校验闭集，并回显 requestId、snapshotToken。身份、权限、任意 imageId/路径、额外字段或未知枚举均不接受。这里使用现有 `completeStructured()` 的文本请求和严格应用层 JSON 解析，没有更换 Provider/API 协议，也不声称启用了远端原生 JSON Schema 能力。
 
