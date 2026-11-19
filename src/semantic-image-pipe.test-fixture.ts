@@ -13,6 +13,7 @@ const positive = ['这张图片看到不', '你能看懂上面的图吗', '看�
   '这是啥', '你看看这个', '刚发的那个怎么样', '这个东西能买吗']
 const negative = ['你好', '今天天气怎么样', '图片缓存有效期是多少', '如何配置图片模型', '帮我生成一张图片']
 const counts = { preflight: 0, formal: 0, vision: 0, text: 0, sent: 0, current: 0, other: 0 }
+let followupRun = 0
 globalThis.fetch = (async (url, init) => {
   assert.equal(url, 'https://synthetic.invalid/chat/completions')
   const body = JSON.parse(init?.body as string)
@@ -23,12 +24,20 @@ globalThis.fetch = (async (url, init) => {
     const selfFollowup = input.currentRequest === '我发的这张你看不到吗'
     const selfLatest = input.currentRequest === '请识别我最新发的图片，里面是什么'
     const text = input.currentRequest
-    assert(selfFollowup || selfLatest || positive.includes(text) || negative.includes(text) || text === '辞老师刚发的是什么')
-    const action = selfFollowup || selfLatest || positive.includes(text) ? 'REQUEST_IMAGE' : negative.includes(text) ? 'NONE' : 'CLARIFY'
-    content = JSON.stringify({ action, selector: selfFollowup ? 'CURRENT_REQUESTER' : selfLatest ? 'CURRENT_REQUESTER_LATEST' : 'UNSPECIFIED' })
+    const followupStart = text === '分析下这张图片'
+    if (followupStart) followupRun++
+    const implicitFollowup = text === '这个呢'
+    const clarificationReply = text === '我刚发的这张'
+    const asksForImage = selfFollowup || selfLatest || followupStart || implicitFollowup || clarificationReply || positive.includes(text)
+    const noImage = negative.includes(text)
+    assert(asksForImage || noImage || text === '辞老师刚发的是什么')
+    const needsClarification = implicitFollowup && followupRun === 2
+    const action = noImage ? 'NONE' : asksForImage && !needsClarification ? 'REQUEST_IMAGE' : 'CLARIFY'
+    const selector = selfFollowup ? 'CURRENT_REQUESTER' : selfLatest || clarificationReply ? 'CURRENT_REQUESTER_LATEST' : 'UNSPECIFIED'
+    content = JSON.stringify({ action, selector })
   } else if (body.model === 'synthetic-vision') {
     counts.vision++; assert.equal(body.messages[1].content[1].type, 'image_url')
-    // The final two requests replay consumed gamepad -> staged cup. Catch an old-image fallback.
+    // Check every successive image in the follow-up scenarios.
     const followupIndex = counts.vision - positive.length - negative.length
     if (followupIndex > 0) {
       const bytes = Buffer.from(body.messages[1].content[1].image_url.url.split(',')[1], 'base64')
