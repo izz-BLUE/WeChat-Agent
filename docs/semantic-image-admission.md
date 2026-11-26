@@ -1,6 +1,6 @@
 # 群图片语义预判（方案 C）
 
-本功能默认关闭。语义主路径正式化基线：Agent `97937eb9fa6fea44778dace2797ce30947e762e1`，Runtime `fa3108e2d7edcec89bf122b47fa04866b2d8ecce`。此文随双端开发分支交付；没有合并、部署或修改生产配置。
+本功能默认关闭。下方离线验证保留语义主路径开发阶段的基线，Agent `97937eb9fa6fea44778dace2797ce30947e762e1`，Runtime `fa3108e2d7edcec89bf122b47fa04866b2d8ecce`。当前生产配对和人工验证步骤见 [生产启动手册](production-startup-guide.md)。
 
 ## 运行边界
 
@@ -9,7 +9,9 @@ LLM 只判断本轮用户是否希望理解近期群图片。Runtime 保留群�
 ```text
 Runtime 既有 Type1 身份/寻址 admission
   → 同群非消费观察摘要（含不可用/已消费/覆盖的观察；容量溢出不确定性保守保留）
-  → 没有本群有效观察窗口：普通文本，不调用 Planner 或图片正则
+  → 本群当前请求者的最新观察仍在解析时，限时等待该次解析并重新取快照
+  → 无有效观察窗口及等待对象：直接走普通文本
+  → 等待超时：转入 INTENT_UNCERTAIN 澄清，不消费图片
   → 有窗口：IMAGE_INTENT_REQUEST → IMAGE_INTENT_DECISION，第一轮交换结束
       NONE：普通正式文本请求，不再回到图片正则
       REQUEST_IMAGE：Runtime 重验原快照、候选、来源证明、TTL → 现有媒体请求或失败状态
@@ -30,9 +32,9 @@ Runtime 既有 Type1 身份/寻址 admission
 | `WECHAT_IMAGE_INTENT_TIMEOUT_MS` | 两端 | 5000，上限10000，非法/非正值回默认 |
 | `AGENT_REQUEST_DEADLINE_MS` | Agent | 原有50000默认值；正式执行仍受其上限限制 |
 
-Runtime 的实际预判子预算还取 `min(IntentTimeoutMs, max(1, TotalBudgetMs/5))`，为正式执行保留预算。Agent 继续将预判限制在自己的配置上限内。配置较小总预算时不保证完整模型回答；预算耗尽会明确终止。
+Runtime 的预判子预算为 `min(IntentTimeoutMs, max(1, TotalBudgetMs/5))`，Agent 也应用自己的预判上限。若要先等待图片解析，等待上限取图片剩余 TTL、解析等待上限 `1500 ms` 和 `max(1, TotalBudgetMs/5)` 中的最小值。解析等待与后续交换共享总业务预算。
 
-两端升级且完成协议检查后，才由用户人工启用。此改动不写 `.env`、启动脚本或生产 artifact。开关关闭时走原有关联路径；Owner Chat、DIRECT、引用与 passive 消息不进入新预判。
+两端完成配对和协议检查后，由用户人工启用。语义开关关闭且图片能力开启时，走原有关联路径。Owner Chat、DIRECT、引用与 passive 消息不进入预判。
 
 人工启用时，前台 Agent 在工作目录的 `.env` 设置 `WECHAT_IMAGE_SEMANTIC_ADMISSION_ENABLED=1`（已继承的同名环境变量优先）；Hook 启动器在 `.local\image-production.json` 的 `HookEnvironment` 中设置同名键为字符串 `"1"`。若使用从该文件注入 Agent 环境的组合启动器，在 `AgentEnvironment` 中也设置同名键为 `"1"`。两端保留 `WECHAT_IMAGE_ADMISSION_ENABLED=1`，Agent 保留有效的 `OPENAI_IMAGE_MODEL`；超时无需改动，未设置时为 `5000` 毫秒。
 
@@ -104,9 +106,9 @@ Agent 的新控制分支位于普通入站 observer、Corpus、上下文写入�
 - 关联时在 cache lock 内比较当前元数据与原快照，再消费；期间有新图、过期、解析完成或别的请求先消费，均不能换成另一张图。未解析、已消费、覆盖/淘汰观察仍参与原有歧义判断。
 - 保留 Ingress 的最新 receive sequence/关联证明重验、群与 Signature 身份校验。cache/image gate 中不 await。
 - `_ioGate` 每轮只获取一次，第一轮返回前已释放；ACK/POLL 可正常排队穿插，不嵌套调用同一 gate。预判响应与原消息、快照 token、连接 generation 校验；控制响应不能成为 OutboundCommand。
-- 预判超时、响应类型/字段/绑定不符、旧端 ERROR：断开该 Pipe 会话，清除迟到控制响应的可能性；不消费，至多发起一次 INTENT_UNCERTAIN 正式请求。新 Agent 能给出固定反馈；旧 Agent 不认识新状态时仍 fail closed，不能视为兼容或成功预判。
+- 已进入 Pipe 交换的预判超时、无效响应或旧端 `ERROR` 会断开会话，避免迟到响应混入下一次正式交换。排队时超时或等待图片超时无需断开。还有业务预算时，Runtime 至多发起一次带 `INTENT_UNCERTAIN` 的正式文本请求，期间不消费图片。Agent 通过该状态给出固定澄清。
 - Runtime 总预算覆盖预判和正式交换中的排队、连接/写读等待。正式 Agent 使用 `min(本地上限, 总deadline-now)`，不会重新得到完整业务预算。预判根部子 deadline 也约束 Agent 的等待。
-- 总预算耗尽返回 `IMAGE_BUSINESS_DEADLINE`，停止且不再发起正式执行。语义媒体在 Pipe 队列中跨过 TTL 时返回 `IMAGE_EXPIRED_BEFORE_WRITE`，不发送过期图、不重试另一张图。原关闭开关的媒体路径不增加这项行为变化。
+- 总预算耗尽返回 `IMAGE_BUSINESS_DEADLINE`，停止当前流程，已派发的正式请求也不会重试。语义媒体在 Pipe 队列中跨过 TTL 时返回 `IMAGE_EXPIRED_BEFORE_WRITE`，不发送过期图或改发另一张图。
 - 单次消费时点仍为关联成功、正式发 Agent 之前。之后传输/Provider 失败不回滚、不复活缓存；owned bytes 按现有 lease/finally 清零。
 - 预判不登记 Pending，不新增 WAIT_IMAGE。只有最终正式文本拥有 outboundId；发送后仍用既有 SENT/FAILED ACK 提交或丢弃历史。没有提前提交 assistant 历史。
 
@@ -141,8 +143,8 @@ Runtime 专项还覆盖：五个漏判表达的原生/手写寻址；五个普�
 
 ## 人工集成与真实验收前提
 
-开发提交通过离线验证后，仍须人工审查/集成两个提交、构建新的独立 candidate 并执行现有 artifact 校验。禁止覆盖 `E:\wxhook-artifacts\production-a2dfa2c-20261115` 或回滚版本。先保持本功能关闭核对原行为，再由用户人工配对启用两端开关及现有图片能力/视觉配置。
+人工验收前，按 [生产启动手册](production-startup-guide.md) 核对发布清单、回滚入口和双端配置。启用语义预判时，两端均需开启图片能力和语义预判，Agent 需配置有效的视觉模型。
 
 真实 Provider 的 JSON 遵循率、自然语言正负例质量、耗时和费用，以及真实微信图片内容/来源/发送闭环均尚待人工验收。应使用本次自然表达用例和独立聊天负例，并检查多图、过期、跨群；不能用 mock 数字替代。语义模式不依赖 Runtime 意图关键词入口，但 LLM 仍可能误判。
 
-任何微信/Hook UI/Agent 生产生命周期、环境继承、Inject 或真实微信发送均由用户操作。进入该阶段前应输出 MANUAL_RUNTIME_ACTION_REQUIRED 及最小人工步骤/恢复证据；本开发任务到离线代码与提交为止。
+微信、Hook UI 及生产 Agent 的启停、环境继承、Inject 和真实微信发送由用户人工操作。涉及现场操作时遵循 [Runtime Ownership](../AGENTS.md)。

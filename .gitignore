@@ -20,3 +20,5 @@ coverage/
 interaction-corpus/
 **/.identity-salt
 **/v1/*/*.jsonl
+__pycache__/
+*.pyc

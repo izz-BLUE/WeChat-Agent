@@ -10,7 +10,7 @@
 \\.\pipe\<pipe-name>
 ```
 
-数据为单连接、按行分隔的 JSON。receiver 的启动参数是：
+Agent 作为 Named Pipe 服务端监听，Runtime 作为客户端连接。每条连接使用按行分隔的 UTF-8 JSON。receiver 的启动参数如下。
 
 ```text
 production-agent-receiver <pipeName> [real|fake] [summaryPath] [maxMessages] [invalidOutboundMessageId]
@@ -20,7 +20,7 @@ production-agent-receiver <pipeName> [real|fake] [summaryPath] [maxMessages] [in
 
 ## 入站 contract
 
-外部 runtime 必须提供消息类型、时间、正文及受信的身份/会话字段。GROUP 主动请求必须使用一致的 `senderId`/`requesterId`、会话标识、请求者角色和 owner 配置状态，并由可信 runtime 提供 `isMentioned=true` 才能通过 mention admission。`botMentionSpans` 和 `userContentSpan` 用于 canonical framing 与受保护副作用边界；某些普通 Chat 路径允许 `ABSENT` span，而 Memory mutation、Owner dispatch、passive 及其他受保护路径会要求更强的 span trust。以下只是字段形状示意，不是可用身份值：
+外部 runtime 必须提供消息类型、时间、正文及受信的身份/会话字段。GROUP 主动请求必须使用一致的 `senderId`/`requesterId`、会话标识、请求者角色和 owner 配置状态，并由可信 Runtime 提供 `explicitlyAddressed=true`。旧 Runtime 的 `isMentioned=true` 仍按原生寻址处理。两者的来源与权限边界见 [显式寻址合同](explicit-address-contract.md)。`botMentionSpans` 和 `userContentSpan` 用于 canonical framing 与受保护副作用边界；某些普通 Chat 路径允许 `ABSENT` span，而 Memory mutation、Owner dispatch、passive 及其他受保护路径会要求更强的 span trust。以下只是字段形状示意，不是可用身份值：
 
 ```json
 {
@@ -44,7 +44,7 @@ production-agent-receiver <pipeName> [real|fake] [summaryPath] [maxMessages] [in
 }
 ```
 
-`publicDisplayName` 是可选的、按群成员记录提供的展示元数据；`publicDisplayNameSource=ROOM_DATA` 只表示它来自 room-scoped member record。某些合法 room record 只有 member identity 而没有 display field，此时必须发送 `publicDisplayName=null`、`publicDisplayNameSource=NONE`，Agent 不猜测、不跨群复用，也不改变 `(conversationId, requesterId)` 身份和 Memory scope。展示字段不参与 authorization。
+`publicDisplayName` 是受信 Runtime 提供的可选群展示元数据。`ROOM_DATA` 表示群成员记录的显示字段，`LOCAL_BINDING` 表示按当前群和已验证成员绑定的本地显示名。没有可用名称时使用 `publicDisplayName=null` 和 `publicDisplayNameSource=NONE`。展示字段不参与授权，也不改变 `(conversationId, requesterId)` 身份和 Memory scope。
 
 这些字段必须由可信 runtime 产生。Agent 不接受通过昵称、消息正文、`wxid`、signature 模式或模型输出推导出来的权限结论。`PASSIVE_CONTEXT_ONLY` 只接受普通 GROUP 被动事件，不能附带 owner authority 字段；它不产生同步 direct reply。命中 Owner Alias Wake 时，Agent 可能异步生成独立的 proactive outbound，但这不属于当前 passive transport response。
 
@@ -70,7 +70,7 @@ production-agent-receiver <pipeName> [real|fake] [summaryPath] [maxMessages] [in
 
 - 管理微信客户端、Native/Hook/Bridge 的生命周期和权限。
 - 以可信来源填充契约中的身份、会话、mention 和 user-content span。
-- 建立 Named Pipe、处理 JSONL framing、发送入站事件并消费 Agent 响应。
+- 连接 Agent 的 Named Pipe、处理 JSONL framing、发送入站事件并消费 Agent 响应。
 - 负责真实发送、返回 `SENT`/`FAILED` ACK，并处理重复投递、断线、升级和恢复。
 - 在实际部署中保护原始消息、身份映射、日志、Memory 和 provider credentials。
 
@@ -78,4 +78,4 @@ production-agent-receiver <pipeName> [real|fake] [summaryPath] [maxMessages] [in
 
 ## 已知限制
 
-源码没有绑定特定微信版本或 Native build 的兼容矩阵，也没有在仓库内携带 C# / Native 实现。群 display name 只在外部 runtime 找到同一 room-scoped member record 的 display field 时可用；identity-only record 会保持 null。因而公开发布时只能声称“提供 Agent 与 wire contract”，不能声称“所有群成员昵称都可解析”、“开箱即用支持某个微信版本”或“已完成真实生产链路验证”。
+源码没有绑定特定微信版本或 Native build 的兼容矩阵，也没有在仓库内携带 C# / Native 实现。群 display name 的可用性取决于当前群内是否有有效的成员显示字段或可信本地绑定。因而公开发布时只能声称“提供 Agent 与 wire contract”，不能声称“所有群成员昵称都可解析”、“开箱即用支持某个微信版本”或“已完成真实生产链路验证”。
