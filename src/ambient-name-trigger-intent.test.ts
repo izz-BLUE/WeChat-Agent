@@ -381,6 +381,20 @@ async function main(): Promise<void> {
       intent: 'USER_TRIGGERED_REPLY' as never,
     })
     assert.equal(forged.accepted, false)
+    assert.equal(queue.enqueue({
+      conversationType: 'GROUP',
+      conversationId: GROUP,
+      text: '',
+      imagePath: 'C:/images/arbitrary.png',
+      intent: 'GROUP_IMAGE_GENERATION',
+    }).accepted, false)
+    assert.equal(queue.enqueue({
+      conversationType: 'GROUP',
+      conversationId: GROUP,
+      text: 'text',
+      intent: OWNER_COMMANDED_DISPATCH,
+      groupImageGrantId: '0'.repeat(32),
+    }).accepted, false)
     const reserved = queue.enqueue({
       conversationType: 'GROUP',
       conversationId: GROUP,
@@ -393,6 +407,7 @@ async function main(): Promise<void> {
     assert.deepEqual([...PROACTIVE_OUTBOUND_INTENTS], [
       'AMBIENT_NAME_TRIGGERED_REPLY',
       'OWNER_COMMANDED_DISPATCH',
+      'GROUP_IMAGE_GENERATION',
       'PROACTIVE_MESSAGE',
     ])
   })

@@ -10,6 +10,7 @@ import {
 } from './chat.js'
 import { OwnerChatHandler } from './owner-chat-handler.js'
 import { OwnerDispatchDeliveryTracker } from './owner-dispatch-delivery.js'
+import { GoogleFlowImageGenerator, type FlowGenerationError } from './google-flow-image-generator.js'
 import {
   OwnerChatGroupDispatchPlanner,
   type OwnerChatGroupDispatchPlannerLike,
@@ -146,6 +147,8 @@ import {
   AMBIENT_NAME_TRIGGERED_REPLY,
   DEFAULT_PROACTIVE_QUEUE_MAX_ENTRIES,
   DEFAULT_PROACTIVE_QUEUE_TTL_MS,
+  GROUP_IMAGE_GENERATION,
+  isNativeGroupImageRecipient,
   OWNER_COMMANDED_DISPATCH,
   ProactiveGroupQueue,
   type ProactiveOutboundIntent,
@@ -157,6 +160,8 @@ function assistantOriginForIntent(intent: ProactiveOutboundIntent): AssistantMes
       return 'AMBIENT_NAME_TRIGGERED_REPLY'
     case OWNER_COMMANDED_DISPATCH:
       return 'OWNER_COMMANDED_DISPATCH'
+    case GROUP_IMAGE_GENERATION:
+      return 'GROUP_REPLY'
     case 'PROACTIVE_MESSAGE':
       return 'PROACTIVE_MESSAGE'
     default:
@@ -165,6 +170,29 @@ function assistantOriginForIntent(intent: ProactiveOutboundIntent): AssistantMes
 }
 
 export const REQUEST_FAILURE_FALLBACK_REPLY = '这次没处理好，稍后再问我一次。'
+
+function isAuthorizedOwnerGroupCommand(request: AgentRequest): boolean {
+  return request.conversationType === 'GROUP' &&
+    request.requesterRole === 'OWNER' &&
+    request.mentionState === 'MENTIONED' &&
+    request.botMentionSpans?.trust === 'VALID' &&
+    request.botMentionSpans.spans.length > 0 &&
+    request.userContentSpan?.trust === 'VALID'
+}
+
+function flowFailureReply(error: FlowGenerationError): string {
+  switch (error) {
+    case 'PROFILE_BUSY': return 'Flow 正在处理一张图，请稍后再发一条生图请求。'
+    case 'AUTH_REQUIRED': return '生图失败，Google Flow 会话需要重新验证。'
+    case 'MODEL_UNAVAILABLE': return '生图失败，Google Flow 当前无法使用 Nano Banana 2。'
+    case 'NETWORK_ERROR': return '生图失败，连接 Google Flow 时出现网络错误。'
+    case 'TIMEOUT': return '生图超时，Flow 是否已生成尚未确认。'
+    case 'INVALID_IMAGE': return '生图失败，Google Flow 没有返回可发送的本地图片。'
+    case 'CLI_UNAVAILABLE': return '生图失败，无法启动本地 gflow。'
+    case 'STORAGE_ERROR': return '生图失败，无法写入本地图片目录。'
+    default: return '生图失败，Google Flow 返回了错误。'
+  }
+}
 
 function finalizeYeyeReply(
   answer: string,
@@ -454,6 +482,7 @@ export interface ProductionChatAgentOptions {
   ownerDispatchPlanner?: OwnerDispatchPlannerLike | null
   ownerChatGroupDispatchPlanner?: OwnerChatGroupDispatchPlannerLike | null
   ownerPrivateDispatchPlanner?: OwnerPrivateDispatchPlannerLike | null
+  googleFlowImageGenerator?: GoogleFlowImageGenerator
   proactiveQueue?: ProactiveGroupQueue
   proactiveQueueMaxEntries?: number
   proactiveQueueTtlMs?: number
@@ -518,6 +547,7 @@ export class ProductionChatAgent implements AgentExecutor {
   private readonly ownerDispatchPlanner: OwnerDispatchPlannerLike | null
   private readonly ownerPrivateDispatchPlanner: OwnerPrivateDispatchPlannerLike | null
   private readonly proactiveQueue: ProactiveGroupQueue
+  private readonly googleFlowImageGenerator?: GoogleFlowImageGenerator
   private readonly ownerAliasWakeGate: OwnerAliasWakeGate
   private readonly ownerAliasWakeInFlight = new Set<string>()
 
@@ -594,6 +624,7 @@ export class ProductionChatAgent implements AgentExecutor {
     )
     this.ownerDispatchPlanner = options.ownerDispatchPlanner ?? null
     this.ownerPrivateDispatchPlanner = options.ownerPrivateDispatchPlanner ?? null
+    this.googleFlowImageGenerator = options.googleFlowImageGenerator
     this.proactiveQueue = options.proactiveQueue ?? new ProactiveGroupQueue({
       maxEntries: options.proactiveQueueMaxEntries ?? DEFAULT_PROACTIVE_QUEUE_MAX_ENTRIES,
       ttlMs: options.proactiveQueueTtlMs ?? DEFAULT_PROACTIVE_QUEUE_TTL_MS,
@@ -833,6 +864,7 @@ export class ProductionChatAgent implements AgentExecutor {
         conversationId: item.conversationId,
         text: item.text,
         ...(item.imagePath === undefined ? {} : { imagePath: item.imagePath }),
+        ...(item.groupImageGrantId === undefined ? {} : { groupImageGrantId: item.groupImageGrantId }),
         timestamp: item.createdAt,
         assistantOrigin: assistantOriginForIntent(item.intent),
       })
@@ -846,6 +878,7 @@ export class ProductionChatAgent implements AgentExecutor {
         conversationId: item.conversationId,
         text: item.text,
         ...(item.imagePath === undefined ? {} : { imagePath: item.imagePath }),
+        ...(item.groupImageGrantId === undefined ? {} : { groupImageGrantId: item.groupImageGrantId }),
         outboundIntent: item.intent,
       }
     } catch {
@@ -893,7 +926,9 @@ export class ProductionChatAgent implements AgentExecutor {
     }, (pending) => {
       const image = pending.imagePath !== undefined
       if (!image && ack.status !== 'DISPATCHED') this.corpus?.delivered(pending.outboundId, ack.status)
-      if (pending.assistantOrigin === 'OWNER_COMMANDED_DISPATCH') this.ownerDispatchDelivery.settle(ack, image)
+      if (pending.assistantOrigin === 'OWNER_COMMANDED_DISPATCH' || pending.groupImageGrantId !== undefined) {
+        this.ownerDispatchDelivery.settle(ack, image)
+      }
     })
     if (result.accepted) {
       // The outbound store alone validates identity, hash, expiry and duplicates.
@@ -1098,6 +1133,19 @@ export class ProductionChatAgent implements AgentExecutor {
     // `request.text` is the trimmed view and would shift every offset.
     const wireBody = request.rawText ?? request.text
     const canonicalText = canonicalUserText(wireBody, spanFacts, userContentSpan)
+    const groupImage = request.groupImageGeneration
+    if (groupImage && !aliasWake && currentRequestMedia === undefined && !request.quotedContext &&
+        request.conversationType === 'GROUP' && request.explicitlyAddressed &&
+        request.metadata.rawMessageType === SUPPORTED_TEXT_MESSAGE_TYPE &&
+        userContentSpan.trust === 'VALID') {
+      if (!this.googleFlowImageGenerator) return '群聊生图当前未启用。'
+      if (groupImage.status === 'INVALID_PROMPT') return '请在生图指令后附上要画的内容，最多 2000 字符。'
+      if (groupImage.status === 'BUSY') return '群聊生图暂时繁忙，请稍后再发一条请求。'
+      if (groupImage.status !== 'AUTHORIZED' || !isNativeGroupImageRecipient(request.conversationId)) {
+        return '当前群聊未获生图派发授权。'
+      }
+      return this.startGroupImageGeneration(this.googleFlowImageGenerator, request, groupImage, deadline, msgIdToken)
+    }
     const questionText = request.conversationType === 'GROUP' && userContentSpan.trust !== 'VALID'
       ? redactUntrustedGroupIds(canonicalText, request)
       : canonicalText
@@ -1646,19 +1694,81 @@ export class ProductionChatAgent implements AgentExecutor {
     )
   }
 
+  private async startGroupImageGeneration(
+    generator: GoogleFlowImageGenerator,
+    request: AgentRequest,
+    grant: Extract<NonNullable<AgentRequest['groupImageGeneration']>, { status: 'AUTHORIZED' }>,
+    deadline: RequestDeadline,
+    msgIdToken: string,
+  ): Promise<string> {
+    const { conversationId, messageId } = request
+    const started = await withRequestDeadline(deadline, (signal) =>
+      generator.start(conversationId, messageId, grant.prompt, grant.outputFile, signal))
+    if (started.status === 'DUPLICATE') return ''
+    if (started.status === 'GENERATION_FAILED') {
+      this.logGroupImageGeneration(msgIdToken, started.status, started.error)
+      return flowFailureReply(started.error)
+    }
+
+    this.logGroupImageGeneration(msgIdToken, started.status, undefined, started.taskKey.slice(0, 12))
+    const target = {
+      conversationType: 'GROUP' as const, conversationId,
+      intent: GROUP_IMAGE_GENERATION, groupImageGrantId: grant.grantId,
+    }
+    const feedback = (reply: string): void => {
+      const result = this.proactiveQueue.enqueue({ ...target, text: finalizeYeyeReply(reply, true) })
+      if (!result.accepted) this.logGroupImageGeneration(msgIdToken, 'FAILED', result.reason)
+    }
+
+    // The Runtime receives the initial response immediately. Only the detached
+    // task waits for Flow and for the existing poll/ACK delivery lifecycle.
+    void started.completion.then(async (generated) => {
+      if (!generated.success) {
+        this.logGroupImageGeneration(msgIdToken, 'GENERATION_FAILED', generated.error)
+        feedback(flowFailureReply(generated.error))
+        return
+      }
+
+      this.logGroupImageGeneration(msgIdToken, 'IMAGE_READY')
+      const queued = this.proactiveQueue.enqueue({ ...target, text: '', imagePath: generated.imagePath })
+      if (!queued.accepted) {
+        this.logGroupImageGeneration(msgIdToken, 'FAILED', queued.reason)
+        feedback('图片已生成，但发送队列暂时无法接收。')
+        return
+      }
+      const delivery = await this.ownerDispatchDelivery.wait(queued.item.taskId)
+      if (delivery.status === 'DISPATCHED') {
+        this.logGroupImageGeneration(msgIdToken, 'DISPATCHED')
+      } else if (delivery.status === 'FAILED') {
+        this.logGroupImageGeneration(msgIdToken, 'FAILED', delivery.errorCode)
+        feedback('图片已生成，但微信派发失败。')
+      } else {
+        this.logGroupImageGeneration(msgIdToken, 'DISPATCH_UNKNOWN')
+      }
+    }).catch(() => this.logGroupImageGeneration(msgIdToken, 'FAILED', 'BACKGROUND_TASK_ERROR'))
+    return '正在用 Google Flow 生图，生成后会尝试发到本群。'
+  }
+
+  private logGroupImageGeneration(
+    msgIdToken: string,
+    status: 'GENERATING' | 'GENERATION_FAILED' | 'IMAGE_READY' | 'DISPATCHED' | 'FAILED' | 'DISPATCH_UNKNOWN',
+    reason?: string,
+    taskKeyPrefix?: string,
+  ): void {
+    emitDiagnostic(console.log, this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+      'GROUP_IMAGE_GENERATION', {
+        msgIdToken, status, ...(reason === undefined ? {} : { reason }),
+        ...(taskKeyPrefix === undefined ? {} : { taskKeyPrefix }),
+      })
+  }
+
   private async tryOwnerDispatch(
     request: AgentRequest,
     question: string,
     deadline: RequestDeadline,
     msgIdToken: string,
   ): Promise<boolean> {
-    const authorized = request.conversationType === 'GROUP' &&
-      request.requesterRole === 'OWNER' &&
-      request.mentionState === 'MENTIONED' &&
-      request.botMentionSpans?.trust === 'VALID' &&
-      request.botMentionSpans.spans.length > 0 &&
-      request.userContentSpan?.trust === 'VALID'
-    if (!authorized) {
+    if (!isAuthorizedOwnerGroupCommand(request)) {
       this.logOwnerDispatch('CHAT', 'FAIL', 'AUTHORIZATION', false)
       return false
     }
@@ -2878,6 +2988,10 @@ export function createProductionAgent(options: ProductionReceiverOptions): Agent
     ownerPrivateDispatchPlanner: new OwnerPrivateDispatchPlanner(
       (system, user, deadline, msgIdToken, phase) => chatService.completeStructured(system, user, deadline, msgIdToken, phase),
     ),
+    googleFlowImageGenerator: config.googleFlowImageEnabled ? new GoogleFlowImageGenerator({
+      executable: config.googleFlowExecutable,
+      profile: config.googleFlowProfile,
+    }) : undefined,
     topicCapsuleCompletion: (system, user, deadline, msgIdToken, phase) =>
       chatService.completeStructured(system, user, deadline, msgIdToken, phase),
   })

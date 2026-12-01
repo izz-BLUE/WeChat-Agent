@@ -2,6 +2,25 @@ export const SUPPORTED_TEXT_MESSAGE_TYPE = 1
 export const SUPPORTED_QUOTED_TEXT_MESSAGE_TYPE = 49
 export const MAX_QUOTED_CONTEXT_CHARACTERS = 4096
 
+export type GroupImageGenerationAdmission =
+  | { status: 'NOT_AUTHORIZED' | 'INVALID_PROMPT' | 'BUSY' }
+  | { status: 'AUTHORIZED'; grantId: string; prompt: string; outputFile: string }
+
+export function isGroupImageGrantId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{32}$/u.test(value)
+}
+
+function normalizeGroupImageGeneration(value: unknown): GroupImageGenerationAdmission {
+  const wire = value as Partial<{ status: unknown; grantId: unknown; prompt: unknown; outputFile: unknown }> | null
+  if (wire?.status === 'INVALID_PROMPT' || wire?.status === 'BUSY') return { status: wire.status }
+  if (wire?.status === 'AUTHORIZED' && isGroupImageGrantId(wire.grantId) &&
+      typeof wire.prompt === 'string' && wire.prompt.trim() && wire.prompt.length <= 2000 &&
+      !wire.prompt.includes('\0') && typeof wire.outputFile === 'string') {
+    return { status: 'AUTHORIZED', grantId: wire.grantId, prompt: wire.prompt, outputFile: wire.outputFile }
+  }
+  return { status: 'NOT_AUTHORIZED' }
+}
+
 /**
  * Who the runtime says authored the quoted message, decided by the Hook and
  * carried on the wire. The Agent normalizes this enum and never infers it from
@@ -65,6 +84,7 @@ export type ImageAssociationStatus = 'AMBIGUOUS' | 'UNAVAILABLE' | 'UNSUPPORTED_
 
 /** Raw fields emitted by the current WeixinHook message event. */
 export interface RawHookMessage {
+  groupImageGeneration?: unknown
   requestDeadlineAtMs?: number
   /** Trusted Runtime selection outcome, separate from untrusted chat text. */
   imageAssociationStatus?: ImageAssociationStatus
@@ -133,6 +153,7 @@ export interface RawHookMessage {
 }
 
 export interface InboundMessage {
+  groupImageGeneration?: GroupImageGenerationAdmission
   requestDeadlineAtMs?: number
   imageAssociationStatus?: ImageAssociationStatus
   messageId: string
@@ -451,6 +472,9 @@ export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResul
     message: {
       ...(raw.imageAssociationStatus === undefined ? {} : { imageAssociationStatus: raw.imageAssociationStatus }),
       ...(raw.requestDeadlineAtMs === undefined ? {} : { requestDeadlineAtMs: raw.requestDeadlineAtMs }),
+      ...(raw.groupImageGeneration === undefined ? {} : {
+        groupImageGeneration: normalizeGroupImageGeneration(raw.groupImageGeneration),
+      }),
       messageId,
       conversationType,
       conversationId,

@@ -17,7 +17,13 @@ import {
   type OwnerChatGroupDispatchPlannerLike,
 } from './owner-chat-group-dispatch-planner.js'
 import { identityToken } from './identity-observer.js'
-import { OWNER_COMMANDED_DISPATCH, type ProactiveGroupQueue, type ProactiveQueueEnqueueResult } from './proactive-group-queue.js'
+import {
+  isNativeGroupImageRecipient,
+  isNativeLocalImagePath,
+  OWNER_COMMANDED_DISPATCH,
+  type ProactiveGroupQueue,
+  type ProactiveQueueEnqueueResult,
+} from './proactive-group-queue.js'
 import type { DiagnosticFields } from './persistent-runtime-log.js'
 import { ownerDispatchDeliveryText, type OwnerDispatchDeliveryTracker } from './owner-dispatch-delivery.js'
 
@@ -34,8 +40,6 @@ export interface OwnerChatGroupDispatchOptions {
 
 const IMAGE_COMMAND = /^\/发图(?:\s|$)/u
 const IMAGE_COMMAND_SYNTAX = /^\/发图\s+([^|\r\n]+)\|\s*([^\r\n]+)$/u
-const LOCAL_IMAGE_PATH = /^[A-Za-z]:[\\/][^\u0000-\u001f<>:"|?*]+\.(?:jpe?g|png)$/iu
-const GROUP_RECIPIENT = /^[A-Za-z0-9_-]+@chatroom$/u
 
 /**
  * Deterministic replies for every terminal dispatch failure. An explicit
@@ -272,7 +276,7 @@ export class OwnerChatHandler implements OwnerChatHandlerLike {
     const match = IMAGE_COMMAND_SYNTAX.exec(request.text.trim())
     const target = match?.[1]?.trim()
     const imagePath = match?.[2]?.trim()
-    if (!target || !imagePath || !LOCAL_IMAGE_PATH.test(imagePath) || imagePath.length > 2046) {
+    if (!target || !imagePath || !isNativeLocalImagePath(imagePath)) {
       return '请使用 /发图 群名或群 token | 本地 JPG 或 PNG 的绝对路径。'
     }
 
@@ -283,7 +287,7 @@ export class OwnerChatHandler implements OwnerChatHandlerLike {
     const matches = groups.filter((group) => group.groupToken === target || group.displayName === target)
     if (matches.length > 1) return OWNER_CHAT_GROUP_DISPATCH_ERRORS.TARGET_AMBIGUOUS
     const group = matches[0]
-    if (!group || group.conversationId.length > 255 || !GROUP_RECIPIENT.test(group.conversationId)) {
+    if (!group || !isNativeGroupImageRecipient(group.conversationId)) {
       return OWNER_CHAT_GROUP_DISPATCH_ERRORS.TARGET_NOT_FOUND
     }
     if (signal?.aborted) return OWNER_CHAT_GROUP_DISPATCH_ERRORS.QUEUE_REJECTED

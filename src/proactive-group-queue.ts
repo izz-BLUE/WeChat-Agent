@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto'
+import { isGroupImageGrantId } from './message-contract.js'
 
 export const DEFAULT_PROACTIVE_QUEUE_MAX_ENTRIES = 64
 export const DEFAULT_PROACTIVE_QUEUE_TTL_MS = 60_000
 
 /**
- * Why one proactive outbound exists. The value is the only thing that crosses
- * the runtime wire — never the trigger text, never the message body, never a
- * raw identity. The C# runtime resolves the send budget from this declaration
- * together with the transport path; it cannot be widened there.
+ * Why one polled outbound exists. The C# runtime resolves the send budget
+ * from the declaration and, for a group image request, the original grant.
  *
  *  - AMBIENT_NAME_TRIGGERED_REPLY: a real GROUP message was present and the
  *    deterministic name trigger (`detectOwnerAliasWake`) matched it.
@@ -20,6 +19,7 @@ export const DEFAULT_PROACTIVE_QUEUE_TTL_MS = 60_000
 export const PROACTIVE_OUTBOUND_INTENTS = [
   'AMBIENT_NAME_TRIGGERED_REPLY',
   'OWNER_COMMANDED_DISPATCH',
+  'GROUP_IMAGE_GENERATION',
   'PROACTIVE_MESSAGE',
 ] as const
 
@@ -27,7 +27,16 @@ export type ProactiveOutboundIntent = (typeof PROACTIVE_OUTBOUND_INTENTS)[number
 
 export const AMBIENT_NAME_TRIGGERED_REPLY: ProactiveOutboundIntent = 'AMBIENT_NAME_TRIGGERED_REPLY'
 export const OWNER_COMMANDED_DISPATCH: ProactiveOutboundIntent = 'OWNER_COMMANDED_DISPATCH'
+export const GROUP_IMAGE_GENERATION: ProactiveOutboundIntent = 'GROUP_IMAGE_GENERATION'
 export const PROACTIVE_MESSAGE: ProactiveOutboundIntent = 'PROACTIVE_MESSAGE'
+
+export function isNativeGroupImageRecipient(conversationId: string): boolean {
+  return conversationId.length <= 255 && /^[A-Za-z0-9_-]+@chatroom$/u.test(conversationId)
+}
+
+export function isNativeLocalImagePath(imagePath: string): boolean {
+  return imagePath.length <= 2046 && /^[A-Za-z]:[\\/][^\u0000-\u001f<>:"|?*]+\.(?:jpe?g|png)$/iu.test(imagePath)
+}
 
 export interface ProactiveGroupQueueItem {
   taskId: string
@@ -35,6 +44,7 @@ export interface ProactiveGroupQueueItem {
   conversationId: string
   text: string
   imagePath?: string
+  groupImageGrantId?: string
   createdAt: number
   /** Declared send intent; stamped by the producer, never by the model. */
   intent: ProactiveOutboundIntent
@@ -90,9 +100,13 @@ export class ProactiveGroupQueue {
 
   public enqueue(input: Omit<ProactiveGroupQueueItem, 'taskId' | 'createdAt'> & Partial<Pick<ProactiveGroupQueueItem, 'createdAt'>>): ProactiveQueueEnqueueResult {
     this.pruneExpired()
+    const groupImage = input.intent === GROUP_IMAGE_GENERATION
+    if (groupImage ? !isGroupImageGrantId(input.groupImageGrantId) : input.groupImageGrantId !== undefined) {
+      return { accepted: false, reason: 'INVALID_TASK' }
+    }
     const validPayload = input.imagePath === undefined
       ? input.text.trim().length > 0
-      : input.intent === OWNER_COMMANDED_DISPATCH && input.text === '' && input.imagePath.trim().length > 0
+      : (groupImage || input.intent === OWNER_COMMANDED_DISPATCH) && input.text === '' && input.imagePath.trim().length > 0
     if (input.conversationType !== 'GROUP' || !input.conversationId.trim() || !validPayload) {
       return { accepted: false, reason: 'INVALID_TASK' }
     }
@@ -111,6 +125,7 @@ export class ProactiveGroupQueue {
       conversationId: input.conversationId,
       text: input.text,
       ...(input.imagePath === undefined ? {} : { imagePath: input.imagePath }),
+      ...(input.groupImageGrantId === undefined ? {} : { groupImageGrantId: input.groupImageGrantId }),
       createdAt: input.createdAt ?? this.clock(),
       intent: input.intent,
     }

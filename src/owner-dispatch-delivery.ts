@@ -9,7 +9,8 @@ export type OwnerDispatchDelivery =
   | { status: 'DISPATCHED' }
   | { status: 'FAILED'; errorCode: 'SEND_RATE_LIMITED' | 'SEND_DISABLED' | 'SEND_CIRCUIT_OPEN' | 'SEND_FAILED'; retryAfterSeconds?: number }
 
-/** Process-local completion only. Registration follows enqueue in the same JS turn.
+/** Process-local completion for Owner dispatch and authorized group image tasks.
+ * Registration follows enqueue in the same JS turn.
  * Only validated outbound-store settlements may complete a waiter; no ACK cache,
  * polling, persistence, provider work or resend is performed here.
  */
@@ -46,7 +47,7 @@ export class OwnerDispatchDeliveryTracker {
     })
   }
 
-  /** Caller must first validate the ACK and the staged OWNER_COMMANDED_DISPATCH origin. */
+  /** Caller must first validate the ACK and the staged dispatch provenance. */
   public settle(ack: OutboundDeliveryAck, image = false): void {
     if (!ack.requestMessageId.startsWith('proactive:')) return
     const finish = this.pending.get(ack.requestMessageId.slice('proactive:'.length))

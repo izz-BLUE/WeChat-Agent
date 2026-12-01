@@ -27,6 +27,7 @@ export interface PendingOutboundReply extends OutboundIdentity {
   conversationId: string
   text: string
   imagePath?: string
+  groupImageGrantId?: string
   /** The inbound request timestamp; this preserves the existing event semantics. */
   timestamp: number
   /**
@@ -63,7 +64,7 @@ interface PendingState extends PendingOutboundReply {
 
 export type PendingOutboundReplyInput = Pick<
   PendingOutboundReply,
-  'conversationType' | 'conversationId' | 'requestMessageId' | 'text' | 'imagePath' | 'timestamp' | 'replyToSpeakerId' | 'assistantOrigin'
+  'conversationType' | 'conversationId' | 'requestMessageId' | 'text' | 'imagePath' | 'groupImageGrantId' | 'timestamp' | 'replyToSpeakerId' | 'assistantOrigin'
 >
 
 /** SHA-256 of the exact UTF-8 payload crossing the Agent outbound boundary. */
@@ -92,7 +93,8 @@ export class PendingOutboundReplyStore {
     if (!isConversationType(input.conversationType) || !input.conversationId.trim() ||
         !input.requestMessageId.trim() || !payload.trim() || !Number.isFinite(input.timestamp) ||
         (input.imagePath !== undefined && (input.conversationType !== 'GROUP' ||
-          input.assistantOrigin !== 'OWNER_COMMANDED_DISPATCH' || input.text !== '')) ||
+          (input.assistantOrigin !== 'OWNER_COMMANDED_DISPATCH' &&
+            !(input.assistantOrigin === 'GROUP_REPLY' && input.groupImageGrantId !== undefined)) || input.text !== '')) ||
         (input.replyToSpeakerId !== undefined && (
           typeof input.replyToSpeakerId !== 'string' || !input.replyToSpeakerId.trim()
         ))) {

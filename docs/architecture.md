@@ -16,6 +16,7 @@
 | Chat 与输出 | `src/chat.ts` 的 `ChatService.reply`、`src/answer-guard.ts` 的 `guardFinalAnswer`、`src/chat-renderer.ts` 的 `renderHumanChat` | 统一构造模型输入、生成草稿、处理输出护栏、grounding 与回复渲染。受预算限制的搜索恢复和回答修复在这一轮完成。 |
 | 图片意图与视觉 | `src/image-intent-planner.ts` 的 `ImageIntentPlanner`、`src/agent-adapter.ts` 的 `runRawMediaAgentPipeline`、`src/agent-image-input.ts` 的 `decodeAgentImage` | `OPTIONAL`。意图 Planner 只返回结构化判断。正式媒体请求复用 GROUP admission、媒体校验和 `ChatService.reply`，从配置指定的视觉模型得到回答。 |
 | Outbound / Proactive | `src/outbound-delivery.ts` 的 `PendingOutboundReplyStore`、`src/proactive-group-queue.ts` 的 `ProactiveGroupQueue` | 同步回复和轮询取出的任务都进入同一个 pending store。Store 对 ACK 作请求、哈希、有效期和重复校验；实际发送与发送结果由 Runtime 负责。 |
+| Google Flow 文生图 | `ProductionChatAgent` 消费 Runtime 的生图许可，`src/google-flow-image-generator.ts` 调用 gflow | 默认关闭。Runtime 对授权群中的明确 @ 生图指令签发限时许可。Agent 验证生成文件并复用出站队列。Runtime 核对许可、原始群和指定文件后执行派发。 |
 | Observability | `src/persistent-runtime-log.ts` 的 `PersistentRuntimeLog`、`PersistentRuntimeLogSink` | 统一记录脱敏身份 token、计数、枚举和错误码。可选交互语料由独立的 `src/interaction-corpus.ts` 管理。 |
 
 上下文分层、权限和搜索预算详见 [Memory and Context](memory-and-context.md)、[Web Search](web-search.md) 和 [Configuration](configuration.md)。

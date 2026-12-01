@@ -78,6 +78,20 @@ production-agent-receiver <pipeName> [real|fake] [summaryPath] [maxMessages] [in
 
 Runtime 以 `supportsImages: true` 轮询时可以取出图片。图片复用 `PROACTIVE_OUTBOUND_COMMAND` 和 `OWNER_COMMANDED_DISPATCH`，使用 `imagePath`、空 `text` 和路径的 UTF-8 SHA-256。ACK 复用 `OUTBOUND_DELIVERY_ACK` 的请求关联字段，图片成功状态为 `DISPATCHED`，表示 Native 派发调用完成，接收端送达仍未知。图片派发不提交助手上下文。
 
+## 群聊 Google Flow 文生图
+
+功能默认关闭。测试环境在 Agent 启动前设置 `WECHAT_GFLOW_IMAGE_ENABLED=1`。默认使用当前 Windows 用户的 `%USERPROFILE%\.local\bin\gflow.exe` 和已登录的 `default` Profile。可用 `WECHAT_GFLOW_EXECUTABLE` 指定本机 `.exe` 的绝对路径，使用 `WECHAT_GFLOW_PROFILE` 指定现有 Profile。
+
+在 **Runtime** 启动环境设置 `WECHAT_GROUP_IMAGE_GENERATION_GROUPS`，值为以逗号分隔的原始 `@chatroom` ID。再设置 `WECHAT_GFLOW_IMAGE_DIRECTORY` 为 Agent 可写、Runtime 可读的本机盘符绝对目录，例如 Agent 项目下的 `.local\generated-images`。Runtime 为每条授权命令指定输出文件。同一测试群里的 Owner 与普通成员都可原生 @ 或手写 `@椰椰`，发送「帮我画一只坐在月亮上的猫」或「/生图 一只坐在月亮上的猫」。Owner Chat `/发图` 继续通过可信群目录选择目标。
+
+Runtime 在入站时核对可信用户正文、显式寻址、群名单和发送总开关。只有 `groupImageGeneration.status=AUTHORIZED` 才能启动 Flow。Agent 立即回复生成状态，后台调用一次 gflow，使用 `nano2`、一张、`1:1`。CLI 超时为三分钟，同 Profile 繁忙时本次请求会收到提示。
+
+验证后的图片复用现有轮询队列，声明 `GROUP_IMAGE_GENERATION` 并回传 `groupImageGrantId`。Runtime 一次性消费五分钟许可，校验原始群、指定 PNG 或等价的 JPG 文件，再走既有 `UserTriggeredReply` 发送预算与 Native。生成失败可使用该许可发送一条原群提示。确认派发失败后，Runtime 可放行一条原群失败提示，仍受发送预算和总开关约束。图片成功回传 `DISPATCHED` ACK，ACK 超时记为派发未知。
+
+任务目录以原始群 ID、换行和入站消息 ID 的 SHA-256 命名。失败和超时目录也保留，用于跨 Agent 重启去重。Runtime 重启会丢弃临时许可，Agent 重启会丢弃待派发队列。验收时可用 `GROUP_IMAGE_GENERATION` 的消息 token 与目录前缀关联本地文件，并确认群里实际出现图片。
+
+运行 `npm run test:google-flow-image` 可使用模拟 gflow 和模拟 Runtime 验证 Agent 路径。
+
 ## 外部 runtime 的责任
 
 - 管理微信客户端、Native/Hook/Bridge 的生命周期和权限。

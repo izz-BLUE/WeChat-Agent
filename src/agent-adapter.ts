@@ -9,6 +9,7 @@ import {
   type ActivationSource,
   type ConversationType,
   type InboundMessage,
+  type GroupImageGenerationAdmission,
   type ImageAssociationStatus,
   type NormalizationResult,
   type PassiveContextMessage,
@@ -29,6 +30,7 @@ import { config } from './config.js'
 export type MentionState = 'MENTIONED' | 'NOT_MENTIONED' | 'UNKNOWN'
 
 export interface AgentRequest {
+  groupImageGeneration?: GroupImageGenerationAdmission
   requestDeadlineAtMs?: number
   media?: AgentImageInput
   conversationKey: string
@@ -99,6 +101,7 @@ export interface OutboundCommand {
   conversationId: string
   text: string
   imagePath?: string
+  groupImageGrantId?: string
   /**
    * Declared send intent for the proactive poll path only. The normal inbound
    * reply path never sets it: the runtime assigns UserTriggeredReply there by
@@ -255,6 +258,7 @@ export function toMentionState(message: Pick<InboundMessage, 'isMentioned'>): Me
 
 export function toAgentRequest(message: InboundMessage): AgentRequest {
   return {
+    ...(message.groupImageGeneration === undefined ? {} : { groupImageGeneration: message.groupImageGeneration }),
     ...(message.requestDeadlineAtMs === undefined ? {} : { requestDeadlineAtMs: message.requestDeadlineAtMs }),
     conversationKey: conversationKey(message),
     messageId: message.messageId,
