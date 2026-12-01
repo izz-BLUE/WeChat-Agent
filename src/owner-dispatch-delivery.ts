@@ -6,6 +6,7 @@ export const OWNER_DELIVERY_MAX_PENDING = 64
 export type OwnerDispatchDelivery =
   | { status: 'UNKNOWN' }
   | { status: 'SENT' }
+  | { status: 'DISPATCHED' }
   | { status: 'FAILED'; errorCode: 'SEND_RATE_LIMITED' | 'SEND_DISABLED' | 'SEND_CIRCUIT_OPEN' | 'SEND_FAILED'; retryAfterSeconds?: number }
 
 /** Process-local completion only. Registration follows enqueue in the same JS turn.
@@ -46,12 +47,16 @@ export class OwnerDispatchDeliveryTracker {
   }
 
   /** Caller must first validate the ACK and the staged OWNER_COMMANDED_DISPATCH origin. */
-  public settle(ack: OutboundDeliveryAck): void {
+  public settle(ack: OutboundDeliveryAck, image = false): void {
     if (!ack.requestMessageId.startsWith('proactive:')) return
     const finish = this.pending.get(ack.requestMessageId.slice('proactive:'.length))
     if (!finish) return
-    if (ack.status === 'SENT') {
-      finish({ status: 'SENT' })
+    if (ack.status !== 'FAILED') {
+      finish({ status: ack.status })
+      return
+    }
+    if (image && ack.errorCode === 'NATIVE_TIMEOUT') {
+      finish({ status: 'UNKNOWN' })
       return
     }
     const errorCode = ack.errorCode === 'SEND_RATE_LIMITED' || ack.errorCode === 'SEND_DISABLED' ||
@@ -67,7 +72,9 @@ export function isSafeRetryAfterSeconds(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 3600
 }
 
-export function ownerDispatchDeliveryText(groupName: string, delivery: OwnerDispatchDelivery): string {
+export function ownerDispatchDeliveryText(groupName: string, delivery: OwnerDispatchDelivery, image = false): string {
+  if (delivery.status === 'DISPATCHED') return `图片已交给微信派发，尚未确认「${groupName}」收到。`
+  if (image && delivery.status === 'UNKNOWN') return `图片已加入「${groupName}」发送队列，派发结果暂未确认。`
   if (delivery.status === 'SENT') return `已发送到「${groupName}」。`
   if (delivery.status === 'UNKNOWN') return `已加入「${groupName}」发送队列，但暂未确认最终发送结果。`
   const reason = delivery.errorCode === 'SEND_RATE_LIMITED'

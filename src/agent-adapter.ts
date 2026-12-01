@@ -98,6 +98,7 @@ export interface OutboundCommand {
   conversationType: ConversationType
   conversationId: string
   text: string
+  imagePath?: string
   /**
    * Declared send intent for the proactive poll path only. The normal inbound
    * reply path never sets it: the runtime assigns UserTriggeredReply there by
@@ -151,7 +152,7 @@ export interface AgentExecutor {
   ownerChatHandler?: OwnerChatHandlerLike
 
   /** Drain one already-authorized proactive command without entering any chat path. */
-  pollProactiveOutbound?(): OutboundCommand | null
+  pollProactiveOutbound?(supportsImages?: boolean): OutboundCommand | null
 
   /**
    * Production agents stage a normal generated answer before returning it. The

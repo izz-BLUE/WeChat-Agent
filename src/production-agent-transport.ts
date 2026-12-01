@@ -83,7 +83,7 @@ type InboundEnvelope =
   | { kind: 'INBOUND_MESSAGE'; message: RawHookMessage }
   | { kind: typeof MEDIA_INBOUND_KIND; message: RawHookMessage; media: unknown }
   | { kind: typeof PASSIVE_CONTEXT_KIND; message: RawHookMessage }
-  | { kind: typeof PROACTIVE_OUTBOUND_POLL_KIND; pollId: string }
+  | { kind: typeof PROACTIVE_OUTBOUND_POLL_KIND; pollId: string; supportsImages: boolean }
   | { kind: typeof OUTBOUND_DELIVERY_ACK_KIND; payload: OutboundDeliveryAck }
 
 type AgentResponse =
@@ -94,7 +94,7 @@ type AgentResponse =
   | { kind: 'CONTEXT_NOT_ACCEPTED'; reason?: string }
   | { kind: 'NO_PROACTIVE_OUTBOUND' }
   | ({ kind: 'PROACTIVE_OUTBOUND_COMMAND' } & OutboundCommand)
-  | { kind: 'DELIVERY_ACK_ACCEPTED'; reason: 'SENT_COMMITTED' | 'FAILED_DISCARDED' }
+  | { kind: 'DELIVERY_ACK_ACCEPTED'; reason: 'SENT_COMMITTED' | 'FAILED_DISCARDED' | 'DISPATCH_CONFIRMED' }
   | { kind: 'DELIVERY_ACK_REJECTED'; reason: DeliveryAckRejectReason }
   | OwnerChatResponse
   | ({ kind: 'OUTBOUND_COMMAND' } & OutboundCommand)
@@ -347,7 +347,7 @@ export class ProductionAgentTransportServer {
     }
 
     if (envelope.kind === PROACTIVE_OUTBOUND_POLL_KIND) {
-      await this.processProactivePoll(socket)
+      await this.processProactivePoll(socket, envelope.supportsImages)
       return
     }
 
@@ -514,10 +514,10 @@ export class ProductionAgentTransportServer {
     await this.writeResponse(socket, response, this.messageIdToken(ack.requestMessageId))
   }
 
-  private async processProactivePoll(socket: Socket): Promise<void> {
+  private async processProactivePoll(socket: Socket, supportsImages: boolean): Promise<void> {
     let command: OutboundCommand | null = null
     try {
-      command = this.options.agent.pollProactiveOutbound?.() ?? null
+      command = this.options.agent.pollProactiveOutbound?.(supportsImages) ?? null
     } catch {
       command = null
     }
@@ -691,7 +691,7 @@ function parseInboundEnvelope(value: unknown): InboundEnvelope {
     if (typeof value.pollId !== 'string' || value.pollId.trim().length === 0 || value.pollId.length > 128) {
       throw new Error('Proactive poll id is invalid')
     }
-    return { kind, pollId: value.pollId }
+    return { kind, pollId: value.pollId, supportsImages: value.supportsImages === true }
   }
   if (kind === OUTBOUND_DELIVERY_ACK_KIND) {
     if (!isRecord(value.payload)) {
@@ -700,7 +700,7 @@ function parseInboundEnvelope(value: unknown): InboundEnvelope {
     const payload = value.payload
     if (typeof payload.outboundId !== 'string' || payload.outboundId.trim().length === 0 ||
         typeof payload.requestMessageId !== 'string' || payload.requestMessageId.trim().length === 0 ||
-        (payload.status !== 'SENT' && payload.status !== 'FAILED') ||
+        (payload.status !== 'SENT' && payload.status !== 'FAILED' && payload.status !== 'DISPATCHED') ||
         typeof payload.contentSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(payload.contentSha256) ||
         typeof payload.errorCode !== 'string' || payload.errorCode.length > 128 ||
         (payload.retryAfterSeconds !== undefined && (typeof payload.retryAfterSeconds !== 'number' ||

@@ -66,12 +66,24 @@ production-agent-receiver <pipeName> [real|fake] [summaryPath] [maxMessages] [in
 
 外部 runtime 还可以发送 `PROACTIVE_OUTBOUND_POLL` 读取 owner alias wake 产生的有限 proactive command；取出的 command 仍必须经过同一发送与 ACK 责任边界。
 
+## Owner Chat 本地图片派发
+
+在已配置 Owner 的本地 Owner Chat 输入一条命令，群名或群 token 必须匹配可信群目录中的唯一群。
+
+```text
+/发图 测试群 | C:\图片\示例.jpg
+```
+
+支持本机盘符开头的 JPG、JPEG 或 PNG 绝对路径，文件须可由 Runtime 读取，路径最多 2046 个 UTF-16 单元。Agent 取群目录中的原始 `conversationId` 用于发送。
+
+Runtime 以 `supportsImages: true` 轮询时可以取出图片。图片复用 `PROACTIVE_OUTBOUND_COMMAND` 和 `OWNER_COMMANDED_DISPATCH`，使用 `imagePath`、空 `text` 和路径的 UTF-8 SHA-256。ACK 复用 `OUTBOUND_DELIVERY_ACK` 的请求关联字段，图片成功状态为 `DISPATCHED`，表示 Native 派发调用完成，接收端送达仍未知。图片派发不提交助手上下文。
+
 ## 外部 runtime 的责任
 
 - 管理微信客户端、Native/Hook/Bridge 的生命周期和权限。
 - 以可信来源填充契约中的身份、会话、mention 和 user-content span。
 - 连接 Agent 的 Named Pipe、处理 JSONL framing、发送入站事件并消费 Agent 响应。
-- 负责真实发送、返回 `SENT`/`FAILED` ACK，并处理重复投递、断线、升级和恢复。
+- 负责真实发送、返回文本或图片对应的 ACK，并处理重复投递、断线、升级和恢复。
 - 在实际部署中保护原始消息、身份映射、日志、Memory 和 provider credentials。
 
 本仓库不提供自动启动、关闭、重启、注入或真实发送操作。任何需要这些动作的验收都必须由用户人工完成。

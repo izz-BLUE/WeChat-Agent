@@ -32,6 +32,11 @@ export interface OwnerChatGroupDispatchOptions {
   diagnose?: (event: string, fields: DiagnosticFields) => void
 }
 
+const IMAGE_COMMAND = /^\/发图(?:\s|$)/u
+const IMAGE_COMMAND_SYNTAX = /^\/发图\s+([^|\r\n]+)\|\s*([^\r\n]+)$/u
+const LOCAL_IMAGE_PATH = /^[A-Za-z]:[\\/][^\u0000-\u001f<>:"|?*]+\.(?:jpe?g|png)$/iu
+const GROUP_RECIPIENT = /^[A-Za-z0-9_-]+@chatroom$/u
+
 /**
  * Deterministic replies for every terminal dispatch failure. An explicit
  * group operation must never re-enter ordinary Owner Chat generation, so
@@ -85,6 +90,10 @@ export class OwnerChatHandler implements OwnerChatHandlerLike {
   ) {}
 
   public async handle(request: OwnerChatRequest, signal?: AbortSignal): Promise<string> {
+    if (IMAGE_COMMAND.test(request.text.trimStart())) {
+      return this.dispatchImage(request, signal)
+    }
+
     const assistantRuntime = createTrustedAssistantRuntimeFacts(
       this.botDisplayName,
       request.authority.ownerConfigured,
@@ -93,7 +102,8 @@ export class OwnerChatHandler implements OwnerChatHandlerLike {
     )
     const replyNormally = (): Promise<string> => this.chatService.replyOwnerChat(
       request.text,
-      request.recentContext,
+      request.recentContext.filter((message) =>
+        message.role !== 'user' || !IMAGE_COMMAND.test(message.text.trimStart())),
       assistantRuntime,
       request.requestId,
     )
@@ -256,6 +266,44 @@ export class OwnerChatHandler implements OwnerChatHandlerLike {
     const outcome = delivery.status === 'FAILED' ? delivery.errorCode
       : delivery.status === 'SENT' ? 'SENT' : 'DELIVERY_STATUS_UNKNOWN'
     return finish(outcome, targetToken, ownerDispatchDeliveryText(target[0]!.displayName, delivery))
+  }
+
+  private async dispatchImage(request: OwnerChatRequest, signal?: AbortSignal): Promise<string> {
+    const match = IMAGE_COMMAND_SYNTAX.exec(request.text.trim())
+    const target = match?.[1]?.trim()
+    const imagePath = match?.[2]?.trim()
+    if (!target || !imagePath || !LOCAL_IMAGE_PATH.test(imagePath) || imagePath.length > 2046) {
+      return '请使用 /发图 群名或群 token | 本地 JPG 或 PNG 的绝对路径。'
+    }
+
+    const dispatch = this.groupDispatch
+    if (!dispatch) return '当前无法派发群图片。'
+    const groups = request.observedGroups
+    if (!groups?.length) return OWNER_CHAT_GROUP_DISPATCH_ERRORS.TARGET_CATALOG_UNAVAILABLE
+    const matches = groups.filter((group) => group.groupToken === target || group.displayName === target)
+    if (matches.length > 1) return OWNER_CHAT_GROUP_DISPATCH_ERRORS.TARGET_AMBIGUOUS
+    const group = matches[0]
+    if (!group || group.conversationId.length > 255 || !GROUP_RECIPIENT.test(group.conversationId)) {
+      return OWNER_CHAT_GROUP_DISPATCH_ERRORS.TARGET_NOT_FOUND
+    }
+    if (signal?.aborted) return OWNER_CHAT_GROUP_DISPATCH_ERRORS.QUEUE_REJECTED
+
+    let queued: ProactiveQueueEnqueueResult
+    try {
+      queued = dispatch.queue.enqueue({
+        conversationType: 'GROUP',
+        conversationId: group.conversationId,
+        text: '',
+        imagePath,
+        intent: OWNER_COMMANDED_DISPATCH,
+      })
+    } catch {
+      return OWNER_CHAT_GROUP_DISPATCH_ERRORS.QUEUE_REJECTED
+    }
+    if (!queued.accepted) return OWNER_CHAT_GROUP_DISPATCH_ERRORS.QUEUE_REJECTED
+    const delivery = await (dispatch.deliveryTracker?.wait(queued.item.taskId, signal) ??
+      Promise.resolve({ status: 'UNKNOWN' as const }))
+    return ownerDispatchDeliveryText(group.displayName, delivery, true)
   }
 
   private diagnoseContext(

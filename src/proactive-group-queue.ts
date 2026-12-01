@@ -34,6 +34,7 @@ export interface ProactiveGroupQueueItem {
   conversationType: 'GROUP'
   conversationId: string
   text: string
+  imagePath?: string
   createdAt: number
   /** Declared send intent; stamped by the producer, never by the model. */
   intent: ProactiveOutboundIntent
@@ -89,7 +90,10 @@ export class ProactiveGroupQueue {
 
   public enqueue(input: Omit<ProactiveGroupQueueItem, 'taskId' | 'createdAt'> & Partial<Pick<ProactiveGroupQueueItem, 'createdAt'>>): ProactiveQueueEnqueueResult {
     this.pruneExpired()
-    if (input.conversationType !== 'GROUP' || !input.conversationId.trim() || !input.text.trim()) {
+    const validPayload = input.imagePath === undefined
+      ? input.text.trim().length > 0
+      : input.intent === OWNER_COMMANDED_DISPATCH && input.text === '' && input.imagePath.trim().length > 0
+    if (input.conversationType !== 'GROUP' || !input.conversationId.trim() || !validPayload) {
       return { accepted: false, reason: 'INVALID_TASK' }
     }
     if (!PROACTIVE_OUTBOUND_INTENTS.includes(input.intent)) {
@@ -106,6 +110,7 @@ export class ProactiveGroupQueue {
       conversationType: 'GROUP',
       conversationId: input.conversationId,
       text: input.text,
+      ...(input.imagePath === undefined ? {} : { imagePath: input.imagePath }),
       createdAt: input.createdAt ?? this.clock(),
       intent: input.intent,
     }
@@ -115,11 +120,15 @@ export class ProactiveGroupQueue {
   }
 
   /** The first poll changes READY to CLAIMED; a later poll cannot see it. */
-  public claimReady(): ProactiveGroupQueueItem | null {
+  public claimReady(supportsImages = false): ProactiveGroupQueueItem | null {
     this.pruneExpired()
-    while (this.ready.length > 0) {
-      const taskId = this.ready.shift()!
-      const item = this.items.get(taskId)
+    for (let index = 0; index < this.ready.length;) {
+      const item = this.items.get(this.ready[index]!)
+      if (item?.status === 'READY' && item.imagePath !== undefined && !supportsImages) {
+        index += 1
+        continue
+      }
+      this.ready.splice(index, 1)
       if (!item || item.status !== 'READY') continue
       item.status = 'CLAIMED'
       return { ...item }

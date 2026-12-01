@@ -817,11 +817,11 @@ export class ProductionChatAgent implements AgentExecutor {
    * Poll-only drain. Claiming happens before the command leaves this process and
    * the pending delivery record is staged before the C# side can send it.
    */
-  public pollProactiveOutbound(): OutboundCommand | null {
+  public pollProactiveOutbound(supportsImages = false): OutboundCommand | null {
     const expired = this.proactiveQueue.pruneExpired()
     if (expired > 0) this.logProactiveQueue('EXPIRE', 'DROP', expired)
 
-    const item = this.proactiveQueue.claimReady()
+    const item = this.proactiveQueue.claimReady(supportsImages)
     if (item === null) return null
 
     this.logProactiveQueue('CLAIM', 'PASS', this.proactiveQueue.size)
@@ -832,6 +832,7 @@ export class ProductionChatAgent implements AgentExecutor {
         conversationType: item.conversationType,
         conversationId: item.conversationId,
         text: item.text,
+        ...(item.imagePath === undefined ? {} : { imagePath: item.imagePath }),
         timestamp: item.createdAt,
         assistantOrigin: assistantOriginForIntent(item.intent),
       })
@@ -844,6 +845,7 @@ export class ProductionChatAgent implements AgentExecutor {
         conversationType: item.conversationType,
         conversationId: item.conversationId,
         text: item.text,
+        ...(item.imagePath === undefined ? {} : { imagePath: item.imagePath }),
         outboundIntent: item.intent,
       }
     } catch {
@@ -889,8 +891,9 @@ export class ProductionChatAgent implements AgentExecutor {
         }
       }
     }, (pending) => {
-      this.corpus?.delivered(pending.outboundId, ack.status)
-      if (pending.assistantOrigin === 'OWNER_COMMANDED_DISPATCH') this.ownerDispatchDelivery.settle(ack)
+      const image = pending.imagePath !== undefined
+      if (!image && ack.status !== 'DISPATCHED') this.corpus?.delivered(pending.outboundId, ack.status)
+      if (pending.assistantOrigin === 'OWNER_COMMANDED_DISPATCH') this.ownerDispatchDelivery.settle(ack, image)
     })
     if (result.accepted) {
       // The outbound store alone validates identity, hash, expiry and duplicates.
@@ -898,7 +901,7 @@ export class ProductionChatAgent implements AgentExecutor {
       try {
         if (result.reason === 'SENT_COMMITTED') {
           this.continuationSessions.commitSent(ack.requestMessageId, ack.outboundId)
-        } else {
+        } else if (result.reason === 'FAILED_DISCARDED') {
           this.continuationSessions.discardFailed(ack.requestMessageId, ack.outboundId)
           this.restartContinuity?.discardFailed(ack.requestMessageId, ack.outboundId)
         }
@@ -912,7 +915,7 @@ export class ProductionChatAgent implements AgentExecutor {
         {
           status: ack.status,
           result: result.accepted
-            ? result.reason === 'SENT_COMMITTED' ? 'COMMITTED' : 'DISCARDED'
+            ? result.reason === 'SENT_COMMITTED' ? 'COMMITTED' : result.reason === 'DISPATCH_CONFIRMED' ? 'DISPATCHED' : 'DISCARDED'
             : 'REJECTED',
           reason: result.accepted ? '' : result.reason,
         },

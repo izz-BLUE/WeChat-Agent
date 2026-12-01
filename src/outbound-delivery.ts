@@ -5,7 +5,7 @@ export const OUTBOUND_DELIVERY_ACK_KIND = 'OUTBOUND_DELIVERY_ACK' as const
 export const DEFAULT_PENDING_OUTBOUND_MAX = 256
 export const DEFAULT_PENDING_OUTBOUND_TTL_MS = 5 * 60 * 1000
 
-export type OutboundDeliveryStatus = 'SENT' | 'FAILED'
+export type OutboundDeliveryStatus = 'SENT' | 'FAILED' | 'DISPATCHED'
 
 export interface OutboundDeliveryAck {
   outboundId: string
@@ -26,6 +26,7 @@ export interface PendingOutboundReply extends OutboundIdentity {
   conversationType: 'DIRECT' | 'GROUP'
   conversationId: string
   text: string
+  imagePath?: string
   /** The inbound request timestamp; this preserves the existing event semantics. */
   timestamp: number
   /**
@@ -46,7 +47,7 @@ export type DeliveryAckRejectReason =
   | 'INVALID_ACK'
 
 export type DeliveryAckResult =
-  | { accepted: true; reason: 'SENT_COMMITTED' | 'FAILED_DISCARDED' }
+  | { accepted: true; reason: 'SENT_COMMITTED' | 'FAILED_DISCARDED' | 'DISPATCH_CONFIRMED' }
   | { accepted: false; reason: DeliveryAckRejectReason }
 
 export interface PendingOutboundReplyStoreOptions {
@@ -62,10 +63,10 @@ interface PendingState extends PendingOutboundReply {
 
 export type PendingOutboundReplyInput = Pick<
   PendingOutboundReply,
-  'conversationType' | 'conversationId' | 'requestMessageId' | 'text' | 'timestamp' | 'replyToSpeakerId' | 'assistantOrigin'
+  'conversationType' | 'conversationId' | 'requestMessageId' | 'text' | 'imagePath' | 'timestamp' | 'replyToSpeakerId' | 'assistantOrigin'
 >
 
-/** SHA-256 of the exact UTF-8 text crossing the Agent outbound boundary. */
+/** SHA-256 of the exact UTF-8 payload crossing the Agent outbound boundary. */
 export function sha256Utf8(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
@@ -87,8 +88,11 @@ export class PendingOutboundReplyStore {
   }
 
   public stage(input: PendingOutboundReplyInput): OutboundIdentity {
+    const payload = input.imagePath ?? input.text
     if (!isConversationType(input.conversationType) || !input.conversationId.trim() ||
-        !input.requestMessageId.trim() || !input.text.trim() || !Number.isFinite(input.timestamp) ||
+        !input.requestMessageId.trim() || !payload.trim() || !Number.isFinite(input.timestamp) ||
+        (input.imagePath !== undefined && (input.conversationType !== 'GROUP' ||
+          input.assistantOrigin !== 'OWNER_COMMANDED_DISPATCH' || input.text !== '')) ||
         (input.replyToSpeakerId !== undefined && (
           typeof input.replyToSpeakerId !== 'string' || !input.replyToSpeakerId.trim()
         ))) {
@@ -109,7 +113,7 @@ export class PendingOutboundReplyStore {
     const identity: OutboundIdentity = {
       outboundId,
       requestMessageId: input.requestMessageId,
-      contentSha256: sha256Utf8(input.text),
+      contentSha256: sha256Utf8(payload),
     }
     this.pending.set(outboundId, {
       ...input,
@@ -160,7 +164,11 @@ export class PendingOutboundReplyStore {
     if (pending.requestMessageId !== ack.requestMessageId) {
       return { accepted: false, reason: 'REQUEST_ID_MISMATCH' }
     }
-    if (ack.status === 'SENT' && pending.contentSha256 !== ack.contentSha256) {
+    const image = pending.imagePath !== undefined
+    if (image ? ack.status === 'SENT' : ack.status === 'DISPATCHED') {
+      return { accepted: false, reason: 'INVALID_ACK' }
+    }
+    if ((image || ack.status === 'SENT') && pending.contentSha256 !== ack.contentSha256) {
       return { accepted: false, reason: 'CONTENT_HASH_MISMATCH' }
     }
 
@@ -173,7 +181,7 @@ export class PendingOutboundReplyStore {
       return { accepted: true, reason: 'SENT_COMMITTED' }
     }
     onSettled?.(pending)
-    return { accepted: true, reason: 'FAILED_DISCARDED' }
+    return { accepted: true, reason: ack.status === 'DISPATCHED' ? 'DISPATCH_CONFIRMED' : 'FAILED_DISCARDED' }
   }
 
   private prune(): void {
@@ -208,7 +216,7 @@ function isValidAck(value: OutboundDeliveryAck): boolean {
   return typeof value === 'object' && value !== null &&
     typeof value.outboundId === 'string' && value.outboundId.trim().length > 0 &&
     typeof value.requestMessageId === 'string' && value.requestMessageId.trim().length > 0 &&
-    (value.status === 'SENT' || value.status === 'FAILED') &&
+    (value.status === 'SENT' || value.status === 'FAILED' || value.status === 'DISPATCHED') &&
     typeof value.contentSha256 === 'string' && /^[0-9a-f]{64}$/u.test(value.contentSha256) &&
     typeof value.errorCode === 'string' && value.errorCode.length <= 128 &&
     (value.retryAfterSeconds === undefined || (Number.isInteger(value.retryAfterSeconds) &&
