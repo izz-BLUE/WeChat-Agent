@@ -21,6 +21,7 @@ interface GeneratedImageOrigin {
   originalPrompt: string
   finalPrompt: string
   imagePath: string
+  lineageMessageId?: string
 }
 
 export interface GeneratedGroupImage extends GeneratedImageOrigin {
@@ -48,10 +49,13 @@ function isRecord(value: unknown): value is GeneratedGroupImage {
   const record = value as Partial<GeneratedGroupImage>
   return typeof record.conversationId === 'string' && isNativeGroupImageRecipient(record.conversationId) &&
     typeof record.messageId === 'string' && record.messageId.length > 0 && record.messageId.length <= 256 &&
+    (record.lineageMessageId === undefined || (typeof record.lineageMessageId === 'string' &&
+      record.lineageMessageId.length > 0 && record.lineageMessageId.length <= 256)) &&
     typeof record.requesterId === 'string' && record.requesterId.length > 0 && record.requesterId.length <= 256 &&
     typeof record.originalPrompt === 'string' && record.originalPrompt.length > 0 && record.originalPrompt.length <= 2000 &&
     typeof record.finalPrompt === 'string' && record.finalPrompt.startsWith(record.originalPrompt) &&
-    record.finalPrompt.length <= 2000 && typeof record.imagePath === 'string' &&
+    record.finalPrompt.length <= (record.lineageMessageId === undefined ? 2000 : 2100) &&
+    typeof record.imagePath === 'string' &&
     isTaskImagePath(record.imagePath, record.conversationId, record.messageId) &&
     typeof record.canonicalImagePath === 'string' && basename(record.canonicalImagePath) === basename(record.imagePath) &&
     isTaskImagePath(record.canonicalImagePath, record.conversationId, record.messageId) &&
@@ -165,8 +169,7 @@ async function readExact(file: Awaited<ReturnType<typeof open>>, size: number): 
   return buffer.subarray(0, size)
 }
 
-/** Called with a record selected from the current group, never with text supplied by a requester. */
-export async function readGeneratedGroupImage(record: GeneratedGroupImage): Promise<GeneratedGroupImageInput> {
+async function openGeneratedGroupImage(record: GeneratedGroupImage) {
   const { imagePath, canonicalImagePath } = record
   if (!(await lstat(imagePath)).isFile() || await realpath(imagePath) !== canonicalImagePath) {
     throw new Error('IMAGE_REFERENCE_CHANGED')
@@ -177,8 +180,27 @@ export async function readGeneratedGroupImage(record: GeneratedGroupImage): Prom
     if (!info.isFile() || info.size > MAX_SOURCE_BYTES || !await isSupportedFlowImage(file, imagePath, info.size)) {
       throw new Error('UNSUPPORTED_GENERATED_IMAGE')
     }
+    return { file, size: info.size }
+  } catch (error) {
+    await file.close()
+    throw error
+  }
+}
+
+/** Validate the original file without resizing it for the Flow reference upload. */
+export async function generatedGroupImageReferencePath(record: GeneratedGroupImage): Promise<string> {
+  const { file } = await openGeneratedGroupImage(record)
+  await file.close()
+  return record.canonicalImagePath
+}
+
+/** Called with a record selected from the current group, never with text supplied by a requester. */
+export async function readGeneratedGroupImage(record: GeneratedGroupImage): Promise<GeneratedGroupImageInput> {
+  const { file, size } = await openGeneratedGroupImage(record)
+  try {
+    const { imagePath } = record
     const png = imagePath.endsWith('.png')
-    const source = await readExact(file, info.size)
+    const source = await readExact(file, size)
     if (source.length <= MAX_AGENT_IMAGE_BYTES) {
       const media = { kind: 'GENERATED_IMAGE', mime: png ? 'image/png' : 'image/jpeg', bytes: source } as const
       try {

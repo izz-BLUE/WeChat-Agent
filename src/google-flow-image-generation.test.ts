@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access, appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createConnection, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -55,6 +55,14 @@ async function mockGflow(logPath: string, args: string[]): Promise<void> {
   await appendFile(logPath, JSON.stringify(args) + '\n')
   const outputFile = args[args.indexOf('--out-file') + 1]!
   const prompt = args.at(-1)
+  if (args[1] === 'i2i') {
+    const reference = args[args.indexOf('--ref') + 1]!
+    assert.ok((await readFile(reference)).length > 0)
+    if (prompt?.startsWith('unsupported-i2i')) {
+      process.exitCode = 36
+      return
+    }
+  }
   if (prompt === 'auth' || prompt === 'network' || prompt === 'model-exit' || prompt === 'error') {
     process.stderr.write('synthetic private CLI diagnostic\n')
     process.exitCode = { auth: 8, network: 6, 'model-exit': 17, error: 1 }[prompt]
@@ -106,6 +114,10 @@ function outputFile(directory: string, room: string, msgId: string): string {
 
 function grant(directory: string, room: string, msgId: string, prompt: string) {
   return { status: 'AUTHORIZED', grantId: randomUUID().replaceAll('-', ''), prompt, outputFile: outputFile(directory, room, msgId) }
+}
+
+function editGrant(directory: string, room: string, msgId: string, prompt: string) {
+  return { ...grant(directory, room, msgId, prompt), status: 'EDIT_AUTHORIZED' }
 }
 
 async function calls(logPath: string): Promise<string[][]> {
@@ -489,6 +501,125 @@ async function testContextAndVision(directory: string): Promise<void> {
   }
 }
 
+async function testImageEdits(directory: string): Promise<void> {
+  const { generator, logPath } = fixture(directory)
+  const indexPath = join(directory, 'generated-group-images.json')
+  const expiredPath = outputFile(directory, ROOM_A, 'expired')
+  const expiredAt = Date.now() - 2 * 60 * 60_000 - 1000
+  await mkdir(dirname(expiredPath), { recursive: true })
+  await writeFile(expiredPath, PNG)
+  await writeFile(indexPath, JSON.stringify([{
+    conversationId: ROOM_A, messageId: 'expired', requesterId: 'synthetic-owner', originalPrompt: '过期图',
+    finalPrompt: '过期图', imagePath: expiredPath, canonicalImagePath: expiredPath,
+    generationStatus: 'GENERATED', generatedAt: expiredAt, dispatchStatus: 'DISPATCHED', dispatchObservedAt: expiredAt,
+  }]))
+  const images = new GeneratedGroupImageStore(indexPath)
+  const queue = new ProactiveGroupQueue()
+  const originalImageModel = config.openAiImageModel
+  config.openAiImageModel = 'synthetic-vision'
+  const chat = { reply: async (...args: Parameters<ChatService['reply']>) => {
+    const input = args[8]
+    if (!input) return '普通聊天回来了。'
+    assert.deepEqual(Buffer.from(input.bytes), PNG)
+    return '正在看改图后的画面。'
+  } } as unknown as ChatService
+  const agent = new ProductionChatAgent(chat, { googleFlowImageGenerator: generator, proactiveQueue: queue,
+    generatedGroupImageStore: images })
+  const server = new ProductionAgentTransportServer({ pipeName: `group-edit-test-${randomUUID()}`, agent })
+  await server.start()
+  const socket = createConnection(server.endpoint).setEncoding('utf8')
+  const send = (message: unknown) => exchange(socket, message)
+  const submit = (id: string, prompt: string, room = ROOM_A, edit = true) => send(inbound(room, id,
+    `${edit ? '/改图' : '/生图'} ${prompt}`, 'MEMBER',
+    (edit ? editGrant : grant)(directory, room, id, prompt)))
+  const next = () => waitFor(async () => {
+    const command = await send({ kind: 'PROACTIVE_OUTBOUND_POLL', pollId: randomUUID(), supportsImages: true })
+    return command.kind === 'PROACTIVE_OUTBOUND_COMMAND' ? command : false
+  })
+  const ack = (image: Record<string, unknown>, status = 'DISPATCHED', contentSha256 = image.contentSha256) =>
+    send({ kind: 'OUTBOUND_DELIVERY_ACK', payload: {
+      outboundId: image.outboundId, requestMessageId: image.requestMessageId, contentSha256, status,
+      errorCode: status === 'FAILED' ? 'SEND_BOUNDARY_ERROR' : '',
+    } })
+  const editId = (id: string) => '#' + sha256Utf8(`${ROOM_A}\n${id}`).slice(0, 12)
+  try {
+    assert.match(String((await submit('expired-edit', editId('expired') + ' 换背景')).text), /过期/u)
+    assert.equal((await calls(logPath)).length, 0)
+    assert.match(String((await submit('original', 'jpeg', ROOM_A, false)).text), /正在用 Google Flow 生图/u)
+    const original = await next()
+    assert.match(String(original.imagePath), /\.jpg$/u)
+    assert.match(String((await submit('pending-edit', '换背景')).text), /派发均未成功确认/u)
+    assert.equal((await ack(original, 'DISPATCHED', '0'.repeat(64))).kind, 'DELIVERY_ACK_REJECTED')
+    assert.match(String((await submit('wrong-ack-edit', '换背景')).text), /派发均未成功确认/u)
+    assert.equal((await ack(original)).kind, 'DELIVERY_ACK_ACCEPTED')
+    assert.match(String((await submit('cross-room', editId('original') + ' 换背景', ROOM_B)).text), /本群没有/u)
+    assert.match(String((await send(inbound(ROOM_A, 'ordinary-edit-talk', '可以把这张改成红色吗？'))).text), /普通聊天/u)
+    assert.equal((await calls(logPath)).length, 1)
+
+    const change = '把刚才那张猫咪的耳机换成红色'
+    assert.match(String((await submit('edit-1', change)).text), /正在用 Google Flow 改图/u)
+    const firstEdit = await next()
+    assert.equal(firstEdit.conversationId, ROOM_A)
+    assert.equal(firstEdit.outboundIntent, 'GROUP_IMAGE_GENERATION')
+    assert.notEqual(firstEdit.imagePath, original.imagePath)
+    const firstArgs = (await calls(logPath))[1]!
+    assert.deepEqual(firstArgs.slice(0, -1), [
+      'image', 'i2i', '--ref', original.imagePath, '--model', 'nano-pro', '--count', '1', '--aspect', '1:1',
+      '--profile', 'default', '--ui-mode', 'classic', '--out-file', firstEdit.imagePath, '--output', 'json', '--',
+    ])
+    assert.ok(firstArgs.at(-1)?.startsWith(change))
+    assert.match(firstArgs.at(-1)!, /保留用户未指定修改/u)
+    assert.match(String((await submit('pending-version', editId('edit-1') + ' 换背景')).text), /派发未成功确认/u)
+    assert.equal((await ack(firstEdit)).kind, 'DELIVERY_ACK_ACCEPTED')
+    assert.equal((await submit('edit-1', change)).kind, 'NO_REPLY', 'edit replay cannot consume another generation')
+    assert.match(String((await send(inbound(ROOM_A, 'vision-edit', '你刚才画的图里有什么？', 'MEMBER'))).text),
+      /正在看改图后的画面/u)
+
+    const unrelatedPath = join(directory, '群成员上传.png')
+    await writeFile(unrelatedPath, JPEG)
+    assert.match(String((await submit('edit-2', `参考 ${unrelatedPath} 把背景换成蓝色`)).text), /正在用 Google Flow 改图/u)
+    const secondEdit = await next()
+    const secondArgs = (await calls(logPath))[2]!
+    assert.deepEqual(secondArgs.slice(0, 4), ['image', 'i2i', '--ref', firstEdit.imagePath])
+    assert.equal((await ack(secondEdit)).kind, 'DELIVERY_ACK_ACCEPTED')
+    const restored = await waitFor(async () => {
+      const records = await new GeneratedGroupImageStore(indexPath).recentInGroup(ROOM_A)
+      return records.some((record) => record.messageId === 'edit-2' && record.dispatchStatus === 'DISPATCHED') ? records : false
+    })
+    assert.equal(restored.find((record) => record.messageId === 'edit-2')?.lineageMessageId, 'original')
+
+    assert.match(String((await submit('unsupported', 'unsupported-i2i')).text), /正在用 Google Flow 改图/u)
+    assert.match(String((await next()).text), /无法执行本地图生图/u)
+    assert.equal((await calls(logPath)).length, 4, 'no t2i fallback')
+    await rm(String(secondEdit.imagePath))
+    assert.match(String((await submit('missing-ref', '换背景')).text), /本地文件已丢失/u)
+    assert.equal((await calls(logPath)).length, 4)
+    await writeFile(String(secondEdit.imagePath), PNG)
+
+    assert.match(String((await submit('separate', '一只狗', ROOM_A, false)).text), /正在用 Google Flow 生图/u)
+    const separate = await next()
+    assert.equal((await ack(separate)).kind, 'DELIVERY_ACK_ACCEPTED')
+    assert.match(String((await send(inbound(ROOM_A, 'vision-root-subject', '你刚才画的 jpeg 图里有什么？', 'MEMBER'))).text),
+      /正在看改图后的画面/u)
+    const ambiguous = await submit('ambiguous', '换背景')
+    assert.match(String(ambiguous.text), /想改哪张图/u)
+    assert.ok(String(ambiguous.text).includes(editId('separate')))
+    assert.ok(String(ambiguous.text).includes(editId('edit-2')))
+    assert.equal((await calls(logPath)).length, 5)
+    assert.match(String((await submit('explicit', editId('separate') + ' 换背景')).text), /正在用 Google Flow 改图/u)
+    const explicit = await next()
+    assert.deepEqual((await calls(logPath))[5]?.slice(0, 4), ['image', 'i2i', '--ref', separate.imagePath])
+    assert.equal((await ack(explicit, 'FAILED')).kind, 'DELIVERY_ACK_ACCEPTED')
+    assert.match(String((await next()).text), /微信派发失败/u)
+    assert.match(String((await submit('failed-ref', editId('explicit') + ' 换背景')).text), /派发未成功确认/u)
+    assert.equal((await calls(logPath)).length, 6)
+  } finally {
+    config.openAiImageModel = originalImageModel
+    socket.destroy()
+    await server.stop()
+  }
+}
+
 async function testPairedRuntime(directory: string, testHost: string): Promise<void> {
   const { generator, logPath } = fixture(directory)
   const chat = { reply: async () => '普通聊天回来了。' } as unknown as ChatService
@@ -514,8 +645,11 @@ async function testPairedRuntime(directory: string, testHost: string): Promise<v
       '--group-image-authorization-agent-e2e', pipeName, join(directory, '生成的图片'),
     ], { timeout: 25_000, windowsHide: true })
     assert.match(result.stdout, /GROUP_IMAGE_AUTHORIZATION_E2E=PASS/u)
-    assert.deepEqual((await calls(logPath)).map((args) => args.at(-1)),
+    const submissions = await calls(logPath)
+    assert.deepEqual(submissions.slice(0, -1).map((args) => args.at(-1)),
       ['一只猫', '一只狗', 'auth', '一只乌龟', '跨群测试', '任意文件测试'])
+    assert.deepEqual(submissions.at(-1)?.slice(0, 4),
+      ['image', 'i2i', '--ref', outputFile(directory, 'generation-a@chatroom', '501')])
     console.log(result.stdout.trim())
   } finally {
     await server.stop()
@@ -531,6 +665,7 @@ if (process.argv[2] === '--mock-gflow') {
     await testCli(cliDirectory)
     await testGroupFlow(groupDirectory)
     await testContextAndVision(await mkdtemp(join(groupDirectory, 'creation-')))
+    await testImageEdits(await mkdtemp(join(groupDirectory, 'edit-')))
     if (process.argv[2]) await testPairedRuntime(await mkdtemp(join(groupDirectory, 'paired-')), process.argv[2])
     console.log('Google Flow CLI and group image generation tests passed')
   } finally {

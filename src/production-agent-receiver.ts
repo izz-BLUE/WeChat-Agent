@@ -11,8 +11,13 @@ import {
 import { OwnerChatHandler } from './owner-chat-handler.js'
 import { OwnerDispatchDeliveryTracker } from './owner-dispatch-delivery.js'
 import { GoogleFlowImageGenerator, type FlowGenerationError } from './google-flow-image-generator.js'
-import { GeneratedGroupImageStore, readGeneratedGroupImage, type GeneratedGroupImageInput } from './generated-group-images.js'
-import { generatedImageReference, refineGroupImagePrompt, selectGeneratedImage } from './group-image-creation.js'
+import {
+  GeneratedGroupImageStore, generatedGroupImageReferencePath, readGeneratedGroupImage, type GeneratedGroupImageInput,
+} from './generated-group-images.js'
+import {
+  generatedImageReference, IMAGE_EDIT_PROMPT_SUFFIX, latestGeneratedImageVersions,
+  refineGroupImagePrompt, selectGeneratedImage, selectGeneratedImageForEdit,
+} from './group-image-creation.js'
 import {
   OwnerChatGroupDispatchPlanner,
   type OwnerChatGroupDispatchPlannerLike,
@@ -182,17 +187,19 @@ function isAuthorizedOwnerGroupCommand(request: AgentRequest): boolean {
     request.userContentSpan?.trust === 'VALID'
 }
 
-function flowFailureReply(error: FlowGenerationError): string {
+function flowFailureReply(error: FlowGenerationError, edit: boolean): string {
+  const action = edit ? '改图' : '生图'
   switch (error) {
-    case 'PROFILE_BUSY': return 'Flow 正在处理一张图，请稍后再发一条生图请求。'
-    case 'AUTH_REQUIRED': return '生图失败，Google Flow 会话需要重新验证。'
-    case 'MODEL_UNAVAILABLE': return '生图失败，Google Flow 当前无法使用 Nano Banana 2。'
-    case 'NETWORK_ERROR': return '生图失败，连接 Google Flow 时出现网络错误。'
-    case 'TIMEOUT': return '生图超时，Flow 是否已生成尚未确认。'
-    case 'INVALID_IMAGE': return '生图失败，Google Flow 没有返回可发送的本地图片。'
-    case 'CLI_UNAVAILABLE': return '生图失败，无法启动本地 gflow。'
-    case 'STORAGE_ERROR': return '生图失败，无法写入本地图片目录。'
-    default: return '生图失败，Google Flow 返回了错误。'
+    case 'PROFILE_BUSY': return `Flow 正在处理一张图，请稍后再发一条${action}请求。`
+    case 'AUTH_REQUIRED': return `${action}失败，Google Flow 会话需要重新验证。`
+    case 'MODEL_UNAVAILABLE': return `${action}失败，Google Flow 当前无法使用 Nano Banana Pro。`
+    case 'NETWORK_ERROR': return `${action}失败，连接 Google Flow 时出现网络错误。`
+    case 'TIMEOUT': return `${action}超时，Flow 是否已生成尚未确认。`
+    case 'INVALID_IMAGE': return `${action}失败，Google Flow 没有返回可发送的本地图片。`
+    case 'CLI_UNAVAILABLE': return `${action}失败，无法启动本地 gflow。`
+    case 'STORAGE_ERROR': return `${action}失败，无法写入本地图片目录。`
+    case 'EDIT_UNSUPPORTED': return '改图失败，当前 gflow 或 Flow 会话无法执行本地图生图。'
+    default: return `${action}失败，Google Flow 返回了错误。`
   }
 }
 
@@ -1166,8 +1173,9 @@ export class ProductionChatAgent implements AgentExecutor {
         !request.quotedContext && userContentSpan.trust === 'VALID') {
       if (!this.googleFlowImageGenerator) return '群聊生图当前未启用。'
       if (groupImage.status === 'INVALID_PROMPT') return '请在生图指令后附上要画的内容，最多 2000 字符。'
+      if (groupImage.status === 'EDIT_INVALID_PROMPT') return '请在 /改图 后附上要修改的内容，最多 2000 字符。'
       if (groupImage.status === 'BUSY') return '群聊生图暂时繁忙，请稍后再发一条请求。'
-      if (groupImage.status !== 'AUTHORIZED' || !isNativeGroupImageRecipient(request.conversationId)) {
+      if (!('grantId' in groupImage) || !isNativeGroupImageRecipient(request.conversationId)) {
         return '当前群聊未获生图派发授权。'
       }
       return this.startGroupImageGeneration(this.googleFlowImageGenerator, request, groupImage, question, deadline, msgIdToken)
@@ -1716,14 +1724,31 @@ export class ProductionChatAgent implements AgentExecutor {
   private async startGroupImageGeneration(
     generator: GoogleFlowImageGenerator,
     request: AgentRequest,
-    grant: Extract<NonNullable<AgentRequest['groupImageGeneration']>, { status: 'AUTHORIZED' }>,
+    grant: Extract<NonNullable<AgentRequest['groupImageGeneration']>, { grantId: string }>,
     question: GroupMessage,
     deadline: RequestDeadline,
     msgIdToken: string,
   ): Promise<string> {
     const { conversationId, messageId } = request
-    const started = await withRequestDeadline(deadline, (signal) =>
-      generator.start(conversationId, messageId, grant.prompt, grant.outputFile, signal, async () => {
+    const edit = grant.status === 'EDIT_AUTHORIZED'
+    let originalPrompt = grant.prompt
+    let lineageMessageId: string | undefined
+    let referencePath: string | undefined
+    if (edit) {
+      const images = await this.generatedGroupImages?.recentInGroup(conversationId) ?? []
+      const selection = selectGeneratedImageForEdit(images, grant.prompt)
+      if ('error' in selection) return selection.error
+      originalPrompt = selection.prompt
+      lineageMessageId = selection.image.lineageMessageId ?? selection.image.messageId
+      try {
+        referencePath = await withRequestDeadline(deadline, () => generatedGroupImageReferencePath(selection.image))
+      } catch {
+        return '改图失败，参考图的本地文件已丢失、不可读或格式无效。'
+      }
+    }
+    const prompt = edit ? originalPrompt + IMAGE_EDIT_PROMPT_SUFFIX : originalPrompt
+    const input = referencePath !== undefined ? { referencePath } : {
+      refinePrompt: async () => {
         const context = this.groupContextAssembler.assemble({
           groupConversationId: conversationId,
           requesterIdentity: request.requesterId,
@@ -1732,11 +1757,14 @@ export class ProductionChatAgent implements AgentExecutor {
           currentSpeakerLabel: question.senderName,
         })
         return refineGroupImagePrompt(this.chatService, grant.prompt, context, msgIdToken, guardValues(request))
-      }))
+      },
+    }
+    const started = await withRequestDeadline(deadline, (signal) =>
+      generator.start(conversationId, messageId, prompt, grant.outputFile, signal, input))
     if (started.status === 'DUPLICATE') return ''
     if (started.status === 'GENERATION_FAILED') {
       this.logGroupImageGeneration(msgIdToken, started.status, started.error)
-      return flowFailureReply(started.error)
+      return flowFailureReply(started.error, edit)
     }
 
     this.logGroupImageGeneration(msgIdToken, started.status, undefined, started.taskKey.slice(0, 12))
@@ -1754,14 +1782,15 @@ export class ProductionChatAgent implements AgentExecutor {
     void started.completion.then(async (generated) => {
       if (!generated.success) {
         this.logGroupImageGeneration(msgIdToken, 'GENERATION_FAILED', generated.error)
-        feedback(flowFailureReply(generated.error))
+        feedback(flowFailureReply(generated.error, edit))
         return
       }
 
       this.logGroupImageGeneration(msgIdToken, 'IMAGE_READY')
       await this.generatedGroupImages?.recordGenerated({
-        conversationId, messageId, requesterId: request.requesterId, originalPrompt: grant.prompt,
+        conversationId, messageId, requesterId: request.requesterId, originalPrompt,
         finalPrompt: generated.prompt, imagePath: generated.imagePath,
+        ...(lineageMessageId === undefined ? {} : { lineageMessageId }),
       })
       const queued = this.proactiveQueue.enqueue({ ...target, text: '', imagePath: generated.imagePath })
       if (!queued.accepted) {
@@ -1780,7 +1809,8 @@ export class ProductionChatAgent implements AgentExecutor {
         this.logGroupImageGeneration(msgIdToken, 'DISPATCH_UNKNOWN')
       }
     }).catch(() => this.logGroupImageGeneration(msgIdToken, 'FAILED', 'BACKGROUND_TASK_ERROR'))
-    return '正在用 Google Flow 生图，生成后会尝试发到本群。'
+    return edit ? '正在用 Google Flow 改图，生成后会尝试发到本群。'
+      : '正在用 Google Flow 生图，生成后会尝试发到本群。'
   }
 
   private async replyAboutGeneratedImage(
@@ -1790,9 +1820,20 @@ export class ProductionChatAgent implements AgentExecutor {
     deadline: RequestDeadline,
   ): Promise<string | undefined> {
     const images = await this.generatedGroupImages?.recentInGroup(request.conversationId) ?? []
-    const image = selectGeneratedImage(images, request.requesterId, question.text)
-    if (image === 'AMBIGUOUS') return '你指哪张图？可以说一下画的是什么。'
-    if (!image) return reference === 'EXPLICIT' ? '我在本群找不到对应的近期生图，暂时看不到画面。' : undefined
+    const versions = latestGeneratedImageVersions(images.filter((image) =>
+      image.lineageMessageId === undefined || image.dispatchStatus === 'DISPATCHED'))
+    const candidates = versions.map((image) => {
+      const original = images.find((record) => record.messageId === image.lineageMessageId)
+      return {
+        image,
+        requesterId: image.requesterId === request.requesterId ? image.requesterId : original?.requesterId ?? image.requesterId,
+        originalPrompt: original ? `${original.originalPrompt}\n${image.originalPrompt}` : image.originalPrompt,
+      }
+    })
+    const selected = selectGeneratedImage(candidates, request.requesterId, question.text)
+    if (selected === 'AMBIGUOUS') return '你指哪张图？可以说一下画的是什么。'
+    if (!selected) return reference === 'EXPLICIT' ? '我在本群找不到对应的近期生图，暂时看不到画面。' : undefined
+    const { image } = selected
     if (image.dispatchStatus === 'FAILED') return '那张图已经生成，但微信派发失败了。'
     if (image.dispatchStatus !== 'DISPATCHED') return '那张图已经生成，微信派发结果还没确认。'
 

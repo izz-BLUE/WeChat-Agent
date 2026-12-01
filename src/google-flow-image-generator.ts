@@ -14,7 +14,7 @@ const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex')
 
 export type FlowGenerationError =
   | 'CLI_UNAVAILABLE' | 'STORAGE_ERROR' | 'PROFILE_BUSY' | 'AUTH_REQUIRED'
-  | 'MODEL_UNAVAILABLE' | 'NETWORK_ERROR' | 'TIMEOUT' | 'CLI_FAILED' | 'INVALID_IMAGE'
+  | 'MODEL_UNAVAILABLE' | 'NETWORK_ERROR' | 'TIMEOUT' | 'CLI_FAILED' | 'INVALID_IMAGE' | 'EDIT_UNSUPPORTED'
 
 type FlowGenerationResult =
   | { success: true; imagePath: string; prompt: string }
@@ -32,6 +32,10 @@ interface GoogleFlowImageGeneratorOptions {
   /** Allows an executable entry point with fixed arguments, such as a Node test fixture. */
   prefixArgs?: readonly string[]
 }
+
+type GenerationInput =
+  | { refinePrompt: () => Promise<string>; referencePath?: never }
+  | { referencePath: string; refinePrompt?: never }
 
 export class GoogleFlowImageGenerator {
   private activeTask: string | undefined
@@ -54,7 +58,7 @@ export class GoogleFlowImageGenerator {
     prompt: string,
     outputFile: string,
     signal: AbortSignal,
-    refinePrompt?: () => Promise<string>,
+    input?: GenerationInput,
   ): Promise<FlowGenerationStart> {
     const { executable, profile } = this.options
     if (!isAbsolute(executable) || (process.platform === 'win32' && !/\.exe$/iu.test(executable))) {
@@ -89,18 +93,21 @@ export class GoogleFlowImageGenerator {
     if (this.activeTask !== undefined) return { status: 'GENERATION_FAILED', error: 'PROFILE_BUSY' }
     this.activeTask = taskKey
     const completion = (async () => {
+      const refinePrompt = input?.refinePrompt
       const refinedPrompt = refinePrompt ? await Promise.resolve().then(refinePrompt).catch(() => prompt) : prompt
-      return this.generate(refinedPrompt, profile, outputFile)
+      return this.generate(refinedPrompt, profile, outputFile, input?.referencePath)
     })().finally(() => { this.activeTask = undefined })
     return { status: 'GENERATING', taskKey, completion }
   }
 
-  private async generate(prompt: string, profile: string, outputFile: string): Promise<FlowGenerationResult> {
+  private async generate(prompt: string, profile: string, outputFile: string, referencePath?: string): Promise<FlowGenerationResult> {
     let stdout: string
     try {
       const result = await execFileAsync(this.options.executable, [
         ...(this.options.prefixArgs ?? []),
-        'image', 't2i', '--model', 'nano-pro', '--count', '1', '--aspect', '1:1',
+        'image', referencePath === undefined ? 't2i' : 'i2i',
+        ...(referencePath === undefined ? [] : ['--ref', referencePath]),
+        '--model', 'nano-pro', '--count', '1', '--aspect', '1:1',
         '--profile', profile, '--ui-mode', 'classic', '--out-file', outputFile, '--output', 'json', '--', prompt,
       ], {
         windowsHide: true,
@@ -113,7 +120,7 @@ export class GoogleFlowImageGenerator {
     } catch (error) {
       // gflow provides stable exit codes. Its stdout/stderr can contain prompt
       // text, account details or URLs, so neither is sent to chat or logs.
-      return { success: false, error: cliError(error as NodeJS.ErrnoException & { killed?: boolean; stdout?: string }) }
+      return { success: false, error: cliError(error as CliError, referencePath !== undefined) }
     }
 
     try {
@@ -141,7 +148,9 @@ export class GoogleFlowImageGenerator {
   }
 }
 
-function cliError(error: NodeJS.ErrnoException & { killed?: boolean; stdout?: string }): FlowGenerationError {
+type CliError = NodeJS.ErrnoException & { killed?: boolean; stdout?: string; stderr?: string }
+
+function cliError(error: CliError, edit: boolean): FlowGenerationError {
   if (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'EINVAL') return 'CLI_UNAVAILABLE'
   if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'CLI_FAILED'
   if (error.killed) return 'TIMEOUT'
@@ -154,12 +163,16 @@ function cliError(error: NodeJS.ErrnoException & { killed?: boolean; stdout?: st
       } catch {
         // Usage and launch failures may only have human-readable stderr.
       }
+      if (edit && Number(error.code) === 2 && /No such (?:command|option)/iu.test(error.stderr ?? '')) {
+        return 'EDIT_UNSUPPORTED'
+      }
       return 'CLI_FAILED'
     }
     case 3: case 8: return 'AUTH_REQUIRED'
     case 17: return 'MODEL_UNAVAILABLE'
     case 6: case 42: return 'NETWORK_ERROR'
     case 9: case 44: return 'TIMEOUT'
+    case 28: case 36: return edit ? 'EDIT_UNSUPPORTED' : 'CLI_FAILED'
     default: return 'CLI_FAILED'
   }
 }

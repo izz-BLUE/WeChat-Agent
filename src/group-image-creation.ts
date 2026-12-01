@@ -1,10 +1,13 @@
 import type { ChatService } from './chat.js'
+import type { GeneratedGroupImage } from './generated-group-images.js'
 import { ASSISTANT_LABEL, CURRENT_REQUESTER_LABEL } from './group-ambient-context.js'
 import type { GroupConversationContext } from './group-conversation-context.js'
+import { sha256Utf8 } from './outbound-delivery.js'
 import { RequestDeadline } from './request-deadline.js'
 
 const MAX_PROMPT_CHARS = 2000
 const REWRITE_BUDGET_MS = 2500
+export const IMAGE_EDIT_PROMPT_SUFFIX = '\n请基于参考图执行以上修改，尽量保留用户未指定修改的主体、构图、文字和其他细节。'
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' })
 const commonWords = new Set([
   '一个', '一只', '一张', '这个', '这张', '上张', '刚才', '刚刚', '之前', '帮我', '画', '生成',
@@ -100,4 +103,50 @@ export function selectGeneratedImage<T extends { requesterId: string; originalPr
   const own = pool.filter((candidate) => candidate.requesterId === requesterId)
   const eligible = own.length > 0 ? own : pool
   return eligible.length > 1 ? 'AMBIGUOUS' : eligible[0]
+}
+
+export function latestGeneratedImageVersions(images: readonly GeneratedGroupImage[]): GeneratedGroupImage[] {
+  const latest = new Map<string, GeneratedGroupImage>()
+  for (const image of images) {
+    const lineage = image.lineageMessageId ?? image.messageId
+    const previous = latest.get(lineage)
+    if (!previous || previous.generatedAt <= image.generatedAt) latest.set(lineage, image)
+  }
+  return [...latest.values()]
+}
+
+function generatedImageEditId(image: GeneratedGroupImage): string {
+  return sha256Utf8(`${image.conversationId}\n${image.messageId}`).slice(0, 12)
+}
+
+export function selectGeneratedImageForEdit(
+  images: readonly GeneratedGroupImage[],
+  request: string,
+): { image: GeneratedGroupImage; prompt: string } | { error: string } {
+  const noImage = '本群没有找到对应的近期生图。生图的引用有效期为两小时，原图可能已经过期。'
+  if (request.startsWith('#')) {
+    const explicit = /^#([0-9a-f]{12})\s+([\s\S]+)$/iu.exec(request)
+    const prompt = explicit?.[2]?.trim()
+    if (!explicit || !prompt) return { error: '请在 /改图 后填写图片编号和修改内容，例如 /改图 #图片编号 把耳机换成红色。' }
+    const matching = images.filter((image) => generatedImageEditId(image) === explicit[1]!.toLowerCase())
+    if (matching.length > 1) return { error: '这个编号对应多张图，请重新生成要修改的图片。' }
+    const image = matching[0]
+    if (!image) return { error: noImage }
+    if (image.dispatchStatus !== 'DISPATCHED') return { error: '这张图的微信派发未成功确认，暂时无法作为参考图。' }
+    return { image, prompt }
+  }
+
+  const latest = latestGeneratedImageVersions(images.filter((image) => image.dispatchStatus === 'DISPATCHED'))
+  if (latest.length === 0) {
+    return { error: images.length > 0 ? '本群近期生图的微信派发均未成功确认，暂时无法改图。' : noImage }
+  }
+  if (latest.length === 1) return { image: latest[0]!, prompt: request }
+
+  const originals = new Map(images.map((image) => [image.messageId, image]))
+  const choices = latest.sort((left, right) => right.generatedAt - left.generatedAt).slice(0, 6).map((image) => {
+    const original = image.lineageMessageId ? originals.get(image.lineageMessageId) : image
+    const label = (original ?? image).originalPrompt.replace(/\s+/gu, ' ').slice(0, 24)
+    return `#${generatedImageEditId(image)} ${label}`
+  })
+  return { error: `你想改哪张图？请重发 /改图 #图片编号 修改内容。\n${choices.join('\n')}` }
 }
