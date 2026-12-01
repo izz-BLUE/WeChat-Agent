@@ -64,10 +64,10 @@ async function mockGflow(logPath: string, args: string[]): Promise<void> {
   const savedPath = prompt === 'jpeg' ? outputFile.replace(/\.png$/u, '.jpg') : outputFile
   if (prompt !== 'missing') await writeFile(savedPath, content)
   console.log(JSON.stringify({
-    status: 'ok', model: 'NARWHAL',
+    status: 'ok', model: prompt === 'request-model-mismatch' ? 'NARWHAL' : 'GEM_PIX_2',
     images: prompt === 'empty-result' ? [] : [{
       local_path: prompt === 'wrong-path' ? logPath : savedPath,
-      model_name_type: prompt === 'model-mismatch' ? 'GEM_PIX_2' : 'BELUGA',
+      model_name_type: prompt === 'model-mismatch' ? 'BELUGA' : 'GEM_PIX_2',
     }],
   }))
 }
@@ -115,7 +115,7 @@ async function testCli(directory: string): Promise<void> {
   assert.deepEqual(await readFile(result.imagePath), PNG)
   const [args] = await calls(logPath)
   assert.deepEqual(args, [
-    'image', 't2i', '--model', 'nano2', '--count', '1', '--aspect', '1:1',
+    'image', 't2i', '--model', 'nano-pro', '--count', '1', '--aspect', '1:1',
     '--profile', 'default', '--ui-mode', 'classic', '--out-file', result.imagePath,
     '--output', 'json', '--', '--out-file 你好 & "月亮"',
   ])
@@ -129,7 +129,8 @@ async function testCli(directory: string): Promise<void> {
 
   const failures = {
     auth: 'AUTH_REQUIRED', network: 'NETWORK_ERROR', 'model-exit': 'MODEL_UNAVAILABLE',
-    'model-mismatch': 'MODEL_UNAVAILABLE', error: 'CLI_FAILED', 'profile-locked': 'PROFILE_BUSY',
+    'model-mismatch': 'MODEL_UNAVAILABLE', 'request-model-mismatch': 'MODEL_UNAVAILABLE',
+    error: 'CLI_FAILED', 'profile-locked': 'PROFILE_BUSY',
     timeout: 'TIMEOUT', malformed: 'INVALID_IMAGE', empty: 'INVALID_IMAGE', missing: 'INVALID_IMAGE',
     'wrong-format': 'INVALID_IMAGE', truncated: 'INVALID_IMAGE', 'empty-result': 'INVALID_IMAGE', 'wrong-path': 'INVALID_IMAGE',
   }

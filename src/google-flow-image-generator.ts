@@ -7,6 +7,7 @@ import { isNativeLocalImagePath } from './proactive-group-queue.js'
 
 const execFileAsync = promisify(execFile)
 const DEFAULT_TIMEOUT_MS = 180_000
+const EXPECTED_IMAGE_MODEL = 'GEM_PIX_2' // gflow's identifier for nano-pro
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex')
 const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex')
 
@@ -83,7 +84,7 @@ export class GoogleFlowImageGenerator {
     try {
       const result = await execFileAsync(this.options.executable, [
         ...(this.options.prefixArgs ?? []),
-        'image', 't2i', '--model', 'nano2', '--count', '1', '--aspect', '1:1',
+        'image', 't2i', '--model', 'nano-pro', '--count', '1', '--aspect', '1:1',
         '--profile', profile, '--ui-mode', 'classic', '--out-file', outputFile, '--output', 'json', '--', prompt,
       ], {
         windowsHide: true,
@@ -108,7 +109,7 @@ export class GoogleFlowImageGenerator {
         return { success: false, error: 'INVALID_IMAGE' }
       }
       const observedModel = payload.images[0].model_name_type
-      if (payload.model !== 'NARWHAL' || (observedModel != null && observedModel !== 'NARWHAL' && observedModel !== 'BELUGA')) {
+      if (payload.model !== EXPECTED_IMAGE_MODEL || (observedModel != null && observedModel !== EXPECTED_IMAGE_MODEL)) {
         return { success: false, error: 'MODEL_UNAVAILABLE' }
       }
       // The installed CLI adjusts the extension to the downloaded bytes.
