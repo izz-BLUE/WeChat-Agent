@@ -5,6 +5,7 @@ import { MAX_AGENT_IMAGE_BYTES, validateImageBytes, type AgentImageInput } from 
 import { isSupportedFlowImage } from './google-flow-image-generator.js'
 import { sha256Utf8 } from './outbound-delivery.js'
 import { isNativeGroupImageRecipient } from './proactive-group-queue.js'
+import { MAX_YEYE_IMAGE_APPEARANCE_CHARS, YEYE_IMAGE_APPEARANCE_PREFIX } from './self-appearance.js'
 
 const TTL_MS = 2 * 60 * 60_000
 const MAX_RECORDS = 64
@@ -47,6 +48,7 @@ function isTaskImagePath(path: string, conversationId: string, messageId: string
 function isRecord(value: unknown): value is GeneratedGroupImage {
   if (typeof value !== 'object' || value === null) return false
   const record = value as Partial<GeneratedGroupImage>
+  const maxFinalPromptChars = record.lineageMessageId === undefined ? 2000 : 2100
   return typeof record.conversationId === 'string' && isNativeGroupImageRecipient(record.conversationId) &&
     typeof record.messageId === 'string' && record.messageId.length > 0 && record.messageId.length <= 256 &&
     (record.lineageMessageId === undefined || (typeof record.lineageMessageId === 'string' &&
@@ -54,7 +56,8 @@ function isRecord(value: unknown): value is GeneratedGroupImage {
     typeof record.requesterId === 'string' && record.requesterId.length > 0 && record.requesterId.length <= 256 &&
     typeof record.originalPrompt === 'string' && record.originalPrompt.length > 0 && record.originalPrompt.length <= 2000 &&
     typeof record.finalPrompt === 'string' && record.finalPrompt.startsWith(record.originalPrompt) &&
-    record.finalPrompt.length <= (record.lineageMessageId === undefined ? 2000 : 2100) &&
+    record.finalPrompt.length <= maxFinalPromptChars +
+      (record.finalPrompt.startsWith(YEYE_IMAGE_APPEARANCE_PREFIX, record.originalPrompt.length) ? MAX_YEYE_IMAGE_APPEARANCE_CHARS : 0) &&
     typeof record.imagePath === 'string' &&
     isTaskImagePath(record.imagePath, record.conversationId, record.messageId) &&
     typeof record.canonicalImagePath === 'string' && basename(record.canonicalImagePath) === basename(record.imagePath) &&

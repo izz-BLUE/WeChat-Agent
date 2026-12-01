@@ -16,7 +16,7 @@ import {
 } from './generated-group-images.js'
 import {
   generatedImageReference, IMAGE_EDIT_PROMPT_SUFFIX, latestGeneratedImageVersions,
-  refineGroupImagePrompt, selectGeneratedImage, selectGeneratedImageForEdit,
+  refineGroupImagePrompt, selectGeneratedImage, selectGeneratedImageForEdit, yeyeAppearanceForImagePrompt,
 } from './group-image-creation.js'
 import {
   OwnerChatGroupDispatchPlanner,
@@ -1746,7 +1746,8 @@ export class ProductionChatAgent implements AgentExecutor {
         return '改图失败，参考图的本地文件已丢失、不可读或格式无效。'
       }
     }
-    const prompt = edit ? originalPrompt + IMAGE_EDIT_PROMPT_SUFFIX : originalPrompt
+    const appearance = yeyeAppearanceForImagePrompt(originalPrompt)
+    const prompt = originalPrompt + appearance + (edit ? IMAGE_EDIT_PROMPT_SUFFIX : '')
     const input = referencePath !== undefined ? { referencePath } : {
       refinePrompt: async () => {
         const context = this.groupContextAssembler.assemble({
@@ -1756,7 +1757,7 @@ export class ProductionChatAgent implements AgentExecutor {
           currentTurn: question,
           currentSpeakerLabel: question.senderName,
         })
-        return refineGroupImagePrompt(this.chatService, grant.prompt, context, msgIdToken, guardValues(request))
+        return refineGroupImagePrompt(this.chatService, originalPrompt, appearance, context, msgIdToken, guardValues(request))
       },
     }
     const started = await withRequestDeadline(deadline, (signal) =>

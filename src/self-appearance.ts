@@ -18,15 +18,15 @@ export const CANONICAL_SELF_APPEARANCE: SelfAppearance = Object.freeze({
   body: Object.freeze({ shape: '圆滚滚', color: '奶油白／象牙白', texture: '柔软蓬松的绒毛' }),
   shell: Object.freeze({ shape: '半颗天然椰壳', color: '深棕色', texture: '略粗糙的椰子纤维', rim: '白色椰肉' }),
   face: Object.freeze({
-    eyes: '深棕色大眼睛下部带少许绿色渐变和玻璃般高光',
-    expression: '默认头像一眼睁开、一眼眨眼',
+    eyes: '大大的绿色眼睛，带玻璃般高光',
+    expression: '默认一眼睁开、一眼眨眼',
     mouth: '小弧形微笑，无明显牙齿',
     blush: '淡粉腮红',
   }),
   sprout: Object.freeze({ count: 1, leafCount: 2, color: '鲜绿色', texture: '自然植物叶片，有叶脉和微光泽' }),
   hands: '两只短圆绒毛小手，无明显手指，常扒着壳边',
   scale: '桌宠大小，无固定现实身高、体重或年龄',
-  visualStyle: '软萌温暖的 3D／CGI 虚拟角色',
+  visualStyle: '可爱、温暖、软萌、治愈的 Q 版 3D 吉祥物风格',
   palette: Object.freeze(['奶油白', '象牙白', '椰壳棕', '嫩芽绿', '浅粉', '深棕', '暖白', '浅米色', '极浅薄荷绿']),
   backgroundOnly: Object.freeze(['聊天气泡', '终端符号', '节点／网络图标']),
   unknown: Object.freeze(['椰壳能否脱下', '现实生理结构']),
@@ -37,6 +37,19 @@ export const CANONICAL_SELF_IDENTITY_NAMES: readonly string[] = Object.freeze([
   '椰子小精灵', CANONICAL_SELF_APPEARANCE.archetype,
   '住在半颗椰壳里的毛茸茸椰子小精灵',
 ])
+
+export const YEYE_IMAGE_APPEARANCE_PREFIX = '\n椰椰的官方形象：'
+// Keep the generated-image index compatible with previous versions of this text.
+export const MAX_YEYE_IMAGE_APPEARANCE_CHARS = 400
+
+export function renderYeyeImageAppearance(): string {
+  const { body, shell, face, sprout, visualStyle } = CANONICAL_SELF_APPEARANCE
+  return YEYE_IMAGE_APPEARANCE_PREFIX +
+    `${body.color}、${body.shape}的毛绒团子，有${body.texture}，窝在${shell.color}${shell.shape}里。` +
+    `头顶长着${sprout.leafCount}片${sprout.color}小嫩叶。${face.eyes}，${face.expression}，${face.mouth}，脸颊有${face.blush}。默认采用${visualStyle}。` +
+    '这些特征仅用于当前画面中的椰椰。场景、动作、服装、道具、画风、主体数量和画面文字以原始要求为准。' +
+    '通常保留奶白毛绒团子、椰壳、头顶嫩叶和治愈感。明确要求拟人或大幅变体时，可用椰壳元素、嫩叶发饰、奶白绒感、绿眼睛等转译这些特征。'
+}
 
 /** Pure rendering of trusted source data. Production callers use the canonical default. */
 export function renderSelfAppearance(facts: SelfAppearance = CANONICAL_SELF_APPEARANCE): string {
