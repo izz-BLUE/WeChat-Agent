@@ -23,7 +23,7 @@ const REWRITE_SYSTEM = `只为 Google Flow 原始生图需求补充可选视觉�
 只返回 JSON 对象 {"details":"补充细节"}。无需补充或不确定时返回 {"details":""}。不要重写原始需求。`
 
 const SELF_SUBJECT = /(?:椰椰|你)(?:自己|本人)?(?:的(?:形象|样子|头像|肖像|拟人版))?/gu
-const SUBJECT_POSITION = /(?:画[上出成]?|绘制|生成|设计|做[出个]?|加[上入进个]?|添加|放[上入进]?|让|把|换成|变成|带上|和|与|跟|以及|还有|有|、)\s*(?:(?:一个|一只|一位|一名|个)\s*)?$/u
+const SUBJECT_POSITION = /(?:画[上出成]?|绘制|生成|设计|做[出个]?|(?:给我)?来(?=\s*一[张幅])|加[上入进个]?|添加|放[上入进]?|让|把|换成|变成|带上|和|与|跟|以及|还有|有|、)\s*(?:(?:一个|一只|一位|一名|一张|一幅|个)\s*)?$/u
 const NON_SUBJECT_PREFIX = /(?:参考|参照|借鉴|模仿|仿照|类似|像|不要|别|不必|不用|避免|没有|排除|去掉|移除|删掉|去除|写|印|标注|署名)(?:\s*(?:画|加|加入|出现|绘制|把|让|上|着|成|一个|一只|一位)){0,3}\s*$/u
 const NON_SUBJECT_SUFFIX = /^(?:[的们]|[这那](?:种|样)|风(?:格|味|的|$)|同款|汁|元素|感觉|(?:(?:[一二两三几]|\d+)\s*)?个?字|(?:这个)?(?:名字|昵称|文字|标志)|刚[才刚]?|上次|之前|帮|来[画做]|会|能|喜欢|推荐|亲[手自]|动手|(?:画|绘制|做|生成|发)的)/u
 const SUBJECT_PREDICATE = /^(?:[和与跟在正向坐站躺穿戴拿抱吃喝跑跳入进出]|一起|做成|变成|改成|拟人|也(?:加|放|坐|在|要|入))/u
@@ -40,6 +40,7 @@ export function refersToYeyeSelfInImagePrompt(prompt: string): boolean {
       const after = clause.slice(match.index + match[0].length).trimStart()
       if (NON_SUBJECT_PREFIX.test(before) || NON_SUBJECT_SUFFIX.test(after)) return false
       return SUBJECT_POSITION.test(before) || (!before.trim() && SUBJECT_PREDICATE.test(after)) ||
+        (/给$/u.test(before) && /^(?:戴|穿|加|换上)/u.test(after)) ||
         (match[0] === '椰椰' && NAME_VARIANT.test(before))
     }),
   )
@@ -156,7 +157,7 @@ export function selectGeneratedImageForEdit(
   images: readonly GeneratedGroupImage[],
   request: string,
 ): { image: GeneratedGroupImage; prompt: string } | { error: string } {
-  const noImage = '本群没有找到对应的近期生图。生图的引用有效期为两小时，原图可能已经过期。'
+  const noImage = '本群没有找到对应的近期生图。生图的引用有效期为两小时，原图可能已经过期。请先在本群生图，或用编号指定仍有效的图片。'
   if (request.startsWith('#')) {
     const explicit = /^#([0-9a-f]{12})\s+([\s\S]+)$/iu.exec(request)
     const prompt = explicit?.[2]?.trim()

@@ -18,6 +18,7 @@ import {
   generatedImageReference, IMAGE_EDIT_PROMPT_SUFFIX, latestGeneratedImageVersions,
   refineGroupImagePrompt, selectGeneratedImage, selectGeneratedImageForEdit, yeyeAppearanceForImagePrompt,
 } from './group-image-creation.js'
+import { routeAuthorizedImageGeneration, routeImageIntent } from './image-intent-routing.js'
 import {
   OwnerChatGroupDispatchPlanner,
   type OwnerChatGroupDispatchPlannerLike,
@@ -1171,14 +1172,26 @@ export class ProductionChatAgent implements AgentExecutor {
       request.metadata.rawMessageType === SUPPORTED_TEXT_MESSAGE_TYPE
     if (groupImage && addressedGroupText && currentRequestMedia === undefined &&
         !request.quotedContext && userContentSpan.trust === 'VALID') {
-      if (!this.googleFlowImageGenerator) return '群聊生图当前未启用。'
-      if (groupImage.status === 'INVALID_PROMPT') return '请在生图指令后附上要画的内容，最多 2000 字符。'
-      if (groupImage.status === 'EDIT_INVALID_PROMPT') return '请在 /改图 后附上要修改的内容，最多 2000 字符。'
-      if (groupImage.status === 'BUSY') return '群聊生图暂时繁忙，请稍后再发一条请求。'
-      if (!('grantId' in groupImage) || !isNativeGroupImageRecipient(request.conversationId)) {
+      if ('grantId' in groupImage) {
+        const intent = groupImage.status === 'IMPLICIT_AUTHORIZED' ? routeImageIntent(groupImage.prompt)
+          : groupImage.status === 'EDIT_AUTHORIZED' ? 'IMAGE_EDIT'
+          : routeAuthorizedImageGeneration(questionText)
+        if (intent === 'IMAGE_AMBIGUOUS') {
+          return '你想新画一张图，还是修改本群已有的图？请补充要画的内容或要修改的细节。'
+        }
+        if (intent !== 'CHAT') {
+          if (!this.googleFlowImageGenerator) return '群聊生图当前未启用。'
+          if (!isNativeGroupImageRecipient(request.conversationId)) return '当前群聊未获生图派发授权。'
+          return this.startGroupImageGeneration(this.googleFlowImageGenerator, request, groupImage, intent === 'IMAGE_EDIT',
+            question, deadline, msgIdToken)
+        }
+      } else {
+        if (!this.googleFlowImageGenerator) return '群聊生图当前未启用。'
+        if (groupImage.status === 'INVALID_PROMPT') return '请在生图指令后附上要画的内容，最多 2000 字符。'
+        if (groupImage.status === 'EDIT_INVALID_PROMPT') return '请在 /改图 后附上要修改的内容，最多 2000 字符。'
+        if (groupImage.status === 'BUSY') return '群聊生图暂时繁忙，请稍后再发一条请求。'
         return '当前群聊未获生图派发授权。'
       }
-      return this.startGroupImageGeneration(this.googleFlowImageGenerator, request, groupImage, question, deadline, msgIdToken)
     }
     if (!aliasWake) {
       const turn = this.corpus?.begin(request, questionText)
@@ -1725,12 +1738,12 @@ export class ProductionChatAgent implements AgentExecutor {
     generator: GoogleFlowImageGenerator,
     request: AgentRequest,
     grant: Extract<NonNullable<AgentRequest['groupImageGeneration']>, { grantId: string }>,
+    edit: boolean,
     question: GroupMessage,
     deadline: RequestDeadline,
     msgIdToken: string,
   ): Promise<string> {
     const { conversationId, messageId } = request
-    const edit = grant.status === 'EDIT_AUTHORIZED'
     let originalPrompt = grant.prompt
     let lineageMessageId: string | undefined
     let referencePath: string | undefined

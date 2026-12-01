@@ -4,7 +4,7 @@ export const MAX_QUOTED_CONTEXT_CHARACTERS = 4096
 
 export type GroupImageGenerationAdmission =
   | { status: 'NOT_AUTHORIZED' | 'INVALID_PROMPT' | 'EDIT_INVALID_PROMPT' | 'BUSY' }
-  | { status: 'AUTHORIZED' | 'EDIT_AUTHORIZED'; grantId: string; prompt: string; outputFile: string }
+  | { status: 'AUTHORIZED' | 'EDIT_AUTHORIZED' | 'IMPLICIT_AUTHORIZED'; grantId: string; prompt: string; outputFile: string }
 
 export function isGroupImageGrantId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{32}$/u.test(value)
@@ -15,7 +15,8 @@ function normalizeGroupImageGeneration(value: unknown): GroupImageGenerationAdmi
   if (wire?.status === 'INVALID_PROMPT' || wire?.status === 'EDIT_INVALID_PROMPT' || wire?.status === 'BUSY') {
     return { status: wire.status }
   }
-  if ((wire?.status === 'AUTHORIZED' || wire?.status === 'EDIT_AUTHORIZED') && isGroupImageGrantId(wire.grantId) &&
+  if ((wire?.status === 'AUTHORIZED' || wire?.status === 'EDIT_AUTHORIZED' || wire?.status === 'IMPLICIT_AUTHORIZED') &&
+      isGroupImageGrantId(wire.grantId) &&
       typeof wire.prompt === 'string' && wire.prompt.trim() && wire.prompt.length <= 2000 &&
       !wire.prompt.includes('\0') && typeof wire.outputFile === 'string') {
     return { status: wire.status, grantId: wire.grantId, prompt: wire.prompt, outputFile: wire.outputFile }

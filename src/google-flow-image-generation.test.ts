@@ -14,6 +14,7 @@ import { config } from './config.js'
 import { GeneratedGroupImageStore } from './generated-group-images.js'
 import { GoogleFlowImageGenerator } from './google-flow-image-generator.js'
 import { IMAGE_EDIT_PROMPT_SUFFIX, refersToYeyeSelfInImagePrompt } from './group-image-creation.js'
+import { routeImageIntent, type ImageIntent } from './image-intent-routing.js'
 import { sha256Utf8 } from './outbound-delivery.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
@@ -45,6 +46,32 @@ const YEYE_CAT_PROMPT = '画椰椰和一只猫一起喝奶茶，水彩风格，�
 const YEYE_HUMAN_PROMPT = '把你画成拟人化宇航员，像素风'
 const YEYE_STYLE_PROMPT = '画一个白色毛球，参考椰椰的可爱感觉'
 const YEYE_LONG_PROMPT = (YEYE_CODE_PROMPT + '。').padEnd(2000, '星')
+
+function testImplicitIntent(): void {
+  const examples: Record<ImageIntent, string[]> = {
+    IMAGE_GENERATE: [
+      '画一只赛博朋克猫咪头像', '帮我画一张椰椰在海边喝奶茶的图', '给我来一张冬夜城市壁纸',
+      '画你自己在咖啡店写代码', '帮我画椰椰和一只橘猫坐在海边看日落', '来个头像',
+      '生成一张猫咪壁纸', '做一张猫咪主题的图', '画赛博朋克猫咪头像',
+    ],
+    IMAGE_EDIT: [
+      '给刚才那张图加个草帽', '把背景改成下雪的夜晚', '把你自己加到左下角',
+      '给椰椰戴副眼镜，橘猫和背景保持不变', '给椰椰戴上一顶草帽', '把这张图里的帽子换成草帽',
+      '保持橘猫不变，把背景改成夜景', '#abcdef123456 换背景',
+    ],
+    CHAT: [
+      '你会画画吗', '这张图怎么样', '你觉得这个构图好看吗', '我想学提示词怎么写',
+      '你上次画的图挺可爱', '赛博朋克风适合画猫吗', '可不可以帮我想想创意',
+      '生成一张图片需要多少额度', '给我来个笑话，聊聊你的头像', '做一张 Excel 表', '画蛇添足',
+      '画一只猫先别画', '给刚才那张图加个草帽会更好看吗', '帮我画头像怎么写提示词',
+      '帮我画图的功能在哪', '生成一张猫咪壁纸要扣积分', '画一只猫之前，先列几个方案',
+    ],
+    IMAGE_AMBIGUOUS: ['帮我处理一下图', '给这张图', '画一张图', '#abcdef123456 画一只猫'],
+  }
+  for (const [intent, prompts] of Object.entries(examples)) {
+    for (const prompt of prompts) assert.equal(routeImageIntent(prompt), intent, prompt)
+  }
+}
 
 function testYeyeSelfReference(): void {
   const appearance = renderYeyeImageAppearance()
@@ -146,6 +173,10 @@ function grant(directory: string, room: string, msgId: string, prompt: string) {
 
 function editGrant(directory: string, room: string, msgId: string, prompt: string) {
   return { ...grant(directory, room, msgId, prompt), status: 'EDIT_AUTHORIZED' }
+}
+
+function implicitGrant(directory: string, room: string, msgId: string, prompt: string) {
+  return { ...grant(directory, room, msgId, prompt), status: 'IMPLICIT_AUTHORIZED' }
 }
 
 async function calls(logPath: string): Promise<string[][]> {
@@ -433,8 +464,9 @@ async function testContextAndVision(directory: string): Promise<void> {
     await passive(ROOM_A, 'related', '紫色赛博朋克猫耳头像可以试试柔和侧光 RELATED_GROUP', 'MEMBER')
     await passive(ROOM_A, 'unrelated', '明天午饭吃炒饭 UNRELATED_GROUP', 'MEMBER')
     await passive(ROOM_B, 'other-room', '紫色赛博朋克猫耳头像 CROSS_GROUP', 'OWNER')
-    const firstGrant = grant(directory, ROOM_A, 'first', CONTEXT_PROMPT)
-    const first = inbound(ROOM_A, 'first', '/生图 ' + CONTEXT_PROMPT, 'OWNER', firstGrant)
+    const implicitPrompt = '帮我画' + CONTEXT_PROMPT
+    const firstGrant = implicitGrant(directory, ROOM_A, 'first', implicitPrompt)
+    const first = inbound(ROOM_A, 'first', implicitPrompt, 'OWNER', firstGrant)
     assert.match(String((await send(first)).text), /正在用 Google Flow/u)
     assert.equal((await send(first)).kind, 'NO_REPLY')
     await waitFor(async () => rewriteInputs.length === 1)
@@ -452,7 +484,7 @@ async function testContextAndVision(directory: string): Promise<void> {
     assert.doesNotMatch(serialized, /UNRELATED_GROUP|CROSS_GROUP|synthetic-owner|@chatroom/u)
     assert.match(rewrite!.system, /保留指定主体、数量、画面文字、风格/u)
     const finalPrompt = (await calls(logPath))[0]!.at(-1)!
-    assert.equal(finalPrompt, CONTEXT_PROMPT + '\n补充视觉细节（以原始要求为准）：头像居中，使用柔和的侧光。')
+    assert.equal(finalPrompt, implicitPrompt + '\n补充视觉细节（以原始要求为准）：头像居中，使用柔和的侧光。')
     assert.match(String((await ask('before-ack', '你刚才画的猫是什么表情？')).text), /派发结果还没确认/u)
     assert.equal(visionInputs.length, 0)
     assert.equal((await acknowledge(firstImage)).kind, 'DELIVERY_ACK_ACCEPTED')
@@ -495,7 +527,7 @@ async function testContextAndVision(directory: string): Promise<void> {
       return records.length === 2 && records.every((item) => item.dispatchStatus === 'DISPATCHED') ? records : false
     })
     assert.deepEqual(restored[0], {
-      conversationId: ROOM_A, messageId: 'first', requesterId: 'synthetic-owner', originalPrompt: CONTEXT_PROMPT,
+      conversationId: ROOM_A, messageId: 'first', requesterId: 'synthetic-owner', originalPrompt: implicitPrompt,
       finalPrompt, imagePath: firstGrant.outputFile, canonicalImagePath: restored[0]!.canonicalImagePath,
       generationStatus: 'GENERATED', generatedAt: restored[0]!.generatedAt, dispatchStatus: 'DISPATCHED',
       dispatchObservedAt: restored[0]!.dispatchObservedAt,
@@ -530,14 +562,17 @@ async function testContextAndVision(directory: string): Promise<void> {
     const selfPromptCases = [
       [YEYE_CODE_PROMPT, appearance + groundedRefinement],
       [YEYE_CAT_PROMPT, appearance + groundedRefinement],
+      ['帮我画一张椰椰在海边喝奶茶的图', appearance + groundedRefinement],
       [YEYE_HUMAN_PROMPT, appearance + groundedRefinement],
       [YEYE_STYLE_PROMPT, '\n补充视觉细节（以原始要求为准）：头像居中，使用柔和的侧光。'],
       [YEYE_LONG_PROMPT, appearance],
     ] as const
     for (const [index, [prompt, suffix]] of selfPromptCases.entries()) {
       const id = `self-appearance-${index}`
-      const authorization = grant(directory, ROOM_B, id, prompt)
-      assert.match(String((await send(inbound(ROOM_B, id, '/生图 ' + prompt, 'MEMBER', authorization))).text), /正在用 Google Flow/u)
+      const implicit = index < 3
+      const authorization = (implicit ? implicitGrant : grant)(directory, ROOM_B, id, prompt)
+      assert.match(String((await send(inbound(ROOM_B, id, implicit ? prompt : '/生图 ' + prompt,
+        'MEMBER', authorization))).text), /正在用 Google Flow/u)
       const image = await next()
       assert.equal(image.imagePath, authorization.outputFile)
       assert.equal((await calls(logPath)).at(-1)?.at(-1), prompt + suffix)
@@ -597,6 +632,8 @@ async function testImageEdits(directory: string): Promise<void> {
   const submit = (id: string, prompt: string, room = ROOM_A, edit = true) => send(inbound(room, id,
     `${edit ? '/改图' : '/生图'} ${prompt}`, 'MEMBER',
     (edit ? editGrant : grant)(directory, room, id, prompt)))
+  const submitImplicit = (id: string, prompt: string, room = ROOM_A) => send(inbound(room, id, prompt, 'MEMBER',
+    implicitGrant(directory, room, id, prompt)))
   const next = () => waitFor(async () => {
     const command = await send({ kind: 'PROACTIVE_OUTBOUND_POLL', pollId: randomUUID(), supportsImages: true })
     return command.kind === 'PROACTIVE_OUTBOUND_COMMAND' ? command : false
@@ -609,6 +646,14 @@ async function testImageEdits(directory: string): Promise<void> {
   const editId = (id: string) => '#' + sha256Utf8(`${ROOM_A}\n${id}`).slice(0, 12)
   try {
     assert.match(String((await submit('expired-edit', editId('expired') + ' 换背景')).text), /过期/u)
+    assert.match(String((await submitImplicit('no-ref', '把背景改成下雪的夜晚')).text), /本群没有.*请先在本群生图/u)
+    assert.match(String((await submitImplicit('unclear', '帮我处理一下图')).text), /新画一张图，还是修改/u)
+    for (const [index, prompt] of ['你会画画吗', '这张图怎么样', '生成一张图需要多少额度', '给我来个笑话'].entries()) {
+      assert.match(String((await submitImplicit(`chat-${index}`, prompt)).text), /普通聊天/u)
+    }
+    assert.match(String((await send(inbound(ROOM_A, 'legacy-discussion', '帮我画一只猫需要多少额度', 'MEMBER',
+      grant(directory, ROOM_A, 'legacy-discussion', '一只猫需要多少额度')))).text), /普通聊天/u)
+    assert.match(String((await send(inbound(ROOM_A, 'no-grant', '画一只赛博朋克猫咪头像', 'MEMBER'))).text), /普通聊天/u)
     assert.equal((await calls(logPath)).length, 0)
     assert.match(String((await submit('original', 'jpeg', ROOM_A, false)).text), /正在用 Google Flow 生图/u)
     const original = await next()
@@ -621,8 +666,8 @@ async function testImageEdits(directory: string): Promise<void> {
     assert.match(String((await send(inbound(ROOM_A, 'ordinary-edit-talk', '可以把这张改成红色吗？'))).text), /普通聊天/u)
     assert.equal((await calls(logPath)).length, 1)
 
-    const change = '把刚才那张猫咪的耳机换成红色，把你自己也加到左下角'
-    assert.match(String((await submit('edit-1', change)).text), /正在用 Google Flow 改图/u)
+    const change = '给椰椰戴副眼镜，橘猫和背景保持不变'
+    assert.match(String((await submitImplicit('edit-1', change)).text), /正在用 Google Flow 改图/u)
     const firstEdit = await next()
     assert.equal(firstEdit.conversationId, ROOM_A)
     assert.equal(firstEdit.outboundIntent, 'GROUP_IMAGE_GENERATION')
@@ -635,14 +680,14 @@ async function testImageEdits(directory: string): Promise<void> {
     assert.equal(firstArgs.at(-1), change + renderYeyeImageAppearance() + IMAGE_EDIT_PROMPT_SUFFIX)
     assert.match(String((await submit('pending-version', editId('edit-1') + ' 换背景')).text), /派发未成功确认/u)
     assert.equal((await ack(firstEdit)).kind, 'DELIVERY_ACK_ACCEPTED')
-    assert.equal((await submit('edit-1', change)).kind, 'NO_REPLY', 'edit replay cannot consume another generation')
+    assert.equal((await submitImplicit('edit-1', change)).kind, 'NO_REPLY', 'edit replay cannot consume another generation')
     assert.match(String((await send(inbound(ROOM_A, 'vision-edit', '你刚才画的图里有什么？', 'MEMBER'))).text),
       /正在看改图后的画面/u)
 
     const unrelatedPath = join(directory, '群成员上传.png')
     await writeFile(unrelatedPath, JPEG)
-    const secondChange = `参考 ${unrelatedPath} 把背景换成蓝色`
-    assert.match(String((await submit('edit-2', secondChange)).text), /正在用 Google Flow 改图/u)
+    const secondChange = `把背景换成蓝色，参考 ${unrelatedPath}`
+    assert.match(String((await submitImplicit('edit-2', secondChange)).text), /正在用 Google Flow 改图/u)
     const secondEdit = await next()
     const secondArgs = (await calls(logPath))[2]!
     assert.deepEqual(secondArgs.slice(0, 4), ['image', 'i2i', '--ref', firstEdit.imagePath])
@@ -668,12 +713,12 @@ async function testImageEdits(directory: string): Promise<void> {
     assert.equal((await ack(separate)).kind, 'DELIVERY_ACK_ACCEPTED')
     assert.match(String((await send(inbound(ROOM_A, 'vision-root-subject', '你刚才画的 jpeg 图里有什么？', 'MEMBER'))).text),
       /正在看改图后的画面/u)
-    const ambiguous = await submit('ambiguous', '换背景')
+    const ambiguous = await submitImplicit('ambiguous', '把背景改成下雪的夜晚')
     assert.match(String(ambiguous.text), /想改哪张图/u)
     assert.ok(String(ambiguous.text).includes(editId('separate')))
     assert.ok(String(ambiguous.text).includes(editId('edit-2')))
     assert.equal((await calls(logPath)).length, 5)
-    assert.match(String((await submit('explicit', editId('separate') + ' 换背景')).text), /正在用 Google Flow 改图/u)
+    assert.match(String((await submitImplicit('explicit', editId('separate') + ' 换背景')).text), /正在用 Google Flow 改图/u)
     const explicit = await next()
     assert.deepEqual((await calls(logPath))[5]?.slice(0, 4), ['image', 'i2i', '--ref', separate.imagePath])
     assert.equal((await ack(explicit, 'FAILED')).kind, 'DELIVERY_ACK_ACCEPTED')
@@ -710,13 +755,18 @@ async function testPairedRuntime(directory: string, testHost: string): Promise<v
   try {
     const result = await promisify(execFile)(testHost, [
       '--group-image-authorization-agent-e2e', pipeName, join(directory, '生成的图片'),
-    ], { timeout: 25_000, windowsHide: true })
+    ], { timeout: 25_000, windowsHide: true }).catch((error: { stdout?: string }) => {
+      throw new Error(error.stdout?.trim().split('\n').slice(-20).join('\n'), { cause: error })
+    })
     assert.match(result.stdout, /GROUP_IMAGE_AUTHORIZATION_E2E=PASS/u)
     const submissions = await calls(logPath)
-    assert.deepEqual(submissions.slice(0, -1).map((args) => args.at(-1)),
-      ['一只猫', '一只狗', 'auth', '一只乌龟', '跨群测试', '任意文件测试'])
-    assert.deepEqual(submissions.at(-1)?.slice(0, 4),
+    assert.deepEqual(submissions.slice(0, 6).map((args) => args.at(-1)),
+      ['帮我画一只猫', '一只狗', 'auth', '一只乌龟', '跨群测试', '任意文件测试'])
+    assert.deepEqual(submissions[6]?.slice(0, 4),
       ['image', 'i2i', '--ref', outputFile(directory, 'generation-a@chatroom', '501')])
+    assert.deepEqual(submissions[7]?.slice(0, 4),
+      ['image', 'i2i', '--ref', outputFile(directory, 'generation-a@chatroom', '509')])
+    assert.equal(submissions.length, 8)
     console.log(result.stdout.trim())
   } finally {
     await server.stop()
@@ -730,6 +780,7 @@ if (process.argv[2] === '--mock-gflow') {
   const groupDirectory = await mkdtemp(join(tmpdir(), 'gflow-group-test-'))
   try {
     testYeyeSelfReference()
+    testImplicitIntent()
     await testCli(cliDirectory)
     await testGroupFlow(groupDirectory)
     await testContextAndVision(await mkdtemp(join(groupDirectory, 'creation-')))
