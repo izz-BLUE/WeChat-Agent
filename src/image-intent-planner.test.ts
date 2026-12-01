@@ -61,6 +61,12 @@ try {
       { action: 'REQUEST_IMAGE', selector: 'CURRENT_REQUESTER' })
     assert.equal(calls, 1) // Protocol coverage only; the real model is not called.
   })
+  await test('an explicit reference to an Agent-generated image leaves Runtime image candidates untouched', async () => {
+    const planner = new ImageIntentPlanner(async () => { throw new Error('must not consult the Runtime image planner') })
+    for (const text of ['你刚才画的猫是什么表情？', '能说说刚生成的图里有什么吗？', '你上张图画得好奇怪。']) {
+      assert.deepEqual(await planner.plan(request(text), [], signal), { action: 'NONE', selector: 'UNSPECIFIED' })
+    }
+  })
   for (const text of ['你好', '今天天气不错', '图片缓存有效期是多少', '如何配置图片模型', '帮我生成一张图片']) {
     await test(`negative fixture remains NONE: ${text}`, async () => {
       const planner = new ImageIntentPlanner(async (_system, user) => {

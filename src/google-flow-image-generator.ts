@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { lstat, mkdir, open } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { access, lstat, mkdir, open, stat, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { sha256Utf8 } from './outbound-delivery.js'
@@ -16,7 +17,7 @@ export type FlowGenerationError =
   | 'MODEL_UNAVAILABLE' | 'NETWORK_ERROR' | 'TIMEOUT' | 'CLI_FAILED' | 'INVALID_IMAGE'
 
 type FlowGenerationResult =
-  | { success: true; imagePath: string }
+  | { success: true; imagePath: string; prompt: string }
   | { success: false; error: FlowGenerationError }
 
 export type FlowGenerationStart =
@@ -36,12 +37,24 @@ export class GoogleFlowImageGenerator {
   private activeTask: string | undefined
   public constructor(private readonly options: GoogleFlowImageGeneratorOptions) {}
 
+  public async isAvailable(): Promise<boolean> {
+    const { executable } = this.options
+    if (!isAbsolute(executable) || (process.platform === 'win32' && !/\.exe$/iu.test(executable))) return false
+    try {
+      await access(executable, constants.X_OK)
+      return (await stat(executable)).isFile()
+    } catch {
+      return false
+    }
+  }
+
   public async start(
     conversationId: string,
     messageId: string,
     prompt: string,
     outputFile: string,
     signal: AbortSignal,
+    refinePrompt?: () => Promise<string>,
   ): Promise<FlowGenerationStart> {
     const { executable, profile } = this.options
     if (!isAbsolute(executable) || (process.platform === 'win32' && !/\.exe$/iu.test(executable))) {
@@ -75,7 +88,10 @@ export class GoogleFlowImageGenerator {
     // on the resolved Profile, including for commands started in a terminal.
     if (this.activeTask !== undefined) return { status: 'GENERATION_FAILED', error: 'PROFILE_BUSY' }
     this.activeTask = taskKey
-    const completion = this.generate(prompt, profile, outputFile).finally(() => { this.activeTask = undefined })
+    const completion = (async () => {
+      const refinedPrompt = refinePrompt ? await Promise.resolve().then(refinePrompt).catch(() => prompt) : prompt
+      return this.generate(refinedPrompt, profile, outputFile)
+    })().finally(() => { this.activeTask = undefined })
     return { status: 'GENERATING', taskKey, completion }
   }
 
@@ -118,7 +134,7 @@ export class GoogleFlowImageGenerator {
       if (![outputFile, `${jpg}.jpg`, `${jpg}.jpeg`].includes(imagePath) || !await isSupportedImage(imagePath)) {
         return { success: false, error: 'INVALID_IMAGE' }
       }
-      return { success: true, imagePath }
+      return { success: true, imagePath, prompt }
     } catch {
       return { success: false, error: 'INVALID_IMAGE' }
     }
@@ -153,18 +169,23 @@ async function isSupportedImage(path: string): Promise<boolean> {
   if (!info.isFile() || info.size < 16) return false
   const file = await open(path, 'r')
   try {
-    if (path.endsWith('.png')) {
-      if (info.size < 45) return false
-      const { buffer: header, bytesRead } = await file.read(Buffer.alloc(24), 0, 24, 0)
-      const { buffer: end } = await file.read(Buffer.alloc(12), 0, 12, info.size - 12)
-      return bytesRead === 24 && header.subarray(0, 8).equals(PNG_SIGNATURE) &&
-        header.readUInt32BE(8) === 13 && header.toString('ascii', 12, 16) === 'IHDR' &&
-        header.readUInt32BE(16) > 0 && header.readUInt32BE(20) > 0 && end.equals(PNG_END)
-    }
-    const { buffer: header } = await file.read(Buffer.alloc(3), 0, 3, 0)
-    const { buffer: end } = await file.read(Buffer.alloc(2), 0, 2, info.size - 2)
-    return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff && end[0] === 0xff && end[1] === 0xd9
+    return await isSupportedFlowImage(file, path, info.size)
   } finally {
     await file.close()
   }
+}
+
+export async function isSupportedFlowImage(file: FileHandle, path: string, size: number): Promise<boolean> {
+  if (size < 16) return false
+  if (path.endsWith('.png')) {
+    if (size < 45) return false
+    const { buffer: header, bytesRead } = await file.read(Buffer.alloc(24), 0, 24, 0)
+    const { buffer: end } = await file.read(Buffer.alloc(12), 0, 12, size - 12)
+    return bytesRead === 24 && header.subarray(0, 8).equals(PNG_SIGNATURE) &&
+      header.readUInt32BE(8) === 13 && header.toString('ascii', 12, 16) === 'IHDR' &&
+      header.readUInt32BE(16) > 0 && header.readUInt32BE(20) > 0 && end.equals(PNG_END)
+  }
+  const { buffer: header } = await file.read(Buffer.alloc(3), 0, 3, 0)
+  const { buffer: end } = await file.read(Buffer.alloc(2), 0, 2, size - 2)
+  return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff && end[0] === 0xff && end[1] === 0xd9
 }

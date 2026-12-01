@@ -12,8 +12,14 @@ export const MAX_INBOUND_FRAME_BYTES = 4 * 1024 * 1024
 const MAX_BASE64_CHARS = 4 * Math.ceil(MAX_AGENT_IMAGE_BYTES / 3)
 
 export function validateAgentImage(image: AgentImageInput): void {
-  if (image.kind !== 'IMAGE' || !['CURRENT_REQUESTER', 'OTHER_MEMBER'].includes(image.senderRelation) || !(image.bytes instanceof Uint8Array) ||
-      image.bytes.length === 0 || image.bytes.length > MAX_AGENT_IMAGE_BYTES) {
+  if (image.kind !== 'IMAGE' || !['CURRENT_REQUESTER', 'OTHER_MEMBER'].includes(image.senderRelation)) {
+    throw new Error('INVALID_IMAGE_SIZE')
+  }
+  validateImageBytes(image)
+}
+
+export function validateImageBytes(image: Pick<AgentImageInput, 'mime' | 'bytes'>): void {
+  if (!(image.bytes instanceof Uint8Array) || image.bytes.length === 0 || image.bytes.length > MAX_AGENT_IMAGE_BYTES) {
     throw new Error('INVALID_IMAGE_SIZE')
   }
   const b = image.bytes

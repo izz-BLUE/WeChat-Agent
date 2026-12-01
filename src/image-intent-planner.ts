@@ -1,5 +1,6 @@
 import { config } from './config.js'
 import { canonicalUserText } from './canonical-user-text.js'
+import { generatedImageReference } from './group-image-creation.js'
 import { normalizeRawHookMessage, type RawHookMessage } from './message-contract.js'
 import { RequestDeadline, withRequestDeadline } from './request-deadline.js'
 import type { StructuredCompletion } from './web-search-planner.js'
@@ -85,6 +86,11 @@ export class ImageIntentPlanner {
     if (n.status !== 'VALID') return clarify
     const m = n.message
     const question = canonicalUserText(m.rawText, m.botMentionSpans, m.userContentSpan)
+    if (generatedImageReference(question) === 'EXPLICIT' &&
+        (!m.quotedContext || m.quotedContext.speakerRelation === 'ASSISTANT')) {
+      // Generated images are resolved locally on the regular inbound turn.
+      return { action: 'NONE', selector: 'UNSPECIFIED' }
+    }
     // Identity and snapshot tokens never enter the model, even if reflected by a chat participant.
     const privateValues = [request.snapshotToken, request.requestId, m.conversationId, m.requesterId, request.message.signature, request.message.wxid]
       .filter((v): v is string => typeof v === 'string' && v.length > 0)

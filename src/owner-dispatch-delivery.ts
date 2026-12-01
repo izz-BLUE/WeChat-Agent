@@ -48,24 +48,24 @@ export class OwnerDispatchDeliveryTracker {
   }
 
   /** Caller must first validate the ACK and the staged dispatch provenance. */
-  public settle(ack: OutboundDeliveryAck, image = false): void {
+  public settle(ack: OutboundDeliveryAck, image = false): OwnerDispatchDelivery | undefined {
     if (!ack.requestMessageId.startsWith('proactive:')) return
     const finish = this.pending.get(ack.requestMessageId.slice('proactive:'.length))
-    if (!finish) return
+    let delivery: OwnerDispatchDelivery
     if (ack.status !== 'FAILED') {
-      finish({ status: ack.status })
-      return
+      delivery = { status: ack.status }
+    } else if (image && ack.errorCode === 'NATIVE_TIMEOUT') {
+      delivery = { status: 'UNKNOWN' }
+    } else {
+      const errorCode = ack.errorCode === 'SEND_RATE_LIMITED' || ack.errorCode === 'SEND_DISABLED' ||
+        ack.errorCode === 'SEND_CIRCUIT_OPEN' ? ack.errorCode : 'SEND_FAILED'
+      delivery = { status: 'FAILED', errorCode,
+        ...(errorCode === 'SEND_RATE_LIMITED' && isSafeRetryAfterSeconds(ack.retryAfterSeconds)
+          ? { retryAfterSeconds: ack.retryAfterSeconds } : {}),
+      }
     }
-    if (image && ack.errorCode === 'NATIVE_TIMEOUT') {
-      finish({ status: 'UNKNOWN' })
-      return
-    }
-    const errorCode = ack.errorCode === 'SEND_RATE_LIMITED' || ack.errorCode === 'SEND_DISABLED' ||
-      ack.errorCode === 'SEND_CIRCUIT_OPEN' ? ack.errorCode : 'SEND_FAILED'
-    finish({ status: 'FAILED', errorCode,
-      ...(errorCode === 'SEND_RATE_LIMITED' && isSafeRetryAfterSeconds(ack.retryAfterSeconds)
-        ? { retryAfterSeconds: ack.retryAfterSeconds } : {}),
-    })
+    finish?.(delivery)
+    return delivery
   }
 }
 

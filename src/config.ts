@@ -1,6 +1,6 @@
 import 'dotenv/config'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { memoryFileIn } from './memory-store.js'
 import { validateRuntimeTimeZone } from './runtime-time.js'
 import { resolveInteractionCorpusDir } from './interaction-corpus.js'
@@ -62,11 +62,13 @@ export function resolveRestartContinuityFilePath(): string {
 const configuredSearchProvider = process.env.SEARCH_PROVIDER?.trim()
   || process.env.WEB_SEARCH_PROVIDER?.trim()
   || 'degoog'
+const restartContinuityFilePath = resolveRestartContinuityFilePath()
 
 export const config = {
   interactionCorpusEnabled: (process.env.WECHAT_INTERACTION_CORPUS_ENABLED ?? 'false').trim().toLowerCase() === 'true',
   interactionCorpusDir: resolveInteractionCorpusDir(),
-  restartContinuityFilePath: resolveRestartContinuityFilePath(),
+  restartContinuityFilePath,
+  generatedGroupImageFilePath: join(dirname(restartContinuityFilePath), 'generated-group-images.json'),
   puppet: process.env.WECHATY_PUPPET ?? 'xp',
   botMode: botMode as BotMode,
   botDisplayName: process.env.BOT_DISPLAY_NAME?.trim() || '椰椰',

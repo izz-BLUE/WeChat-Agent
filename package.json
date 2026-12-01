@@ -108,6 +108,7 @@
   },
   "dependencies": {
     "dotenv": "^17.4.2",
+    "jimp": "0.16.13",
     "wechaty": "^1.20.2",
     "wechaty-puppet-xp": "^2.2.0"
   },

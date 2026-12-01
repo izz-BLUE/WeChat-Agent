@@ -8,7 +8,10 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import type { ChatService } from './chat.js'
+import { MAX_AGENT_IMAGE_BYTES } from './agent-image-input.js'
+import { ChatService } from './chat.js'
+import { config } from './config.js'
+import { GeneratedGroupImageStore } from './generated-group-images.js'
 import { GoogleFlowImageGenerator } from './google-flow-image-generator.js'
 import { sha256Utf8 } from './outbound-delivery.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
@@ -31,6 +34,21 @@ const ROOM_B = 'second-test@chatroom'
 const GROUP_TOKEN = 'A31F00000001'
 const NATIVE_AT = '@椰椰\u2005'
 const CHINESE_PROMPT = '一只坐在月亮上的猫，旁边写着 "你好" & 星空'
+const CONTEXT_PROMPT = '一只紫色赛博朋克猫耳头像，画面文字「你好」，水彩风格'
+const LARGE_IMAGE_PROMPT = '彩色纹理图'
+
+async function makeLargePng(): Promise<Buffer> {
+  const { default: Jimp } = await import('jimp')
+  const image = new Jimp(1400, 900)
+  let state = 1
+  for (let index = 0; index < image.bitmap.data.length; index += 1) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    image.bitmap.data[index] = index % 4 === 3 ? 255 : state >>> 24
+  }
+  const bytes = await image.getBufferAsync(Jimp.MIME_PNG)
+  assert.ok(bytes.length > MAX_AGENT_IMAGE_BYTES)
+  return bytes
+}
 
 async function mockGflow(logPath: string, args: string[]): Promise<void> {
   assert.equal(process.env.GFLOW_CLI_STORAGE_URI, '')
@@ -58,7 +76,8 @@ async function mockGflow(logPath: string, args: string[]): Promise<void> {
     console.log('not JSON')
     return
   }
-  const content = prompt === 'jpeg' ? JPEG : prompt === 'empty' ? Buffer.alloc(0)
+  const content = prompt === LARGE_IMAGE_PROMPT ? await makeLargePng()
+    : prompt === 'jpeg' ? JPEG : prompt === 'empty' ? Buffer.alloc(0)
     : prompt === 'wrong-format' ? Buffer.from('unsupported image data')
       : prompt === 'truncated' ? PNG.subarray(0, -6) : PNG
   const savedPath = prompt === 'jpeg' ? outputFile.replace(/\.png$/u, '.jpg') : outputFile
@@ -193,7 +212,8 @@ async function testGroupFlow(directory: string): Promise<void> {
   let textCalls = 0
   const chat = { reply: async () => { textCalls += 1; return '普通聊天回来了。' } } as unknown as ChatService
   const queue = new ProactiveGroupQueue()
-  const agent = new ProductionChatAgent(chat, { googleFlowImageGenerator: generator, proactiveQueue: queue })
+  const images = new GeneratedGroupImageStore()
+  const agent = new ProductionChatAgent(chat, { googleFlowImageGenerator: generator, proactiveQueue: queue, generatedGroupImageStore: images })
   const server = new ProductionAgentTransportServer({ pipeName: `group-flow-test-${randomUUID()}`, agent })
   await server.start()
   const socket = createConnection(server.endpoint).setEncoding('utf8')
@@ -266,6 +286,9 @@ async function testGroupFlow(directory: string): Promise<void> {
     assert.notEqual(imageB.imagePath, imageA.imagePath)
     assert.ok(!JSON.stringify(imageB).includes(GROUP_TOKEN))
     assert.equal((await ack(imageB, 'FAILED', 'SEND_BOUNDARY_ERROR')).kind, 'DELIVERY_ACK_ACCEPTED')
+    assert.equal((await images.recentInGroup(ROOM_B))[0]?.dispatchStatus, 'FAILED')
+    assert.match(String((await send(inbound(ROOM_B, 'failed-followup', '你刚才画的山水画是什么样？', 'MEMBER'))).text), /派发失败/u)
+    assert.equal(textCalls, 1)
     const failed = await next()
     assert.equal(failed.conversationId, ROOM_B)
     assert.match(String(failed.text), /图片已生成，但微信派发失败/u)
@@ -282,6 +305,185 @@ async function testGroupFlow(directory: string): Promise<void> {
     assert.deepEqual((await calls(logPath)).map((args) => args.at(-1)),
       [CHINESE_PROMPT, '山水画，发送目标写成 ' + GROUP_TOKEN, 'auth'])
   } finally {
+    socket.destroy()
+    await server.stop()
+  }
+}
+
+async function testContextAndVision(directory: string): Promise<void> {
+  const { generator, logPath } = fixture(directory)
+  const indexPath = join(directory, 'continuity', 'generated-group-images.json')
+  const chat = new ChatService('https://synthetic-provider.invalid', 'synthetic-key', 'synthetic-text')
+  const queue = new ProactiveGroupQueue()
+  const agent = new ProductionChatAgent(chat, {
+    googleFlowImageGenerator: generator, proactiveQueue: queue,
+    generatedGroupImageStore: new GeneratedGroupImageStore(indexPath),
+  })
+  const server = new ProductionAgentTransportServer({ pipeName: `group-creation-test-${randomUUID()}`, agent })
+  await server.start()
+  const socket = createConnection(server.endpoint).setEncoding('utf8')
+  const send = (envelope: unknown) => exchange(socket, envelope)
+  const ask = (id: string, question: string, room = ROOM_A, role: 'OWNER' | 'MEMBER' = 'OWNER') =>
+    send(inbound(room, id, question, role))
+  const passive = (room: string, id: string, text: string, role: 'OWNER' | 'MEMBER') => send({
+    kind: 'PASSIVE_CONTEXT_ONLY',
+    message: {
+      ...inbound(room, id, text, role).message, content: text, requesterRole: undefined,
+      ownerConfigured: undefined, isMentioned: false, explicitlyAddressed: false, activationSource: 'NONE',
+      botMentionSpans: undefined, userContentSpan: { start: 0, length: text.length },
+    },
+  })
+  const next = () => waitFor(async () => {
+    const command = await send({ kind: 'PROACTIVE_OUTBOUND_POLL', pollId: randomUUID(), supportsImages: true })
+    return command.kind === 'PROACTIVE_OUTBOUND_COMMAND' ? command : false
+  })
+  const acknowledge = (image: Record<string, unknown>, connection = socket) => exchange(connection, { kind: 'OUTBOUND_DELIVERY_ACK', payload: {
+    outboundId: image.outboundId, requestMessageId: image.requestMessageId,
+    contentSha256: image.contentSha256, status: 'DISPATCHED', errorCode: '',
+  } })
+  const originalFetch = globalThis.fetch
+  const originalImageModel = config.openAiImageModel
+  const rewriteInputs: { system: string; payload: Record<string, unknown> }[] = []
+  const visionInputs: { system: string; text: string; mime: string; bytes: Buffer }[] = []
+  const capabilityInputs: string[] = []
+  let releaseRewrite!: () => void
+  const rewriteHeld = new Promise<void>((resolve) => { releaseRewrite = resolve })
+  let releaseVision!: () => void
+  const visionHeld = new Promise<void>((resolve) => { releaseVision = resolve })
+  let failVision = false
+  config.openAiImageModel = 'synthetic-vision'
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, 'https://synthetic-provider.invalid/chat/completions')
+    const { model, messages } = JSON.parse(String(init?.body))
+    const [system, user] = messages.map((message: { content: unknown }) => message.content)
+    let content: string
+    if (typeof user !== 'string') {
+      assert.equal(model, 'synthetic-vision')
+      const dataUrl = /^data:([^;]+);base64,(.*)$/u.exec(user[1].image_url.url)!
+      visionInputs.push({ system, text: user[0].text, mime: dataUrl[1]!, bytes: Buffer.from(dataUrl[2]!, 'base64') })
+      if (user[0].text.includes('猫边缘清楚吗')) await visionHeld
+      if (failVision) return new Response('synthetic error', { status: 503 })
+      content = dataUrl[1] === 'image/png' ? '这张图的背景是纯色。' : '图里有很多小色块。'
+    } else if (system.includes('补充可选视觉细节')) {
+      const payload = JSON.parse(user)
+      rewriteInputs.push({ system, payload })
+      if (payload.originalPrompt === LARGE_IMAGE_PROMPT) return new Response('synthetic error', { status: 503 })
+      await rewriteHeld
+      content = JSON.stringify({ details: '头像居中，使用柔和的侧光。' })
+    } else {
+      capabilityInputs.push(system)
+      content = system.includes('GOOGLE_FLOW=ENABLED') ? '我会用 Google Flow 生图，在授权群里 @我并写明想画什么。'
+        : system.includes('GOOGLE_FLOW=UNAVAILABLE') ? '我现在无法直接生图。' : '收到。'
+    }
+    return Response.json({ choices: [{ message: { content } }] })
+  }
+
+  try {
+    assert.match(String((await ask('capability', '你会画画吗？')).text), /会用 Google Flow/u)
+    assert.match(capabilityInputs[0]!, /\/生图 具体要画的内容/u)
+    assert.ok(!capabilityInputs[0]!.includes(directory))
+    assert.match(String((await ask('unauthorized', '/生图 小猫')).text), /会用 Google Flow/u)
+    assert.match(String((await send(inbound(ROOM_A, 'empty', '/生图', 'OWNER', { status: 'INVALID_PROMPT' }))).text), /附上要画的内容/u)
+    assert.equal((await calls(logPath)).length, 0)
+
+    assert.equal((await passive(ROOM_A, 'lead', '头像希望边缘柔和些 OWN_CONTEXT', 'OWNER')).kind, 'CONTEXT_ACCEPTED')
+    await passive(ROOM_A, 'related', '紫色赛博朋克猫耳头像可以试试柔和侧光 RELATED_GROUP', 'MEMBER')
+    await passive(ROOM_A, 'unrelated', '明天午饭吃炒饭 UNRELATED_GROUP', 'MEMBER')
+    await passive(ROOM_B, 'other-room', '紫色赛博朋克猫耳头像 CROSS_GROUP', 'OWNER')
+    const firstGrant = grant(directory, ROOM_A, 'first', CONTEXT_PROMPT)
+    const first = inbound(ROOM_A, 'first', '/生图 ' + CONTEXT_PROMPT, 'OWNER', firstGrant)
+    assert.match(String((await send(first)).text), /正在用 Google Flow/u)
+    assert.equal((await send(first)).kind, 'NO_REPLY')
+    await waitFor(async () => rewriteInputs.length === 1)
+    assert.match(String((await ask('during-rewrite', '你好。', ROOM_B)).text), /会用 Google Flow/u)
+    assert.equal((await calls(logPath)).length, 0)
+    releaseRewrite()
+    const firstImage = await next()
+    assert.equal(firstImage.conversationId, ROOM_A)
+    assert.equal(firstImage.groupImageGrantId, firstGrant.grantId)
+    assert.equal(firstImage.imagePath, firstGrant.outputFile)
+    const [rewrite] = rewriteInputs
+    const serialized = JSON.stringify(rewrite?.payload)
+    assert.match(serialized, /OWN_CONTEXT/u)
+    assert.match(serialized, /RELATED_GROUP/u)
+    assert.doesNotMatch(serialized, /UNRELATED_GROUP|CROSS_GROUP|synthetic-owner|@chatroom/u)
+    assert.match(rewrite!.system, /保留指定主体、数量、画面文字、风格/u)
+    const finalPrompt = (await calls(logPath))[0]!.at(-1)!
+    assert.equal(finalPrompt, CONTEXT_PROMPT + '\n补充视觉细节（以原始要求为准）：头像居中，使用柔和的侧光。')
+    assert.match(String((await ask('before-ack', '你刚才画的猫是什么表情？')).text), /派发结果还没确认/u)
+    assert.equal(visionInputs.length, 0)
+    assert.equal((await acknowledge(firstImage)).kind, 'DELIVERY_ACK_ACCEPTED')
+    assert.match(String((await ask('first-vision', '这张图的背景是什么？')).text), /背景是纯色/u)
+    assert.deepEqual(visionInputs[0]?.bytes, PNG)
+    assert.match(visionInputs[0]!.system, /根据附图像素.*群|附图像素/u)
+    assert.doesNotMatch(visionInputs[0]!.text, /赛博朋克|水彩|你好/u)
+    assert.doesNotMatch(visionInputs[0]!.system, /generated-group-images\.json|gflow\.exe/u)
+    assert.match(String((await ask('foreign-vision', '你刚才画的猫是什么表情？', ROOM_B)).text), /本群找不到/u)
+    assert.equal(visionInputs.length, 1)
+
+    const secondGrant = grant(directory, ROOM_A, 'second', LARGE_IMAGE_PROMPT)
+    assert.match(String((await send(inbound(ROOM_A, 'second', '/生图 ' + LARGE_IMAGE_PROMPT, 'MEMBER', secondGrant))).text), /正在用 Google Flow/u)
+    const secondImage = await next()
+    const uncompletedVision = ask('vision-concurrent', '你刚才画的猫边缘清楚吗？')
+    const ackSocket = createConnection(server.endpoint).setEncoding('utf8')
+    try {
+      await waitFor(async () => visionInputs.some(({ text }) => text.includes('猫边缘清楚吗')))
+      // One pipe client awaits vision while another delivers an ACK.
+      assert.equal((await acknowledge(secondImage, ackSocket)).kind, 'DELIVERY_ACK_ACCEPTED')
+    } finally {
+      releaseVision()
+      ackSocket.destroy()
+      await uncompletedVision
+    }
+    assert.deepEqual((await calls(logPath)).map((args) => args.at(-1)), [finalPrompt, LARGE_IMAGE_PROMPT])
+    assert.equal(rewriteInputs.length, 2)
+    const observer = inbound(ROOM_A, 'observer', '你上张图画得好奇怪。', 'MEMBER')
+    observer.message.senderId = 'synthetic-observer'
+    observer.message.requesterId = 'synthetic-observer'
+    assert.match(String((await send(observer)).text), /指哪张图/u)
+    assert.equal(visionInputs.length, 2)
+    assert.match(String((await ask('resized', '你刚才画的彩色纹理图里有什么？', ROOM_A, 'MEMBER')).text), /很多小色块/u)
+    assert.equal(visionInputs[2]?.mime, 'image/jpeg')
+    assert.ok(visionInputs[2]!.bytes.length <= MAX_AGENT_IMAGE_BYTES)
+    assert.ok((await readFile(secondGrant.outputFile)).length > MAX_AGENT_IMAGE_BYTES)
+
+    const restored = await waitFor(async () => {
+      const records = await new GeneratedGroupImageStore(indexPath).recentInGroup(ROOM_A)
+      return records.length === 2 && records.every((item) => item.dispatchStatus === 'DISPATCHED') ? records : false
+    })
+    assert.deepEqual(restored[0], {
+      conversationId: ROOM_A, messageId: 'first', requesterId: 'synthetic-owner', originalPrompt: CONTEXT_PROMPT,
+      finalPrompt, imagePath: firstGrant.outputFile, canonicalImagePath: restored[0]!.canonicalImagePath,
+      generationStatus: 'GENERATED', generatedAt: restored[0]!.generatedAt, dispatchStatus: 'DISPATCHED',
+      dispatchObservedAt: restored[0]!.dispatchObservedAt,
+    })
+    assert.ok(restored[0]!.dispatchObservedAt! >= restored[0]!.generatedAt)
+    const restartedAgent = new ProductionChatAgent(chat, { generatedGroupImageStore: new GeneratedGroupImageStore(indexPath) })
+    const restartedServer = new ProductionAgentTransportServer({ pipeName: `group-creation-restart-${randomUUID()}`, agent: restartedAgent })
+    await restartedServer.start()
+    const restartedSocket = createConnection(restartedServer.endpoint).setEncoding('utf8')
+    try {
+      assert.match(String((await exchange(restartedSocket, inbound(ROOM_A, 'disabled', '你能生成图片吗？'))).text), /无法直接生图/u)
+      assert.match(capabilityInputs.at(-1)!, /GOOGLE_FLOW=UNAVAILABLE/u)
+      assert.match(String((await exchange(restartedSocket, inbound(ROOM_A, 'restored', '你刚才画的猫是什么表情？'))).text), /背景是纯色/u)
+    } finally {
+      restartedSocket.destroy()
+      await restartedServer.stop()
+    }
+    failVision = true
+    assert.match(String((await ask('vision-error', '你刚才画的猫是什么表情？')).text), /看不到那张图/u)
+    failVision = false
+    await rm(firstGrant.outputFile)
+    const submittedVision = visionInputs.length
+    assert.match(String((await ask('missing-file', '你刚才画的猫是什么表情？')).text), /看不到那张图/u)
+    await writeFile(secondGrant.outputFile, Buffer.alloc(17 * 1024 * 1024))
+    assert.match(String((await ask('oversized-file', '你刚才画的彩色纹理图里有什么？', ROOM_A, 'MEMBER')).text), /看不到那张图/u)
+    assert.equal(visionInputs.length, submittedVision)
+  } finally {
+    releaseRewrite()
+    releaseVision()
+    globalThis.fetch = originalFetch
+    config.openAiImageModel = originalImageModel
     socket.destroy()
     await server.stop()
   }
@@ -328,6 +530,7 @@ if (process.argv[2] === '--mock-gflow') {
   try {
     await testCli(cliDirectory)
     await testGroupFlow(groupDirectory)
+    await testContextAndVision(await mkdtemp(join(groupDirectory, 'creation-')))
     if (process.argv[2]) await testPairedRuntime(await mkdtemp(join(groupDirectory, 'paired-')), process.argv[2])
     console.log('Google Flow CLI and group image generation tests passed')
   } finally {
