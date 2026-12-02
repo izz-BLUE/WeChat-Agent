@@ -16,7 +16,8 @@ import {
 } from './generated-group-images.js'
 import {
   generatedImageEditId, generatedImageReference, IMAGE_EDIT_PROMPT_SUFFIX, latestGeneratedImageVersions,
-  refineGroupImagePrompt, selectGeneratedImage, selectGeneratedImageForEdit, yeyeAppearanceForImagePrompt,
+  refineGroupImagePrompt, requiresGroupImageContext, resolveContextualGroupImagePrompt,
+  selectGeneratedImage, selectGeneratedImageForEdit, yeyeAppearanceForImagePrompt,
 } from './group-image-creation.js'
 import {
   OwnerChatGroupDispatchPlanner,
@@ -1775,23 +1776,38 @@ export class ProductionChatAgent implements AgentExecutor {
         return '改图失败，参考图的本地文件已丢失、不可读或格式无效。'
       }
     }
-    const appearance = yeyeAppearanceForImagePrompt(originalPrompt)
+    const needsContext = !edit && requiresGroupImageContext(originalPrompt)
+    const appearance = needsContext ? '' : yeyeAppearanceForImagePrompt(originalPrompt)
     const prompt = originalPrompt + appearance + (edit ? IMAGE_EDIT_PROMPT_SUFFIX : '')
-    const input = referencePath !== undefined ? { referencePath } : {
-      refinePrompt: async () => {
-        const context = this.groupContextAssembler.assemble({
-          groupConversationId: conversationId,
-          requesterIdentity: request.requesterId,
-          currentEventId: messageId,
-          currentTurn: question,
-          currentSpeakerLabel: question.senderName,
-        })
-        return refineGroupImagePrompt(this.chatService, originalPrompt, appearance, context, msgIdToken, guardValues(request))
+    const assembleContext = () => this.groupContextAssembler.assemble({
+      groupConversationId: conversationId,
+      requesterIdentity: request.requesterId,
+      currentEventId: messageId,
+      currentTurn: question,
+      currentSpeakerLabel: question.senderName,
+    })
+    const input = referencePath !== undefined ? { referencePath } : needsContext ? {
+      resolvePrompt: async (signal: AbortSignal) => {
+        const resolved = await resolveContextualGroupImagePrompt(
+          this.chatService, originalPrompt, assembleContext(), msgIdToken, guardValues(request), signal,
+        )
+        if (!resolved) return null
+        // The existing image index expects the executable base as a prefix and
+        // uses it as the subject description for later image references.
+        originalPrompt = resolved.basePrompt
+        return resolved.prompt
       },
+    } : {
+      refinePrompt: () => refineGroupImagePrompt(
+        this.chatService, originalPrompt, appearance, assembleContext(), msgIdToken, guardValues(request),
+      ),
     }
     const started = await withRequestDeadline(deadline, (signal) =>
       generator.start(conversationId, messageId, prompt, grant.outputFile, signal, input))
     if (started.status === 'DUPLICATE') return ''
+    if (started.status === 'NEEDS_CLARIFICATION') {
+      return '想让我画谁或画什么？有想保留的细节也告诉我一下吧。'
+    }
     if (started.status === 'GENERATION_FAILED') {
       this.logGroupImageGeneration(msgIdToken, started.status, started.error)
       return flowFailureReply(started.error, edit)
@@ -1807,8 +1823,7 @@ export class ProductionChatAgent implements AgentExecutor {
       if (!result.accepted) this.logGroupImageGeneration(msgIdToken, 'FAILED', result.reason)
     }
 
-    // The Runtime receives the initial response immediately. Only the detached
-    // task waits for Flow and for the existing poll/ACK delivery lifecycle.
+    // Only the detached task waits for Flow and the existing poll/ACK lifecycle.
     void started.completion.then(async (generated) => {
       if (!generated.success) {
         this.logGroupImageGeneration(msgIdToken, 'GENERATION_FAILED', generated.error)

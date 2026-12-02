@@ -86,11 +86,11 @@ Runtime 以 `supportsImages: true` 轮询时可以取出图片。图片复用 `P
 
 Runtime 核对可信用户正文、显式寻址、群准入配置和发送总开关。`AUTHORIZED` 授权 `/生图`，`EDIT_AUTHORIZED` 授权 `/改图`，两个显式命令直接执行。符合相同资格的自然语言先进入 `IMAGE_INTENT_REQUEST`，默认最多等五秒，Agent 的图片 Planner 结合当前正文和同群候选摘要返回一次结构化判断。Runtime 仅对有效的生成或改图决定签发 `PLANNED_GENERATE` 或 `PLANNED_EDIT` 许可。规划失败回到普通聊天。自然语言执行需要搭配此契约的 Agent 和 Runtime。
 
-Agent 获取有效授权后回复生成状态，后台调用一次 gflow，使用 `nano-pro`（Nano Banana Pro）、一张、`1:1`。CLI 超时为三分钟，同 Profile 繁忙时本次请求会收到提示。
+Agent 获取有效授权并确认生图需求完整后回复生成状态，后台调用一次 gflow，使用 `nano-pro`（Nano Banana Pro）、一张、`1:1`。CLI 超时为三分钟，同 Profile 繁忙时本次请求会收到提示。
 
 验证后的图片复用现有轮询队列，声明 `GROUP_IMAGE_GENERATION` 并回传 `groupImageGrantId`。Runtime 一次性消费五分钟许可，校验原始群、指定 PNG 或等价的 JPG 文件，再走既有 `UserTriggeredReply` 发送预算与 Native。生成失败可使用该许可发送一条原群提示。确认派发失败后，Runtime 可放行一条原群失败提示，仍受发送预算和总开关约束。图片成功回传 `DISPATCHED` ACK，ACK 超时记为派发未知。
 
-Agent 根据本地生图配置介绍 Google Flow 用法，具体指令仍须获得 Runtime 许可。获许可且完成任务去重后，Agent 用一次限时模型调用参考同群发起人的近期对话及有明确主题重叠的群聊内容。补充细节附在原始要求之后，失败时用原提示词。只输入空的 `/生图` 仍由 Runtime 返回 `INVALID_PROMPT`。
+Agent 根据本地生图配置介绍 Google Flow 用法，具体指令仍须获得 Runtime 许可。获许可且完成任务去重后，自足请求用一次限时模型调用补充视觉细节，失败时使用原提示词。依赖前文的请求用同一次调用从同群发起人与椰椰的近期对话补全主体、必要要求和视觉细节，再按解析出来的主体绑定官方形象。无法补全时先澄清，跳过 gflow。只输入空的 `/生图` 仍由 Runtime 返回 `INVALID_PROMPT`。
 
 生图关联保存在 `%LOCALAPPDATA%\WeChatAgent\continuity\generated-group-images.json`，最多保留 64 条近期记录，可查询范围为生成后两小时。记录包含原始请求、提示词、本地文件引用和已观察到的派发结果。派发通过校验后，可在同群 @ 椰椰追问画面细节。需配置 Agent 的 `OPENAI_IMAGE_MODEL`，使用现有 Provider。追问时临时读取图片像素，超过模型输入限制的受支持文件会尝试缩放；多图无法确定时会追问，文件丢失或视觉调用失败时会说明暂时看不到。图片本身不写入关联文件。
 

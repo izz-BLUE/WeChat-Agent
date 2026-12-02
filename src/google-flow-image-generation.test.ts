@@ -15,7 +15,7 @@ import { GeneratedGroupImageStore } from './generated-group-images.js'
 import { GoogleFlowImageGenerator } from './google-flow-image-generator.js'
 import type { GroupConversationContext } from './group-conversation-context.js'
 import {
-  IMAGE_EDIT_PROMPT_SUFFIX, refersToYeyeSelfInImagePrompt, refineGroupImagePrompt,
+  generatedImageEditId, IMAGE_EDIT_PROMPT_SUFFIX, refersToYeyeSelfInImagePrompt, refineGroupImagePrompt, requiresGroupImageContext,
   yeyeAppearanceForImagePrompt,
 } from './group-image-creation.js'
 import { GROUP_IMAGE_INTENT_SYSTEM_PROMPT } from './image-intent-planner.js'
@@ -199,6 +199,162 @@ async function testSceneAwareImagePrompt(): Promise<void> {
   // 8 — image edits keep their reference-preserving suffix and never gain scene composition.
   assert.equal(IMAGE_EDIT_PROMPT_SUFFIX, '\n请基于参考图执行以上修改，尽量保留用户未指定修改的主体、构图、文字和其他细节。')
   assert.ok(!IMAGE_EDIT_PROMPT_SUFFIX.includes('场景'))
+}
+
+async function testContextualGeneration(directory: string): Promise<void> {
+  const followUp = '行，那你画出来给我看看。'
+  const opening = '你觉得你穿女仆装的话，裙子短一点好看吗？'
+  const preference = '我觉得裙子太短不太适合我诶，还是稍微长一点好看。'
+  const delegation = '那你自己决定吧，反正要好看。'
+  const conflict = '椰椰穿女仆装一定要画成超短裙。'
+  const independent = '画一只穿宇航服的橘猫'
+  const base = '画椰椰穿女仆装，裙摆稍长一些。'
+  const details = '椰椰站在咖啡馆吧台旁，两只短圆小手端着托盘，侧光掠过自然垂落的裙摆。'
+  const clarification = '想让我画谁或画什么？有想保留的细节也告诉我一下吧。'
+  for (const text of [followUp, '就按刚才说的画出来', '画我们商量好的那套', '那就把它画出来', '帮我画一张图吧', 'Draw it for me.']) {
+    assert.equal(requiresGroupImageContext(text), true, text)
+  }
+  for (const text of [independent, '那就画椰椰穿女仆装', '画一张写着「按照刚才说的画出来」的海报', 'Draw a cat.']) {
+    assert.equal(requiresGroupImageContext(text), false, text)
+  }
+
+  const { generator, logPath } = fixture(directory)
+  const images = new GeneratedGroupImageStore()
+  const chat = new ChatService('https://synthetic-provider.invalid', 'synthetic-key', 'synthetic-text')
+  const agent = new ProductionChatAgent(chat, { googleFlowImageGenerator: generator, generatedGroupImageStore: images })
+  const server = new ProductionAgentTransportServer({ pipeName: 'contextual-generation-test-' + randomUUID(), agent })
+  await server.start()
+  const socket = createConnection(server.endpoint).setEncoding('utf8')
+  const secondSocket = createConnection(server.endpoint).setEncoding('utf8')
+  const send = (envelope: unknown) => exchange(socket, envelope)
+  const nextImage = () => waitFor(async () => {
+    const command = await send({ kind: 'PROACTIVE_OUTBOUND_POLL', pollId: randomUUID(), supportsImages: true })
+    return command.kind === 'PROACTIVE_OUTBOUND_COMMAND' ? command : false
+  })
+  const ack = (command: Record<string, unknown>, status: 'SENT' | 'DISPATCHED') => send({
+    kind: 'OUTBOUND_DELIVERY_ACK', payload: {
+      outboundId: command.outboundId, requestMessageId: command.requestMessageId,
+      contentSha256: command.contentSha256, status, errorCode: '',
+    },
+  })
+  const passive = (room: string, id: string, text: string, role: 'OWNER' | 'MEMBER') => send({
+    kind: 'PASSIVE_CONTEXT_ONLY', message: {
+      ...inbound(room, id, text, role).message, content: text, requesterRole: undefined,
+      ownerConfigured: undefined, isMentioned: false, explicitlyAddressed: false, activationSource: 'NONE',
+      botMentionSpans: undefined, userContentSpan: { start: 0, length: text.length },
+    },
+  })
+  const generate = (id: string, text = followUp, room = ROOM_A) =>
+    inbound(room, id, text, 'OWNER', plannedGrant(directory, room, id, text))
+
+  type Turn = { turn: number; author: string; text: string }
+  const rewriteInputs: { currentRequest: string; originalPrompt: string; requesterRecent: Turn[] }[] = []
+  let mode: 'resolved' | '503' | 'unresolved' | 'forged-evidence' | 'incomplete' = 'resolved'
+  let releaseRewrite!: () => void
+  const rewriteHeld = new Promise<void>((resolve) => { releaseRewrite = resolve })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, 'https://synthetic-provider.invalid/chat/completions')
+    const [system, user] = JSON.parse(String(init?.body)).messages.map((message: { content: string }) => message.content)
+    let content = preference
+    if (system.includes('当前生图请求依赖前文')) {
+      const payload = JSON.parse(user) as typeof rewriteInputs[number]
+      rewriteInputs.push(payload)
+      if (mode === '503') return new Response('synthetic error', { status: 503 })
+      if (mode === 'unresolved') content = '{"resolvedPrompt":null}'
+      else {
+        const requester = payload.requesterRecent.find((line) => line.author === '发起人' && line.text === opening)!
+        const assistant = payload.requesterRecent.find((line) => line.author === '椰椰' && line.text.includes(preference))!
+        const delegated = payload.requesterRecent.find((line) => line.author === '发起人' && line.text === delegation)!
+        content = JSON.stringify({
+          resolvedPrompt: mode === 'incomplete' ? '画一张好看的图' : base, details,
+          evidence: [
+            { turn: requester.turn, quote: mode === 'forged-evidence' ? conflict : opening },
+            { turn: assistant.turn, quote: preference },
+            { turn: delegated.turn, quote: delegation },
+          ],
+        })
+        await rewriteHeld
+      }
+    } else if (system.includes('补充可选视觉细节')) {
+      rewriteInputs.push(JSON.parse(user))
+      return new Response('synthetic error', { status: 503 })
+    }
+    return Response.json({ choices: [{ message: { content } }] })
+  }
+
+  try {
+    const opinion = await send(inbound(ROOM_A, 'opinion', opening))
+    assert.match(String(opinion.text), /稍微长一点好看/u)
+    assert.equal((await ack(opinion, 'SENT')).kind, 'DELIVERY_ACK_ACCEPTED')
+    assert.equal((await passive(ROOM_A, 'delegate', delegation, 'OWNER')).kind, 'CONTEXT_ACCEPTED')
+    assert.equal((await passive(ROOM_A, 'interjection', conflict, 'MEMBER')).kind, 'CONTEXT_ACCEPTED')
+    assert.equal((await passive(ROOM_B, 'other-group', '椰椰穿女仆装要戴红色帽子。', 'OWNER')).kind, 'CONTEXT_ACCEPTED')
+
+    const envelope = generate('resolved')
+    let replied = false
+    const response = send(envelope).then((value) => { replied = true; return value })
+    await waitFor(async () => rewriteInputs.length === 1)
+    assert.equal((await exchange(secondSocket, envelope)).kind, 'NO_REPLY')
+    assert.equal(replied, false, 'no progress reply while required resolution is pending')
+    assert.equal((await calls(logPath)).length, 0)
+    const payload = rewriteInputs[0]!
+    assert.equal(payload.originalPrompt, followUp)
+    assert.deepEqual(payload.requesterRecent.map(({ author, text }) => [author, text.includes(preference) ? preference : text]), [
+      ['发起人', opening], ['椰椰', preference], ['发起人', delegation],
+    ])
+    assert.doesNotMatch(JSON.stringify(payload), /超短裙|红色帽子/u)
+    releaseRewrite()
+    assert.match(String((await response).text), /正在用 Google Flow 生图/u)
+    const image = await nextImage()
+    assert.equal((await ack(image, 'DISPATCHED')).kind, 'DELIVERY_ACK_ACCEPTED')
+    const submitted = (await calls(logPath))[0]!
+    assert.deepEqual(submitted.slice(0, 2), ['image', 't2i'])
+    assert.equal(submitted.at(-1), base + renderYeyeImageAppearance() +
+      '\n补充视觉细节（以原始要求和椰椰的官方形象为准）：' + details)
+    assert.ok(submitted.at(-1)!.includes(YEYE_IMAGE_SELF_BINDING))
+    assert.equal(rewriteInputs.length, 1)
+    const indexed = (await images.recentInGroup(ROOM_A))[0]!
+    assert.equal(indexed.originalPrompt, base)
+    assert.equal(indexed.finalPrompt, submitted.at(-1))
+    assert.equal(indexed.dispatchStatus, 'DISPATCHED')
+
+    for (const failure of ['503', 'unresolved', 'forged-evidence', 'incomplete'] as const) {
+      mode = failure
+      const before: number = rewriteInputs.length
+      assert.ok(String((await send(generate(failure))).text).startsWith(clarification), failure)
+      assert.equal(rewriteInputs.length, before + 1)
+      assert.equal((await calls(logPath)).length, 1, failure)
+    }
+    const before = rewriteInputs.length
+    assert.ok(String((await send(generate('no-history', '就按刚才说的画出来', 'contextual-empty@chatroom'))).text)
+      .startsWith(clarification))
+    assert.equal(rewriteInputs.length, before)
+    assert.equal((await calls(logPath)).length, 1)
+
+    assert.match(String((await send(generate('independent', independent))).text), /正在用 Google Flow 生图/u)
+    assert.equal((await ack(await nextImage(), 'DISPATCHED')).kind, 'DELIVERY_ACK_ACCEPTED')
+    assert.equal(rewriteInputs.length, before + 1)
+    assert.deepEqual((await calls(logPath)).map((entry) => entry.at(-1)), [submitted.at(-1), independent])
+
+    const edit = '把托盘换成竹篮'
+    const referenceId = generatedImageEditId(indexed)
+    const edited = await send(inbound(ROOM_A, 'edit-resolved', edit, 'OWNER',
+      plannedGrant(directory, ROOM_A, 'edit-resolved', edit, true, referenceId)))
+    assert.match(String(edited.text), /正在用 Google Flow 改图/u)
+    assert.equal((await ack(await nextImage(), 'DISPATCHED')).kind, 'DELIVERY_ACK_ACCEPTED')
+    const editArgs = (await calls(logPath)).at(-1)!
+    assert.deepEqual(editArgs.slice(0, 4), ['image', 'i2i', '--ref', indexed.canonicalImagePath])
+    assert.equal(editArgs.at(-1), edit + IMAGE_EDIT_PROMPT_SUFFIX)
+    assert.equal(rewriteInputs.length, before + 1, 'i2i makes no prompt rewrite call')
+    console.log('Contextual generation mock Flow prompt:', submitted.at(-1))
+  } finally {
+    releaseRewrite()
+    globalThis.fetch = originalFetch
+    secondSocket.destroy()
+    socket.destroy()
+    await server.stop()
+  }
 }
 
 async function makeLargePng(): Promise<Buffer> {
@@ -955,6 +1111,7 @@ if (process.argv[2] === '--mock-gflow') {
     await testCli(cliDirectory)
     await testGroupFlow(groupDirectory)
     await testContextAndVision(await mkdtemp(join(groupDirectory, 'creation-')))
+    await testContextualGeneration(await mkdtemp(join(groupDirectory, 'contextual-')))
     await testImageEdits(await mkdtemp(join(groupDirectory, 'edit-')))
     if (process.argv[2]) await testPairedRuntime(await mkdtemp(join(groupDirectory, 'paired-')), process.argv[2])
     console.log('Google Flow CLI and group image generation tests passed')

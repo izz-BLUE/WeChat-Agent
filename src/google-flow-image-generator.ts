@@ -22,6 +22,7 @@ type FlowGenerationResult =
 
 export type FlowGenerationStart =
   | { status: 'DUPLICATE' }
+  | { status: 'NEEDS_CLARIFICATION' }
   | { status: 'GENERATION_FAILED'; error: FlowGenerationError }
   | { status: 'GENERATING'; taskKey: string; completion: Promise<FlowGenerationResult> }
 
@@ -34,8 +35,9 @@ interface GoogleFlowImageGeneratorOptions {
 }
 
 type GenerationInput =
-  | { refinePrompt: () => Promise<string>; referencePath?: never }
-  | { referencePath: string; refinePrompt?: never }
+  | { refinePrompt: () => Promise<string>; referencePath?: never; resolvePrompt?: never }
+  | { resolvePrompt: (signal: AbortSignal) => Promise<string | null>; referencePath?: never; refinePrompt?: never }
+  | { referencePath: string; refinePrompt?: never; resolvePrompt?: never }
 
 export class GoogleFlowImageGenerator {
   private activeTask: string | undefined
@@ -92,6 +94,17 @@ export class GoogleFlowImageGenerator {
     // on the resolved Profile, including for commands started in a terminal.
     if (this.activeTask !== undefined) return { status: 'GENERATION_FAILED', error: 'PROFILE_BUSY' }
     this.activeTask = taskKey
+    if (input?.resolvePrompt) {
+      // Keep the existing task reservation while resolving the required prompt.
+      // No CLI call or GENERATING response is possible until resolution succeeds.
+      const resolvePrompt = input.resolvePrompt
+      const resolved = await Promise.resolve().then(() => resolvePrompt(signal)).catch(() => null)
+      if (resolved === null || signal.aborted) {
+        this.activeTask = undefined
+        return signal.aborted ? { status: 'GENERATION_FAILED', error: 'TIMEOUT' } : { status: 'NEEDS_CLARIFICATION' }
+      }
+      prompt = resolved
+    }
     const completion = (async () => {
       const refinePrompt = input?.refinePrompt
       const refinedPrompt = refinePrompt ? await Promise.resolve().then(refinePrompt).catch(() => prompt) : prompt
