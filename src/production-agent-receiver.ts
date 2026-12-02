@@ -15,10 +15,9 @@ import {
   GeneratedGroupImageStore, generatedGroupImageReferencePath, readGeneratedGroupImage, type GeneratedGroupImageInput,
 } from './generated-group-images.js'
 import {
-  generatedImageReference, IMAGE_EDIT_PROMPT_SUFFIX, latestGeneratedImageVersions,
+  generatedImageEditId, generatedImageReference, IMAGE_EDIT_PROMPT_SUFFIX, latestGeneratedImageVersions,
   refineGroupImagePrompt, selectGeneratedImage, selectGeneratedImageForEdit, yeyeAppearanceForImagePrompt,
 } from './group-image-creation.js'
-import { routeAuthorizedImageGeneration, routeImageIntent } from './image-intent-routing.js'
 import {
   OwnerChatGroupDispatchPlanner,
   type OwnerChatGroupDispatchPlannerLike,
@@ -981,7 +980,20 @@ export class ProductionChatAgent implements AgentExecutor {
   public async planImageIntent(request: ImageIntentRequest, signal: AbortSignal): Promise<ImageIntentDecision> {
     const planner = new ImageIntentPlanner((system, user, deadline, token, phase, providerSignal) =>
       this.chatService.completeStructured(system, user, deadline, token, phase, providerSignal))
-    return planner.plan(request, this.ambient.recentEvents(request.message.conversationId!).map((line) => line.text), signal)
+    const room = request.message.conversationId!
+    const images = request.allowGeneration ? await this.generatedGroupImages?.recentInGroup(room) ?? [] : []
+    const byMessageId = new Map(images.map((image) => [image.messageId, image]))
+    const candidates = latestGeneratedImageVersions(images.filter((image) => image.dispatchStatus === 'DISPATCHED'))
+      .sort((first, second) => second.generatedAt - first.generatedAt).slice(0, 6).map((image) => {
+        const original = image.lineageMessageId ? byMessageId.get(image.lineageMessageId) : undefined
+        return {
+          id: generatedImageEditId(image),
+          description: original ? `${original.originalPrompt.slice(0, 140)}；本版修改：${image.originalPrompt.slice(0, 140)}`
+            : image.originalPrompt.slice(0, 280),
+          requestedByCurrentUser: image.requesterId === request.message.requesterId || original?.requesterId === request.message.requesterId,
+        }
+      })
+    return planner.plan(request, this.ambient.recentEvents(room).map((line) => line.text), signal, candidates)
   }
 
   public async complete(request: AgentRequest): Promise<string> {
@@ -1170,22 +1182,24 @@ export class ProductionChatAgent implements AgentExecutor {
     const groupImage = request.groupImageGeneration
     const addressedGroupText = !aliasWake && request.conversationType === 'GROUP' && request.explicitlyAddressed &&
       request.metadata.rawMessageType === SUPPORTED_TEXT_MESSAGE_TYPE
-    if (groupImage && addressedGroupText && currentRequestMedia === undefined &&
-        !request.quotedContext && userContentSpan.trust === 'VALID') {
+    const plannedGroupText = addressedGroupText && currentRequestMedia === undefined &&
+      !request.quotedContext && userContentSpan.trust === 'VALID'
+    if (groupImage && plannedGroupText) {
       if ('grantId' in groupImage) {
-        const intent = groupImage.status === 'IMPLICIT_AUTHORIZED' ? routeImageIntent(groupImage.prompt)
-          : groupImage.status === 'EDIT_AUTHORIZED' ? 'IMAGE_EDIT'
-          : routeAuthorizedImageGeneration(questionText)
-        if (intent === 'IMAGE_AMBIGUOUS') {
-          return '你想新画一张图，还是修改本群已有的图？请补充要画的内容或要修改的细节。'
-        }
-        if (intent !== 'CHAT') {
+        const body = questionText.replace(/^(?:@椰椰\s*)+/u, '').trimStart()
+        const edit = groupImage.status === 'PLANNED_EDIT' ||
+          (groupImage.status === 'EDIT_AUTHORIZED' && /^\/改图(?:\s|[：:]|$)/u.test(body))
+        const generate = groupImage.status === 'PLANNED_GENERATE' ||
+          (groupImage.status === 'AUTHORIZED' && /^\/生图(?:\s|[：:]|$)/u.test(body))
+        if (edit || generate) {
           if (!this.googleFlowImageGenerator) return '群聊生图当前未启用。'
           if (!isNativeGroupImageRecipient(request.conversationId)) return '当前群聊未获生图派发授权。'
-          return this.startGroupImageGeneration(this.googleFlowImageGenerator, request, groupImage, intent === 'IMAGE_EDIT',
+          return this.startGroupImageGeneration(this.googleFlowImageGenerator, request, groupImage, edit,
             question, deadline, msgIdToken)
         }
-      } else {
+      } else if (groupImage.status === 'PLANNED_CLARIFY') {
+        return '请补充想画的内容，或具体要改哪里。'
+      } else if (groupImage.status !== 'PLANNED_NONE' && groupImage.status !== 'PLANNED_VIEW') {
         if (!this.googleFlowImageGenerator) return '群聊生图当前未启用。'
         if (groupImage.status === 'INVALID_PROMPT') return '请在生图指令后附上要画的内容，最多 2000 字符。'
         if (groupImage.status === 'EDIT_INVALID_PROMPT') return '请在 /改图 后附上要修改的内容，最多 2000 字符。'
@@ -1356,7 +1370,9 @@ export class ProductionChatAgent implements AgentExecutor {
       this.context.append(request.conversationId, question, request.messageId)
     }
 
-    const generatedReference = this.generatedGroupImages && addressedGroupText &&
+    const plannedView = plannedGroupText && groupImage?.status === 'PLANNED_VIEW' ? groupImage : undefined
+    const generatedReference = plannedView ? 'PLANNED' : this.generatedGroupImages && addressedGroupText &&
+      groupImage?.status !== 'PLANNED_NONE' &&
       (!request.quotedContext || request.quotedContext.speakerRelation === 'ASSISTANT')
       ? generatedImageReference(question.text) : undefined
     // A trusted Runtime failure to select an image is not a question for the
@@ -1458,7 +1474,7 @@ export class ProductionChatAgent implements AgentExecutor {
     }
 
     if (generatedReference && (currentRequestMedia === undefined || generatedReference === 'EXPLICIT')) {
-      const imageReply = await this.replyAboutGeneratedImage(request, question, generatedReference, deadline)
+      const imageReply = await this.replyAboutGeneratedImage(request, question, generatedReference, deadline, plannedView?.referenceId)
       if (imageReply !== undefined) return imageReply
     }
 
@@ -1749,7 +1765,7 @@ export class ProductionChatAgent implements AgentExecutor {
     let referencePath: string | undefined
     if (edit) {
       const images = await this.generatedGroupImages?.recentInGroup(conversationId) ?? []
-      const selection = selectGeneratedImageForEdit(images, grant.prompt)
+      const selection = selectGeneratedImageForEdit(images, grant.prompt, grant.referenceId)
       if ('error' in selection) return selection.error
       originalPrompt = selection.prompt
       lineageMessageId = selection.image.lineageMessageId ?? selection.image.messageId
@@ -1830,8 +1846,9 @@ export class ProductionChatAgent implements AgentExecutor {
   private async replyAboutGeneratedImage(
     request: AgentRequest,
     question: GroupMessage,
-    reference: NonNullable<ReturnType<typeof generatedImageReference>>,
+    reference: NonNullable<ReturnType<typeof generatedImageReference>> | 'PLANNED',
     deadline: RequestDeadline,
+    referenceId?: string,
   ): Promise<string | undefined> {
     const images = await this.generatedGroupImages?.recentInGroup(request.conversationId) ?? []
     const versions = latestGeneratedImageVersions(images.filter((image) =>
@@ -1844,9 +1861,13 @@ export class ProductionChatAgent implements AgentExecutor {
         originalPrompt: original ? `${original.originalPrompt}\n${image.originalPrompt}` : image.originalPrompt,
       }
     })
-    const selected = selectGeneratedImage(candidates, request.requesterId, question.text)
+    const selected = reference === 'PLANNED'
+      ? referenceId === undefined
+        ? candidates.length > 1 ? 'AMBIGUOUS' : candidates[0]
+        : candidates.find(({ image }) => generatedImageEditId(image) === referenceId)
+      : selectGeneratedImage(candidates, request.requesterId, question.text)
     if (selected === 'AMBIGUOUS') return '你指哪张图？可以说一下画的是什么。'
-    if (!selected) return reference === 'EXPLICIT' ? '我在本群找不到对应的近期生图，暂时看不到画面。' : undefined
+    if (!selected) return reference !== 'DEICTIC' ? '我在本群找不到对应的近期生图，暂时看不到画面。' : undefined
     const { image } = selected
     if (image.dispatchStatus === 'FAILED') return '那张图已经生成，但微信派发失败了。'
     if (image.dispatchStatus !== 'DISPATCHED') return '那张图已经生成，微信派发结果还没确认。'

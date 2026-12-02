@@ -313,7 +313,9 @@ export class ProductionAgentTransportServer {
     }
 
     if (envelope.kind === IMAGE_INTENT_REQUEST) {
-      if (!config.imageSemanticAdmissionEnabled || !config.imageAdmissionEnabled || !config.openAiImageModel || !this.options.imageIntentHandler) {
+      const allowGeneration = envelope.allowGeneration === true && config.googleFlowImageEnabled
+      const canView = config.imageSemanticAdmissionEnabled && config.imageAdmissionEnabled && !!config.openAiImageModel
+      if ((!allowGeneration && (!canView || envelope.summary.observationCount === 0)) || !this.options.imageIntentHandler) {
         await this.writeResponse(socket, { kind: 'ERROR', code: 'IMAGE_INTENT_UNSUPPORTED' }, 'NONE')
         return
       }
@@ -324,7 +326,16 @@ export class ProductionAgentTransportServer {
         const budget = Math.min(config.imageIntentTimeoutMs, envelope.deadlineAtMs - Date.now())
         if (socket.destroyed || budget <= 0) throw new Error('IMAGE_INTENT_EXPIRED')
         const deadline = new RequestDeadline(budget)
-        const decision = parseImageIntentDecision(await withRequestDeadline(deadline, () => this.options.imageIntentHandler!(envelope, controller.signal), controller.signal))
+        const request = {
+          ...envelope,
+          allowGeneration: allowGeneration ? true as const : undefined,
+          summary: canView ? envelope.summary : {
+            observationCount: 0, availableCount: 0, currentRequesterCount: 0, otherMemberCount: 0, uncertain: false,
+          },
+        }
+        const decision = parseImageIntentDecision(await withRequestDeadline(deadline,
+          () => this.options.imageIntentHandler!(request, controller.signal), controller.signal), allowGeneration)
+        if (decision.action === 'REQUEST_IMAGE' && request.summary.observationCount === 0) throw new Error('NO_IMAGE_SNAPSHOT')
         if (!controller.signal.aborted) await this.writeResponse(socket, { kind: IMAGE_INTENT_DECISION,
           requestId: envelope.requestId, snapshotToken: envelope.snapshotToken, ...decision }, 'NONE')
       } catch {

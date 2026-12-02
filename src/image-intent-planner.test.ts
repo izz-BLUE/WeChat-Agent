@@ -83,6 +83,22 @@ try {
       assert.equal((await planner.plan(request(), [], signal)).action, 'CLARIFY'); assert.equal(calls, 1)
     })
   }
+  await test('combined planning requires capability and a presented reference', async () => {
+    const emptySummary = { observationCount: 0, availableCount: 0, currentRequesterCount: 0, otherMemberCount: 0, uncertain: false }
+    const wire = { ...request('把和上次一样的主角换成红衣。'), allowGeneration: true, summary: emptySummary }
+    const parsed = parseImageIntentRequest(wire as unknown as Record<string, unknown>)
+    const result = { action: 'IMAGE_EDIT', selector: 'UNSPECIFIED', referenceId: '123456abcdef' }
+    const candidate = { id: '123456abcdef', description: '穿宇航服的橘猫', requestedByCurrentUser: true }
+    let attempts = 0
+    const planner = new ImageIntentPlanner(async () => { attempts++; return JSON.stringify(result) })
+    assert.throws(() => parseImageIntentDecision(result))
+    assert.deepEqual(await planner.plan(parsed, [], signal, [candidate]), result)
+    assert.equal(attempts, 1)
+    assert.equal((await planner.plan(parsed, [], signal, [])).action, 'NONE')
+    assert.equal(attempts, 2)
+    assert.throws(() => parseImageIntentRequest({ ...wire, message: { ...wire.message,
+      groupImageGeneration: { status: 'PLANNED_GENERATE' } } }))
+  })
   await test('tokens and identities excluded; context and summary bounded', async () => {
     const input = request()
     const planner = new ImageIntentPlanner(async (_system, user) => {

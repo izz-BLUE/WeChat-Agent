@@ -84,7 +84,9 @@ Runtime 以 `supportsImages: true` 轮询时可以取出图片。图片复用 `P
 
 在 **Runtime** 启动环境设置 `WECHAT_GROUP_IMAGE_GENERATION_GROUPS`，值为以逗号分隔的原始 `@chatroom` ID。再设置 `WECHAT_GFLOW_IMAGE_DIRECTORY` 为 Agent 可写、Runtime 可读的本机盘符绝对目录，例如 Agent 项目下的 `.local\generated-images`。Runtime 为每条授权命令指定输出文件。同一测试群里的 Owner 与普通成员都可原生 @ 或手写 `@椰椰`，发送「帮我画一只坐在月亮上的猫」或「/生图 一只坐在月亮上的猫」。Owner Chat `/发图` 继续通过可信群目录选择目标。
 
-Runtime 在入站时核对可信用户正文、显式寻址、群准入配置和发送总开关。`groupImageGeneration.status=AUTHORIZED` 授权 `/生图`，`EDIT_AUTHORIZED` 授权 `/改图`，`IMPLICIT_AUTHORIZED` 为自然语言候选授予同样绑定原群和输出文件的许可。Agent 对候选用本地规则判断生图、改图、澄清或聊天。显式指令优先。执行时 Agent 立即回复生成状态，后台调用一次 gflow，使用 `nano-pro`（Nano Banana Pro）、一张、`1:1`。CLI 超时为三分钟，同 Profile 繁忙时本次请求会收到提示。隐式路由完整支持需要搭配此契约的 Agent 和 Runtime。
+Runtime 核对可信用户正文、显式寻址、群准入配置和发送总开关。`AUTHORIZED` 授权 `/生图`，`EDIT_AUTHORIZED` 授权 `/改图`，两个显式命令直接执行。符合相同资格的自然语言先进入 `IMAGE_INTENT_REQUEST`，默认最多等五秒，Agent 的图片 Planner 结合当前正文和同群候选摘要返回一次结构化判断。Runtime 仅对有效的生成或改图决定签发 `PLANNED_GENERATE` 或 `PLANNED_EDIT` 许可。规划失败回到普通聊天。自然语言执行需要搭配此契约的 Agent 和 Runtime。
+
+Agent 获取有效授权后回复生成状态，后台调用一次 gflow，使用 `nano-pro`（Nano Banana Pro）、一张、`1:1`。CLI 超时为三分钟，同 Profile 繁忙时本次请求会收到提示。
 
 验证后的图片复用现有轮询队列，声明 `GROUP_IMAGE_GENERATION` 并回传 `groupImageGrantId`。Runtime 一次性消费五分钟许可，校验原始群、指定 PNG 或等价的 JPG 文件，再走既有 `UserTriggeredReply` 发送预算与 Native。生成失败可使用该许可发送一条原群提示。确认派发失败后，Runtime 可放行一条原群失败提示，仍受发送预算和总开关约束。图片成功回传 `DISPATCHED` ACK，ACK 超时记为派发未知。
 
@@ -92,7 +94,7 @@ Agent 根据本地生图配置介绍 Google Flow 用法，具体指令仍须获�
 
 生图关联保存在 `%LOCALAPPDATA%\WeChatAgent\continuity\generated-group-images.json`，最多保留 64 条近期记录，可查询范围为生成后两小时。记录包含原始请求、提示词、本地文件引用和已观察到的派发结果。派发通过校验后，可在同群 @ 椰椰追问画面细节。需配置 Agent 的 `OPENAI_IMAGE_MODEL`，使用现有 Provider。追问时临时读取图片像素，超过模型输入限制的受支持文件会尝试缩放；多图无法确定时会追问，文件丢失或视觉调用失败时会说明暂时看不到。图片本身不写入关联文件。
 
-在同一测试群用 `@椰椰 /改图 把耳机换成红色` 或 `@椰椰 把背景改成下雪的夜晚` 发起改图。只有一组符合条件的生图时，椰椰取该组最近生成且已收到 `DISPATCHED` ACK 的版本。存在多组时，椰椰会给出近期候选，使用 `@椰椰 /改图 #图片编号 修改内容` 指定。Agent 校验原文件后用 `gflow image i2i --ref` 提交，按原样保留用户的修改要求，并提示 Flow 保留未指定修改的细节。每个派发成功的版本都有自己的两小时引用有效期。参考图不可用或 Flow 拒绝图生图时，本次改图失败。
+在同一测试群用 `@椰椰 /改图 把耳机换成红色` 或 `@椰椰 把背景改成下雪的夜晚` 发起改图。只有一组符合条件的生图时，椰椰取该组最近生成且已收到 `DISPATCHED` ACK 的版本。存在多组时，Planner 可以从提供的同群编号中选择。无法确定时，椰椰给出近期候选，可用 `@椰椰 /改图 #图片编号 修改内容` 指定。Agent 校验原文件后用 `gflow image i2i --ref` 提交，按原样保留用户的修改要求，并提示 Flow 保留未指定修改的细节。每个派发成功的版本都有自己的两小时引用有效期。参考图不可用或 Flow 拒绝图生图时，本次改图失败。
 
 Agent 处理派发 ACK 时只更新关联和调度本地写入。Runtime 的现有 Bridge 在同一连接上串行处理请求，视觉回复期间，同一 Bridge 的后续 ACK 可能等待连接空闲。
 

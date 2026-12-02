@@ -149,20 +149,23 @@ export function latestGeneratedImageVersions(images: readonly GeneratedGroupImag
   return [...latest.values()]
 }
 
-function generatedImageEditId(image: GeneratedGroupImage): string {
+export function generatedImageEditId(image: GeneratedGroupImage): string {
   return sha256Utf8(`${image.conversationId}\n${image.messageId}`).slice(0, 12)
 }
 
 export function selectGeneratedImageForEdit(
   images: readonly GeneratedGroupImage[],
   request: string,
+  referenceId?: string,
 ): { image: GeneratedGroupImage; prompt: string } | { error: string } {
   const noImage = '本群没有找到对应的近期生图。生图的引用有效期为两小时，原图可能已经过期。请先在本群生图，或用编号指定仍有效的图片。'
-  if (request.startsWith('#')) {
+  if (request.startsWith('#') || referenceId !== undefined) {
     const explicit = /^#([0-9a-f]{12})\s+([\s\S]+)$/iu.exec(request)
-    const prompt = explicit?.[2]?.trim()
-    if (!explicit || !prompt) return { error: '请在 /改图 后填写图片编号和修改内容，例如 /改图 #图片编号 把耳机换成红色。' }
-    const matching = images.filter((image) => generatedImageEditId(image) === explicit[1]!.toLowerCase())
+    if (request.startsWith('#') && !explicit?.[2]?.trim())
+      return { error: '请在 /改图 后填写图片编号和修改内容，例如 /改图 #图片编号 把耳机换成红色。' }
+    const prompt = explicit?.[2]?.trim() ?? request
+    const id = explicit?.[1]?.toLowerCase() ?? referenceId
+    const matching = images.filter((image) => generatedImageEditId(image) === id)
     if (matching.length > 1) return { error: '这个编号对应多张图，请重新生成要修改的图片。' }
     const image = matching[0]
     if (!image) return { error: noImage }

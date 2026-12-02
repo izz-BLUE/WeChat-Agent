@@ -3,23 +3,35 @@ export const SUPPORTED_QUOTED_TEXT_MESSAGE_TYPE = 49
 export const MAX_QUOTED_CONTEXT_CHARACTERS = 4096
 
 export type GroupImageGenerationAdmission =
-  | { status: 'NOT_AUTHORIZED' | 'INVALID_PROMPT' | 'EDIT_INVALID_PROMPT' | 'BUSY' }
-  | { status: 'AUTHORIZED' | 'EDIT_AUTHORIZED' | 'IMPLICIT_AUTHORIZED'; grantId: string; prompt: string; outputFile: string }
+  | { status: 'NOT_AUTHORIZED' | 'INVALID_PROMPT' | 'EDIT_INVALID_PROMPT' | 'BUSY' | 'PLANNED_CLARIFY' | 'PLANNED_NONE' }
+  | { status: 'PLANNED_VIEW'; referenceId?: string }
+  | { status: 'AUTHORIZED' | 'EDIT_AUTHORIZED' | 'PLANNED_GENERATE' | 'PLANNED_EDIT'; grantId: string; prompt: string; outputFile: string; referenceId?: string }
+
+export function isGroupImageReferenceId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{12}$/u.test(value)
+}
 
 export function isGroupImageGrantId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{32}$/u.test(value)
 }
 
 function normalizeGroupImageGeneration(value: unknown): GroupImageGenerationAdmission {
-  const wire = value as Partial<{ status: unknown; grantId: unknown; prompt: unknown; outputFile: unknown }> | null
-  if (wire?.status === 'INVALID_PROMPT' || wire?.status === 'EDIT_INVALID_PROMPT' || wire?.status === 'BUSY') {
+  const wire = value as Partial<{ status: unknown; grantId: unknown; prompt: unknown; outputFile: unknown; referenceId: unknown }> | null
+  if (wire?.status === 'INVALID_PROMPT' || wire?.status === 'EDIT_INVALID_PROMPT' || wire?.status === 'BUSY' ||
+      wire?.status === 'PLANNED_CLARIFY' || wire?.status === 'PLANNED_NONE') {
     return { status: wire.status }
   }
-  if ((wire?.status === 'AUTHORIZED' || wire?.status === 'EDIT_AUTHORIZED' || wire?.status === 'IMPLICIT_AUTHORIZED') &&
+  if (wire?.status === 'PLANNED_VIEW' && (wire.referenceId === undefined || isGroupImageReferenceId(wire.referenceId))) {
+    return { status: wire.status, referenceId: wire.referenceId }
+  }
+  if ((wire?.status === 'AUTHORIZED' || wire?.status === 'EDIT_AUTHORIZED' ||
+      wire?.status === 'PLANNED_GENERATE' || wire?.status === 'PLANNED_EDIT') &&
       isGroupImageGrantId(wire.grantId) &&
       typeof wire.prompt === 'string' && wire.prompt.trim() && wire.prompt.length <= 2000 &&
-      !wire.prompt.includes('\0') && typeof wire.outputFile === 'string') {
-    return { status: wire.status, grantId: wire.grantId, prompt: wire.prompt, outputFile: wire.outputFile }
+      !wire.prompt.includes('\0') && typeof wire.outputFile === 'string' &&
+      (wire.referenceId === undefined || (wire.status === 'PLANNED_EDIT' && isGroupImageReferenceId(wire.referenceId)))) {
+    return { status: wire.status, grantId: wire.grantId, prompt: wire.prompt, outputFile: wire.outputFile,
+      referenceId: typeof wire.referenceId === 'string' ? wire.referenceId : undefined }
   }
   return { status: 'NOT_AUTHORIZED' }
 }
