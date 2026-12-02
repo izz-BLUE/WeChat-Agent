@@ -31,15 +31,24 @@ function jsonResponse(payload: unknown): Response {
 const options = { maxResults: 3, timeoutMs: 100, mode: 'GENERAL' as const }
 
 type ProductionSearchFields = {
-  webSearchPlanner: unknown | null
+  plannerAvailable: boolean
   configuredSearchProvider: (WebSearchProvider & { providerName?: string }) | null
   configuredSearchFallbackProvider: (WebSearchProvider & { providerName?: string }) | null
   tavilyWebSearchProvider: (WebSearchProvider & { providerName?: string }) | null
   searxngWebSearchProvider: (WebSearchProvider & { providerName?: string }) | null
 }
 
+// The receiver still owns provider wiring; the search executor owns the
+// provider seats. This projection reads those seats without a test-only hook.
 function productionSearchFields(agent: unknown): ProductionSearchFields {
-  return agent as ProductionSearchFields
+  const search = (agent as { webSearch: Record<string, unknown> }).webSearch
+  return {
+    plannerAvailable: (search as { plannerAvailable: boolean }).plannerAvailable,
+    configuredSearchProvider: search.configuredSearchProvider as ProductionSearchFields['configuredSearchProvider'],
+    configuredSearchFallbackProvider: search.configuredSearchFallbackProvider as ProductionSearchFields['configuredSearchFallbackProvider'],
+    tavilyWebSearchProvider: search.tavilyWebSearchProvider as ProductionSearchFields['tavilyWebSearchProvider'],
+    searxngWebSearchProvider: search.searxngWebSearchProvider as ProductionSearchFields['searxngWebSearchProvider'],
+  }
 }
 
 function createRoutedAgent(): ProductionSearchFields {
@@ -209,7 +218,7 @@ await test('production factory routes configured providers and keeps disabled se
     console.log = () => undefined
     Object.assign(config, baseConfig)
     const disabled = createRoutedAgent()
-    assert.equal(disabled.webSearchPlanner, null)
+    assert.equal(disabled.plannerAvailable, false)
     assert.equal(disabled.configuredSearchProvider, null)
     assert.equal(disabled.configuredSearchFallbackProvider, null)
     assert.equal(disabled.tavilyWebSearchProvider, null)
@@ -228,7 +237,7 @@ await test('production factory routes configured providers and keeps disabled se
 
     Object.assign(config, { ...baseConfig, webSearchEnabled: true, searxngEnabled: true })
     const degoog = createRoutedAgent()
-    assert.equal(degoog.webSearchPlanner !== null, true)
+    assert.equal(degoog.plannerAvailable, true)
     assert.equal(degoog.configuredSearchProvider?.providerName, 'degoog')
     assert.equal(degoog.configuredSearchFallbackProvider?.providerName, 'searxng')
     assert.equal(degoog.tavilyWebSearchProvider, null)

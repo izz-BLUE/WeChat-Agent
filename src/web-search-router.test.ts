@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { classifyWebSearchShadowCandidate as classify, WEB_SEARCH_SHADOW_LIMITS, type WebSearchShadowInput } from './web-search-router.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
+import { WebSearchExecutor, type WebSearchExecutionRequest } from './web-search-executor.js'
 import { ChatService, type ChatRequestContext } from './chat.js'
 import type { AgentRequest } from './agent-adapter.js'
 import { WebSearchPlanner, type WebSearchDecision, type WebSearchPlanInput, type WebSearchPlannerLike } from './web-search-planner.js'
@@ -181,20 +182,29 @@ await test('fallback provider call count stays one and abstention is excluded fr
   assert.ok(!events[0].includes('QUESTION_SENTINEL')); assert.ok(!events[0].includes('QUOTE_SENTINEL'))
 }))
 
-// Exercise the existing private seam without adding a production test hook.
-type Resolve = (...args: unknown[]) => Promise<{ plannerAction: string; context?: unknown }>
+// The search stage is now a public module boundary, so these cases drive it
+// directly instead of casting into a receiver-private method.
+function searchRequest(overrides: Partial<WebSearchExecutionRequest> = {}): WebSearchExecutionRequest {
+  return {
+    question: '2+3', recentContext: [], ambient: [], authorizedMemory: [],
+    activeContext: { currentRequester: [], otherMembers: [] },
+    conversationType: 'GROUP', quotedContext: null,
+    runtimeTime: TIME, deadline: new RequestDeadline(50_000), msgIdToken: 'abcdef',
+    forbiddenValues: [], ...overrides,
+  }
+}
+const idleCompletion = async (): Promise<string> => ''
 await test('forced recovery skips classifier and Planner; original absolute deadline unchanged', async () => capture(async (lines) => {
   let calls = 0
   let routerReads = 0
   const planner: WebSearchPlannerLike = { plan: async () => { calls += 1; return { result: 'PASS', decision: DIRECT } } }
-  const agent = new ProductionChatAgent(new ChatService('https://provider.invalid', 'test', 'test'), { webSearchPlanner: planner })
+  const executor = new WebSearchExecutor({ planner, completeStructured: idleCompletion })
   const deadline = new RequestDeadline(50_000)
   const poisoned = new Proxy(input(), { get() { routerReads += 1; throw new Error('MUST_NOT_CLASSIFY') } })
   const forced = { ...SEARCH }
-  const resolved = await (agent as unknown as { resolveWebSearch: Resolve }).resolveWebSearch(
-    '2+3', [], [], [], { currentRequester: [], otherMembers: [] }, { continuity: 'NONE' }, request(), TIME, deadline,
-    'abcdef', undefined, forced, poisoned,
-  )
+  const resolved = await executor.execute(searchRequest({
+    deadline, forcedDecision: forced, shadowInput: poisoned,
+  }))
   assert.equal(resolved.plannerAction, 'SEARCH'); assert.equal(calls, 0); assert.equal(routerReads, 0)
   assert.equal(shadowLines(lines).length, 0); assert.deepEqual(forced, SEARCH)
   assert.equal(deadline.deadlineAt, deadline.startedAt + 50_000)
@@ -203,9 +213,8 @@ await test('Planner deadline exception remains exception with unavailable shadow
   let now = 0
   const deadline = new RequestDeadline(1000, () => now)
   const planner: WebSearchPlannerLike = { plan: async () => { now = 1001; throw new RequestDeadlineExceededError('WEB_SEARCH_PLANNER') } }
-  const agent = new ProductionChatAgent(new ChatService('https://provider.invalid', 'test', 'test'), { webSearchPlanner: planner })
-  await assert.rejects((agent as unknown as { resolveWebSearch: Resolve }).resolveWebSearch('2+3', [], [], [],
-    { currentRequester: [], otherMembers: [] }, { continuity: 'NONE' }, request(), TIME, deadline, 'abcdef', undefined, undefined, input()), RequestDeadlineExceededError)
+  const executor = new WebSearchExecutor({ planner, completeStructured: idleCompletion })
+  await assert.rejects(executor.execute(searchRequest({ deadline, shadowInput: input() })), RequestDeadlineExceededError)
   assert.ok(shadowLines(lines)[0].includes('plannerAction=UNAVAILABLE')); assert.equal(deadline.deadlineAt, 1000)
 }))
 await test('already handled Memory retains zero Planner and zero shadow calls', async () => capture(async (lines) => {
@@ -222,14 +231,14 @@ await test('already handled Memory retains zero Planner and zero shadow calls', 
 await test('each contextual abstention emits only safe metadata and preserves Planner call', async () => capture(async (lines) => {
   let calls = 0
   const planner: WebSearchPlannerLike = { plan: async () => { calls += 1; return { result: 'PASS', decision: DIRECT } } }
-  const agent = new ProductionChatAgent(new ChatService('https://provider.invalid', 'test', 'test'), { webSearchPlanner: planner })
+  const executor = new WebSearchExecutor({ planner, completeStructured: idleCompletion })
   const patches: Partial<WebSearchShadowInput>[] = EVIDENCE_KEYS.map((key) => ({ [key]: ['PRIVATE_CONTEXT_SENTINEL'] }))
   patches.push({ quotedContext: { text: 'PRIVATE_QUOTE_SENTINEL' } })
   for (const patch of patches) {
     const before = calls
-    const resolved = await (agent as unknown as { resolveWebSearch: Resolve }).resolveWebSearch('2+3', [], [], [],
-      { currentRequester: [], otherMembers: [] }, { continuity: 'NONE' }, request(), TIME,
-      new RequestDeadline(50_000), 'abcdef', undefined, undefined, { ...input(), ...patch })
+    const resolved = await executor.execute(searchRequest({
+      deadline: new RequestDeadline(50_000), shadowInput: { ...input(), ...patch },
+    }))
     assert.equal(calls - before, 1); assert.equal(resolved.plannerAction, 'DIRECT')
   }
   assert.equal(shadowLines(lines).length, patches.length)

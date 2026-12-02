@@ -38,6 +38,12 @@ Degoog 使用本机 `/api/search?q=...&lang=zh` 接口；Tavily 使用 `/search`
 
 模型只能用 `[S1]` 这类标记引用检索结果。Runtime 使用 source marker 完成 grounding 校验，发送前移除 marker；来源元数据保留在内部 grounding/diagnostic 链路中，默认不附加到最终群聊回复。模型伪造的 URL 和无效 marker 仍会被清理。有搜索结果但无法可靠对应来源时，系统会进行一次有限的 grounding repair；仍失败则不把不可靠结论伪装成有来源的事实。
 
+## 执行与预算归属
+
+`src/web-search-executor.ts` 的 `WebSearchExecutor` 拥有搜索执行策略：Planner 决策（含 shadow 对照诊断）、provider 选择与 fallback、首轮主/备查询、网页证据补充、检索质量评估、二轮质量重试、搜索阶段预算与最终回答预留，以及 DIRECT 草稿的 adaptive recovery 入口。
+
+`ProductionChatAgent` 只决定本轮是否需要发起搜索、提供请求上下文与请求级 deadline，然后消费 `WebSearchContext` 交给 `ChatService`。它不再直接调度主备查询、质量重试或搜索预算。`ChatService` 仍决定何时请求一次草稿恢复检索；是否执行、执行几次、如何计费由搜索模块按原有规则判断。首轮检索与草稿恢复共用同一执行实现，但两者保留各自的准入条件和预算下限。
+
 ## 启用前检查
 
 ```dotenv

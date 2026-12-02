@@ -1,9 +1,11 @@
 import { strict as assert } from 'node:assert'
+import { readFileSync } from 'node:fs'
 import { appendGroundedSources, enrichWebSearchResultsWithPageEvidence, extractWebPageText, fetchWebPage, inspectGroundedSources, rankWebSearchResults, SearXNGWebSearchProvider, TavilyWebSearchProvider, WebSearchError, buildWebSearchContext, normalizeWebSearchResults, type GroundedSourceUsage, type WebPageDnsLookup, type WebPageFetchImplementation, type WebSearchProvider, type WebSearchRequest, type WebSearchResult } from './web-search.js'
 import { formatWebSearchDecisionProtocol, WebSearchPlanner, parseWebSearchDecisionProtocol, type WebSearchPlanInput, type WebSearchPlannerLike } from './web-search-planner.js'
 import { buildSystemPrompt, ChatService, type ChatRequestContext } from './chat.js'
 import type { GroupMessage } from './context.js'
-import { calculateSearchProviderFallbackBudget, MIN_ALT_QUERY_SEARCH_BUDGET_MS, MIN_SEARCH_FALLBACK_BUDGET_MS, ProductionChatAgent, REQUEST_FAILURE_FALLBACK_REPLY } from './production-agent-receiver.js'
+import { ProductionChatAgent, REQUEST_FAILURE_FALLBACK_REPLY } from './production-agent-receiver.js'
+import { calculateSearchProviderFallbackBudget, MIN_ALT_QUERY_SEARCH_BUDGET_MS, MIN_SEARCH_FALLBACK_BUDGET_MS } from './web-search-executor.js'
 import { YEYE_REPLY_SIGNATURE } from './chat-renderer.js'
 import { mapAgentResponse, type AgentRequest } from './agent-adapter.js'
 import { extractFinalAnswer, ProviderControlMarkupError } from './final-answer.js'
@@ -2789,6 +2791,21 @@ async function main(): Promise<void> {
       'planner contract lacks the fresh-fact-over-stale-memory rule')
     check(plannerSystem.includes('NEWS_RECENT SEARCH 必须输出：SEARCH_MODE=NEWS_RECENT、RECENCY_WINDOW=DAY_1 或 RECENCY_WINDOW=DAY_3'),
       'planner contract lacks the news recency window mapping')
+  })
+
+  await test('search execution strategy is owned by the search module', () => {
+    const receiver = readFileSync(new URL('../src/production-agent-receiver.ts', import.meta.url), 'utf8')
+    const executor = readFileSync(new URL('../src/web-search-executor.ts', import.meta.url), 'utf8')
+    for (const owned of ['executeWebSearchQuery', 'evaluateRetrievalQuality', 'enrichPageEvidence',
+      'executeRetrievalRetry', 'allowSearchProviderFallback', 'withSearchStageBudget',
+      'MIN_RETRIEVAL_RETRY_BUDGET_MS']) {
+      check(!receiver.includes(owned), `receiver regained search execution primitive: ${owned}`)
+      check(executor.includes(owned), `search module lost its own primitive: ${owned}`)
+    }
+    check(receiver.includes('this.webSearch.execute(') && receiver.includes('this.webSearch.recover('),
+      'receiver no longer starts a search stage through the search module')
+    check(!executor.includes("from './production-agent-receiver.js'"),
+      'search module must not depend on the receiver')
   })
 
   console.log(`[WEB_SEARCH_TEST_SUMMARY] cases=${cases} failures=${failures}`)
