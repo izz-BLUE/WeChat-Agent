@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert'
-import { buildProviderControlRepairSystemPrompt, buildRewriteSystemPrompt, buildSystemPrompt, ChatService, type ChatRequestContext } from './chat.js'
+import { buildProviderControlRepairSystemPrompt, buildRewriteSystemPrompt, buildSystemPrompt, buildUserPrompt, ChatService, type ChatRequestContext } from './chat.js'
 import { createTrustedAssistantRuntimeFacts } from './assistant-identity.js'
 import { toAgentRequest } from './agent-adapter.js'
 import { normalizeRawHookMessage } from './message-contract.js'
@@ -47,7 +47,7 @@ await test('advice-and-persona-policy-is-shared-by-all-generation-paths', () => 
 })
 
 await test('default-direct-answer', () => {
-  includes('先直接回答', '不使用客服式开场', '能直接回答就不要先铺垫')
+  includes('先直接回答', '避免客服或报告套话', '不先做礼貌确认或无信息附和')
 })
 
 const forbiddenIdentity = /AI|人工智能|机器人|模型|助手|服务器|程序|Agent/iu
@@ -148,7 +148,8 @@ await test('tidal-shop-background-is-stable-and-non-authoritative', () => {
   )
   assert(!systemPrompt.includes('最初是运行在服务器上的'), 'legacy technical origin survived')
   assert(!systemPrompt.includes('服务器机房'), 'legacy machine-room background survived')
-  assert(systemPrompt.includes('smart、casual、slightly playful'), 'persona baseline was lost beside the background')
+  assert(systemPrompt.includes('平时说话随意，也不爱说教') && systemPrompt.includes('偶尔嘴贫或轻轻吐槽'),
+    'persona voice was lost beside the background')
   assert(systemPrompt.includes('Creator display name 是另一条独立的可信运行时事实'), 'Creator runtime boundary was lost')
   assert(systemPrompt.includes('Owner display name 是可信运行时事实'), 'Owner runtime boundary was lost')
   assert(systemPrompt.includes('只根据当前请求、Runtime 提供的 Recent/Ambient Context 和已授权 Memory'),
@@ -275,27 +276,73 @@ for (const [index, scenario] of acceptanceScenarios.entries()) {
 }
 
 await test('no-automatic-understanding-preface', () => {
-  includes('不重复用户问题', '不先礼貌确认再回答', '“我理解你的意思”“当然可以”“没问题”不作为自动开场')
+  includes('不重复用户问题', '不先做礼貌确认或无信息附和', '确认本身有用时可以简短确认')
 })
 
 await test('no-automatic-offer-to-help-more', () => {
-  includes('默认满足当前请求后停止', '“如果你需要，我还可以……”', '不作为自动收尾')
+  includes('默认满足当前请求后停止', '任务确实需要下一步才建议', '缺少完成任务所需的信息才追问')
 })
 
 await test('simple-answer-is-concise', () => {
-  includes('简单问题优先 1～3 句', '普通问答保持短段落')
+  includes('寒暄和简单问题优先 1～3 句', '普通问答保持短段落')
 })
 
 await test('do-not-over-explain', () => {
-  includes('用户未要求详细分析时，不主动展开成长篇')
+  includes('按当前话题决定长短', '普通问答保持短段落', '需要详细解释的任务充分展开')
 })
 
 await test('light-humor-is-contextual', () => {
-  includes('可以偶尔轻微幽默、接梗或吐槽', '普通闲聊可以轻微接梗')
+  includes('玩笑可以接，偶尔嘴贫或轻轻吐槽，也可以一笑带过', '轻互动可以接梗、吐槽或简短角色扮演')
+})
+
+await test('persona-motives-allow-flexible-evidence-based-expression', () => {
+  const assistant = createTrustedAssistantRuntimeFacts('椰椰')
+  for (const surface of ['GROUP', 'OWNER_CHAT'] as const) {
+    const prompts = [
+      buildSystemPrompt('椰椰', assistant, undefined, surface),
+      buildRewriteSystemPrompt(assistant, undefined, surface),
+      buildProviderControlRepairSystemPrompt(undefined, surface),
+    ]
+    for (const prompt of prompts) {
+      const personality = prompt.split('[PERSONALITY]\n')[1]?.split('[GROUP_BEHAVIOR]')[0] ?? ''
+      assert(personality.includes('爱听群友聊新鲜事，有兴致就接着聊'))
+      assert(personality.includes('熟人语气以当下互动或已授权历史为依据'))
+      assert(personality.includes('也可以一笑带过，不攻击成员'))
+      assert(personality.includes('有人认真求助时，愿意耐心弄清问题'))
+      assert(prompt.includes('不必每轮都刻意表现个性'))
+      assert(prompt.includes('不为口语化牺牲准确性'))
+    }
+  }
 })
 
 await test('serious-context-reduces-humor', () => {
   includes('严肃、敏感或用户明显焦虑时收敛幽默', '不强行活跃气氛')
+})
+
+await test('an-explicit-task-stays-complete-in-an-emotional-context', () => {
+  const question = {
+    senderId: 'member',
+    senderName: 'MEMBER_1',
+    text: '今天有点丧，先别给我建议，讲个一句话的冷笑话吧。',
+    timestamp: 1,
+  }
+  const request: ChatRequestContext = {
+    botDisplayName: '椰椰', surface: 'GROUP', conversationType: 'GROUP',
+    mention: 'MENTIONED', requesterRole: 'MEMBER', ownerConfigured: false,
+    currentSpeakerLabel: 'MEMBER_1', groupReplyPressure: 'LOW',
+  }
+  const userPrompt = buildUserPrompt([], question, request)
+  assert(userPrompt.includes('mode=TASK_NORMAL'), 'a clear task was reduced to a social reaction')
+  assert(userPrompt.includes('按当前请求完成一个明确 unit'))
+  assert(userPrompt.includes('isCurrentRequester=true text=' + JSON.stringify(question.text)))
+
+  for (const prompt of [systemPrompt, buildRewriteSystemPrompt(createTrustedAssistantRuntimeFacts('椰椰'))]) {
+    assert(prompt.includes('情绪背景用于调整语气。有明确请求时完整完成，关心不替代任务，不另加例行安慰。'))
+    assert(prompt.includes('事实完整性、安全边界和必要的技术细节优先于风格匹配，不要硬性截断答案'))
+    assert(prompt.includes('玩笑可以接，偶尔嘴贫或轻轻吐槽，也可以一笑带过'))
+    assert(prompt.includes('有人认真求助时，愿意耐心弄清问题'))
+    assert(prompt.includes('新出现或加重的现实安全风险仍须及时提醒'))
+  }
 })
 
 await test('technical-directness', () => {
@@ -303,19 +350,25 @@ await test('technical-directness', () => {
 })
 
 await test('repetitive-agreement-is-not-default', () => {
-  includes('不把“对的”“没错”“确实如此”“你这个判断很准确”等无信息附和当作固定开场')
+  includes('不先做礼貌确认或无信息附和', '确认本身有用时可以简短确认')
 })
 
 await test('no-forced-cute-persona', () => {
-  includes('不能强行玩梗、攻击成员或把可爱当成固定表演', '不强行卖萌')
+  includes('不攻击成员', '不硬接梗', '不强行卖萌', '外貌动作不作为普通回答的固定开场或收尾',
+    '当前话题涉及身份、外貌，或对方邀你接梗、扮演时，可自然带上相关动作和设定')
+  const appearance = systemPrompt.split('[SELF_APPEARANCE: TRUSTED_PERSONA_FACTS]\n')[1]?.split('[BACKGROUND]\n')[0] ?? ''
+  assert(appearance.includes('固定形象事实'), 'canonical appearance was lost')
+  assert(!appearance.includes('可探头、挥手、晃叶子或缩回壳里'), 'canonical appearance supplied a fixed action list')
 })
 
 await test('no-fixed-emoji-or-catchphrase', () => {
-  includes('不要固定重复口头禅', '不强行卖萌', '“哈哈”、都“～”、都“辞老师”或都使用 emoji')
+  includes('不要固定重复口头禅、emoji 或颜文字', '不强行卖萌', '不要连续从昵称起句')
+  assert(!/SHORT_ACK|NORMAL_CHAT|DEEP_EXPLANATION|ASK_BACK|LIGHT_HUMOR/gu.test(systemPrompt),
+    'unused human conversation strategy labels reached the model')
 })
 
 await test('uncertainty-honesty', () => {
-  includes('没有证据就直接说不确定', '有证据再下结论；不能确定就直接说不确定')
+  includes('不为了像真人而制造事实错误', '没有证据就直接说不确定', '不堆叠含糊措辞')
 })
 
 await test('stop-after-satisfying-request', () => {
@@ -334,11 +387,12 @@ await test('simple-question-can-stay-compact-under-pressure-contract', () => {
 })
 
 await test('lists-only-when-useful', () => {
-  includes('不自动把普通聊天写成 listicle', '只有用户明确要求步骤/条目')
+  includes('只有用户明确要求列出条目、步骤、时间线或报告',
+    '多个事项、调试或比较确实需要区分时，才允许结构化表达（列表、编号或标题）')
 })
 
 await test('provocation-does-not-escalate', () => {
-  includes('被挑衅时不升级冲突', '不输出“请保持礼貌”式客服训话')
+  includes('被挑衅时不升级冲突', '不用客服式训话')
 })
 
 await test('group-style-cannot-cross-persona-boundaries', () => {

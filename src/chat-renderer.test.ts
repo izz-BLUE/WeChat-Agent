@@ -7,6 +7,7 @@ import {
   boundGroupReply,
   boundGroupSocialOutput,
   decorateYeyeReplySignature,
+  decorateYeyeReplySignatureWithDiagnostics,
   GROUP_BULK_OUTPUT_FALLBACK,
   GROUP_REPLY_LENGTH_BUDGETS,
   GROUP_REPLY_SIGNATURE_RESERVE_CHARS,
@@ -127,6 +128,28 @@ await runCase('signature-is-idempotent-and-empty-safe', () => {
   assert.equal(decorateYeyeReplySignature(decorateYeyeReplySignature(answer)), answer)
   assert.equal(decorateYeyeReplySignature(''), '')
   assert.equal(decorateYeyeReplySignature('   '), '')
+})
+
+await runCase('signature-deduplicates-after-an-unclosed-backtick', () => {
+  const prose = '我接得住 (´･ω･`)。'
+  const expected = `${prose}${YEYE_REPLY_SIGNATURE}`
+  for (const input of [prose, expected, `${expected}${YEYE_REPLY_SIGNATURE}`]) {
+    const decorated = decorateYeyeReplySignatureWithDiagnostics(input)
+    assert.equal(decorated.text, expected)
+    assert.equal(decorated.afterCount, 1)
+    assert.equal(decorateYeyeReplySignature(decorated.text), expected)
+  }
+})
+
+await runCase('signature-preserves-balanced-inline-code-and-links-around-backticks', () => {
+  const inlineCode = `\`内容里的 \`\`\`\`\` ${YEYE_REPLY_SIGNATURE}\``
+  const link = `[链接 ${YEYE_REPLY_SIGNATURE}](https://example.com)`
+  const prose = `例子 ${inlineCode} 和 ${link} (´･ω･\`)。`
+  const expected = `${prose}${YEYE_REPLY_SIGNATURE}`
+  const decorated = decorateYeyeReplySignatureWithDiagnostics(`${expected}${YEYE_REPLY_SIGNATURE}`)
+  assert.equal(decorated.text, expected)
+  assert.equal(decorated.afterCount, 1)
+  assert.equal(decorateYeyeReplySignature(decorated.text), expected)
 })
 
 await runCase('signature-preserves-protected-content', () => {

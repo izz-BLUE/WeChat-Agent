@@ -631,7 +631,7 @@ export function decorateYeyeReplySignatureWithDiagnostics(text: string): YeyeRep
       continue
     }
 
-    const protectedRanges = collectProtectedRanges(line.content)
+    const protectedRanges = collectProtectedRanges(line.content, 'closed-only')
     if (isProtectedOrStructuralLine(line.content, protectedRanges)) {
       cleanedBody.push(line)
       continue
@@ -639,7 +639,7 @@ export function decorateYeyeReplySignatureWithDiagnostics(text: string): YeyeRep
 
     beforeCount += countNaturalSignatures(line.content, protectedRanges)
     const cleaned = removeNaturalSignatures(line.content, protectedRanges)
-    const cleanedRanges = collectProtectedRanges(cleaned)
+    const cleanedRanges = collectProtectedRanges(cleaned, 'closed-only')
     if (hasNaturalLanguage(cleaned, cleanedRanges)) {
       lastNaturalLine = cleanedBody.length
     }
@@ -851,7 +851,9 @@ interface ProtectedRange {
   end: number
 }
 
-function collectProtectedRanges(text: string): ProtectedRange[] {
+type InlineCodeProtection = 'conservative' | 'closed-only'
+
+function collectProtectedRanges(text: string, inlineCode: InlineCodeProtection = 'conservative'): ProtectedRange[] {
   const ranges: ProtectedRange[] = []
   const addMatches = (pattern: RegExp): void => {
     for (const match of text.matchAll(pattern)) {
@@ -865,14 +867,14 @@ function collectProtectedRanges(text: string): ProtectedRange[] {
   // Protect the complete Markdown link, not just its URL, so punctuation in
   // the label cannot be mistaken for a sentence boundary.
   addMatches(/\[[^\]\r\n]*\]\(\s*[^)\r\n]+\s*\)/gu)
-  addInlineCodeRanges(text, ranges)
+  addInlineCodeRanges(text, ranges, inlineCode)
   addMatches(/https?:\/\/[^\s<>()]+/gu)
   addMatches(/\[S\d+\]/gu)
 
   return mergeRanges(ranges)
 }
 
-function addInlineCodeRanges(text: string, ranges: ProtectedRange[]): void {
+function addInlineCodeRanges(text: string, ranges: ProtectedRange[], protection: InlineCodeProtection): void {
   for (let index = 0; index < text.length;) {
     if (text[index] !== '`') {
       index += 1
@@ -882,7 +884,18 @@ function addInlineCodeRanges(text: string, ranges: ProtectedRange[]): void {
     let delimiterLength = 1
     while (text[index + delimiterLength] === '`') delimiterLength += 1
     const delimiter = '`'.repeat(delimiterLength)
-    const closing = text.indexOf(delimiter, index + delimiterLength)
+    let closing = text.indexOf(delimiter, index + delimiterLength)
+    if (protection === 'closed-only') {
+      // A literal backtick must not hide a natural-language signature. Only
+      // a complete run of the same length can close a Markdown code span.
+      while (closing >= 0 && (text[closing - 1] === '`' || text[closing + delimiterLength] === '`')) {
+        closing = text.indexOf(delimiter, closing + 1)
+      }
+      if (closing < 0) {
+        index += delimiterLength
+        continue
+      }
+    }
     const end = closing < 0 ? text.length : closing + delimiterLength
     ranges.push({ start: index, end })
     index = end
@@ -1068,7 +1081,7 @@ function countNaturalSignatures(text: string, ranges?: readonly ProtectedRange[]
       continue
     }
     if (inCodeBlock) continue
-    const lineRanges = collectProtectedRanges(line.content)
+    const lineRanges = collectProtectedRanges(line.content, 'closed-only')
     if (isProtectedOrStructuralLine(line.content, lineRanges)) continue
     count += countNaturalSignatures(line.content, lineRanges)
   }
