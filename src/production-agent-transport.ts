@@ -44,6 +44,16 @@ import {
   emitDiagnostic,
 } from './persistent-runtime-log.js'
 
+/**
+ * Retention mode of the in-process transport summary.
+ *
+ * `FULL` keeps one entry per processed active or passive event, which is what an
+ * offline assertion run and an explicit `summaryPath` export need. `DISABLED`
+ * keeps nothing: a long-lived transport with no reader must not retain a history
+ * that grows with every event.
+ */
+export type ProductionTransportSummaryCollection = 'FULL' | 'DISABLED'
+
 export interface ProductionAgentTransportOptions {
   pipeName: string
   agent: AgentExecutor
@@ -54,6 +64,13 @@ export interface ProductionAgentTransportOptions {
   invalidOutboundMessageId?: string
   /** Persistent runtime log mirror. Defaults to a no-op sink when absent. */
   persistentLog?: PersistentRuntimeLog
+  /**
+   * Summary retention for this transport. Defaults to `FULL`, which preserves the
+   * behaviour of direct construction in tests and of an explicit summary export.
+   * A long-lived production receiver sets `DISABLED` when it has neither a
+   * summary output nor a bounded run.
+   */
+  summaryCollection?: ProductionTransportSummaryCollection
 }
 
 export interface ProductionTransportSummaryEntry {
@@ -109,6 +126,8 @@ export class ProductionAgentTransportServer {
   private readonly options: ProductionAgentTransportOptions
   private readonly sockets = new Set<Socket>()
   private readonly summary: ProductionTransportSummaryEntry[] = []
+  /** False when no reader exists: the two collection points below then retain nothing. */
+  private readonly collectsSummary: boolean
   private readonly persistentLog: PersistentRuntimeLog | null
   private readonly persistentSink: PersistentRuntimeLogSink | null
   private server: Server | undefined
@@ -123,6 +142,16 @@ export class ProductionAgentTransportServer {
     if (options.maxMessages !== undefined && (!Number.isInteger(options.maxMessages) || options.maxMessages <= 0)) {
       throw new Error('maxMessages must be a positive integer')
     }
+    const summaryCollection = options.summaryCollection ?? 'FULL'
+    if (summaryCollection !== 'FULL' && summaryCollection !== 'DISABLED') {
+      throw new Error('summaryCollection must be FULL or DISABLED')
+    }
+    if (summaryCollection === 'DISABLED' && options.summaryPath !== undefined) {
+      // A summary export with nothing collected would write an empty file, so the
+      // contradictory pair is refused instead of silently producing one.
+      throw new Error('summaryPath requires summaryCollection FULL')
+    }
+    this.collectsSummary = summaryCollection === 'FULL'
 
     this.options = options
     this.persistentLog = options.persistentLog ?? null
@@ -140,6 +169,11 @@ export class ProductionAgentTransportServer {
     return this.server !== undefined
   }
 
+  /**
+   * The retained summary. Empty for the whole lifetime of a transport constructed
+   * with `summaryCollection: 'DISABLED'`; the array itself stays as the single
+   * reader-facing view so `entries` needs no second shape.
+   */
   public get entries(): readonly ProductionTransportSummaryEntry[] {
     return this.summary
   }
@@ -176,6 +210,14 @@ export class ProductionAgentTransportServer {
       'TRANSPORT_LIFECYCLE',
       { result: 'STARTED', phase: 'listen' },
       `endpoint=${this.pipePath}`,
+    )
+    this.persistentSink?.writeStructured(
+      'TRANSPORT_SUMMARY_COLLECTION',
+      {
+        result: this.collectsSummary ? 'FULL' : 'DISABLED',
+        bounded: this.options.maxMessages !== undefined,
+      },
+      `phase=listen summaryPath=${this.options.summaryPath !== undefined ? 'CONFIGURED' : 'ABSENT'}`,
     )
   }
 
@@ -403,8 +445,9 @@ export class ProductionAgentTransportServer {
       console.log('[AGENT_MEDIA] validation=REJECTED')
       return
     }
-    const entry = toSummaryEntry(envelope.message, result)
-    this.summary.push(entry)
+    if (this.collectsSummary) {
+      this.summary.push(toSummaryEntry(envelope.message, result))
+    }
 
     let response: AgentResponse
     if (this.options.invalidOutboundMessageId === envelope.message.msgId.toString()) {
@@ -580,14 +623,16 @@ export class ProductionAgentTransportServer {
         }
       }
     }
-    const entry: ProductionTransportSummaryEntry = {
-      messageId: raw.msgId.toString(),
-      status: result.status,
-      agentCalled: false,
-      outboundGenerated: false,
-      passiveContext: true,
+    if (this.collectsSummary) {
+      const entry: ProductionTransportSummaryEntry = {
+        messageId: raw.msgId.toString(),
+        status: result.status,
+        agentCalled: false,
+        outboundGenerated: false,
+        passiveContext: true,
+      }
+      this.summary.push(entry)
     }
-    this.summary.push(entry)
 
     const response: AgentResponse = result.status === 'PASSIVE_CONTEXT'
       ? { kind: 'CONTEXT_ACCEPTED' }

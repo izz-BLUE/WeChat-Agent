@@ -3256,6 +3256,22 @@ export async function runProductionReceiver(options: ProductionReceiverOptions):
   )
 
   const agent = createProductionAgent({ ...options, persistentLog })
+  // A long-lived receiver has no reader for the per-event transport summary: the
+  // array would otherwise retain one object per message for the lifetime of the
+  // process. Full collection is kept only for a run that declares what it is for —
+  // an explicit summary export or a bounded maxMessages run.
+  const summaryCollection = options.summaryPath !== undefined || options.maxMessages !== undefined
+    ? 'FULL'
+    : 'DISABLED'
+  persistentLog.write(
+    'agent-receiver',
+    'TRANSPORT_SUMMARY_MODE',
+    {
+      result: summaryCollection,
+      summaryPathConfigured: options.summaryPath !== undefined,
+      bounded: options.maxMessages !== undefined,
+    },
+  )
   const transport = new ProductionAgentTransportServer({
     pipeName: options.pipeName,
     agent,
@@ -3265,6 +3281,7 @@ export async function runProductionReceiver(options: ProductionReceiverOptions):
     maxMessages: options.maxMessages,
     invalidOutboundMessageId: options.invalidOutboundMessageId,
     persistentLog,
+    summaryCollection,
   })
 
   await transport.start()
