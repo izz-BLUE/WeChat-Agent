@@ -65,11 +65,13 @@ function testYeyeSelfReference(): void {
     '椰椰', '你', '你自己', '你的形象', '画你和我一起坐地铁', '画你本人', '把你做成表情包',
     '把你画进去', '把椰椰也加进去', '画一个椰椰', '宇航员椰椰', '海边度假的椰椰',
     '让椰椰坐在桌角', '在这张图里加一个你自己', '参考你画的那张图，再把你加进去',
+    '画一下你穿女仆装的样子', '你能画一下你穿女仆装的样子吗😺', '我想看看椰椰穿西装的样子，画一张',
+    '我想看看你穿女仆装是什么样', '你能不能穿着女仆装给我画一张', '给你换一套黑色西装',
     YEYE_CODE_PROMPT, YEYE_CAT_PROMPT, YEYE_HUMAN_PROMPT,
   ]) assert.equal(refersToYeyeSelfInImagePrompt(prompt), true, prompt)
   for (const prompt of [
     '画一个椰子', '画一个团子', '椰椰这种风格', '画绿色叶子元素', '画一个白色毛球', YEYE_STYLE_PROMPT,
-    '画一个椰椰风的团子', '你来画一只猫', '画你喜欢的猫', '把你画的猫加入画面',
+    '画一个椰椰风的团子', '你来画一只猫', '你能画一只猫吗', '画你喜欢的猫', '把你画的猫加入画面',
     '椰椰，帮我画一只猫', '画一只猫送给你', '把椰椰两个字加进去', '加上标题「椰椰和猫」',
     '不要把椰椰画进去', '画一只猫，不要画你',
   ]) assert.equal(refersToYeyeSelfInImagePrompt(prompt), false, prompt)
@@ -438,6 +440,7 @@ async function testContextAndVision(directory: string): Promise<void> {
   try {
     assert.match(String((await ask('capability', '你会画画吗？')).text), /会用 Google Flow/u)
     assert.match(capabilityInputs[0]!, /\/生图 具体要画的内容/u)
+    assert.match(capabilityInputs[0]!, /不得声称「生图用不了了」「画不了」/u)
     assert.ok(!capabilityInputs[0]!.includes(directory))
     assert.match(String((await ask('unauthorized', '/生图 小猫')).text), /会用 Google Flow/u)
     assert.match(String((await send(inbound(ROOM_A, 'empty', '/生图', 'OWNER', { status: 'INVALID_PROMPT' }))).text), /附上要画的内容/u)
@@ -736,24 +739,28 @@ async function testPairedRuntime(directory: string, testHost: string): Promise<v
       plannerCalls.push(text)
       let action = 'NONE'
       let referenceId: string | undefined
-      if (text === SEMANTIC_GENERATE) action = 'IMAGE_GENERATE'
-      if (SEMANTIC_EDITS.includes(text) || text === '把没有的那张图改成红色。') {
+      if (text === SEMANTIC_GENERATE || text === '你能画一下你穿女仆装的样子吗😺') action = 'IMAGE_GENERATE'
+      if (SEMANTIC_EDITS.includes(text) || text === '把没有的那张图改成红色。' || text === '给你换一套黑色西装') {
         action = 'IMAGE_EDIT'
-        const reference = payload.generatedImages[0]
         if (text === '把没有的那张图改成红色。') {
-          assert.equal(reference, undefined)
+          assert.equal(payload.generatedImages[0], undefined)
+        } else if (text === '给你换一套黑色西装') {
+          const maid = payload.generatedImages.find((item) => item.description.includes('女仆装'))
+          assert.ok(maid)
+          referenceId = maid.id
         } else {
+          const reference = payload.generatedImages[0]
           assert.ok(reference?.description.includes('宇航服的橘猫'))
           referenceId = reference.id
         }
       }
       if (text === '帮我处理一下图') action = 'CLARIFY_CREATION'
-      if (text === '这里测试过时规划。') {
+      if (text === '这里测试过时规划画图。') {
         await sleep(950)
         return '{"action":"IMAGE_GENERATE","selector":"UNSPECIFIED"}'
       }
-      if (text === '这里测试非法规划。') return '{"action":"IMAGE_EDIT","selector":"UNSPECIFIED","referenceId":"C:/bad.png"}'
-      if (text === '这里测试串行排队。') await sleep(300)
+      if (text === '这里测试非法规划改图。') return '{"action":"IMAGE_EDIT","selector":"UNSPECIFIED","referenceId":"C:/bad.png"}'
+      if (text === '这里测试串行排队画图。') await sleep(300)
       return JSON.stringify({ action, selector: 'UNSPECIFIED', referenceId })
     },
   } as unknown as ChatService
@@ -793,10 +800,15 @@ async function testPairedRuntime(directory: string, testHost: string): Promise<v
         ['image', 'i2i', '--ref', outputFile(directory, 'generation-a@chatroom', previous)])
       assert.equal(submissions[6 + index]?.at(-1), editPrompts[index] + IMAGE_EDIT_PROMPT_SUFFIX)
     }
-    assert.equal(submissions.length, 12)
+    assert.equal(submissions[12]?.[1], 't2i')
+    assert.equal(submissions[12]?.at(-1), '你能画一下你穿女仆装的样子吗😺' + renderYeyeImageAppearance())
+    assert.deepEqual(submissions[13]?.slice(0, 4),
+      ['image', 'i2i', '--ref', outputFile(directory, 'generation-a@chatroom', '523')])
+    assert.equal(submissions[13]?.at(-1), '给你换一套黑色西装' + renderYeyeImageAppearance() + IMAGE_EDIT_PROMPT_SUFFIX)
+    assert.equal(submissions.length, 14)
     const expectedPlans = [SEMANTIC_GENERATE, '把没有的那张图改成红色。', '生成一张图片需要多少额度？',
-      ...SEMANTIC_EDITS, '帮我处理一下图', '这里测试过时规划。', '这里测试非法规划。',
-      '这里测试串行排队。', '这条普通聊天属于另一个群。']
+      ...SEMANTIC_EDITS, '帮我处理一下图', '这里测试过时规划画图。', '这里测试非法规划改图。',
+      '这里测试串行排队画图。', '你能画一下你穿女仆装的样子吗😺', '给你换一套黑色西装', '你会画画吗']
     assert.deepEqual([...plannerCalls].sort(), expectedPlans.sort())
     console.log(result.stdout.trim())
   } finally {

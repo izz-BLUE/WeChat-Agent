@@ -1151,7 +1151,7 @@ function ownerCapabilitySection(request: ChatRequestContext): string {
 function groupImageCapabilitySection(available: boolean | undefined): string {
   if (available === undefined) return ''
   const availability = available
-    ? 'GOOGLE_FLOW=ENABLED\n可如实介绍你会用 Google Flow 生图。使用方式是在获授权的群里 @你并发送「/生图 具体要画的内容」或「帮我画……」。每条指令须获微信 Runtime 放行。聊天回复不能启动生图，不能担保本群已授权或声称已开始。'
+    ? 'GOOGLE_FLOW=ENABLED\n可如实介绍你会用 Google Flow 生图。使用方式是在获授权的群里 @你并发送「/生图 具体要画的内容」或「帮我画……」。每条指令须获微信 Runtime 放行。聊天回复不能启动生图，不能担保本群已授权或声称已开始。本轮以当前 [Group Image Generation] 为准，不得声称「生图用不了了」「画不了」，也不得沿用历史对话里的旧不可用说法。'
     : 'GOOGLE_FLOW=UNAVAILABLE\n当前无法用 Google Flow 直接生图。问及能力时如实说明当前不可用。'
   return '[Group Image Generation: TRUSTED_RUNTIME_FACT]\n' + availability +
     '\n只介绍群友能使用的方式。不得披露本地路径、Profile、代理或授权信息。'
