@@ -108,10 +108,10 @@ async function testSceneAwareImagePrompt(): Promise<void> {
   assert.doesNotMatch(appearance, /窝在/u)
   assert.match(appearance, /奶油白.*圆滚滚的毛绒团子.*半颗天然椰壳.*2片鲜绿色小嫩叶.*大大的绿色眼睛.*治愈/u)
 
-  const calls: { system: string; user: string }[] = []
+  const calls: { system: string; user: string; budgetMs: number }[] = []
   const rewriteChat = (reply: string): ChatService => ({
-    completeStructured: async (system: string, user: string) => {
-      calls.push({ system, user })
+    completeStructured: async (system: string, user: string, deadline?: { budgetMs: number }) => {
+      calls.push({ system, user, budgetMs: deadline?.budgetMs ?? 0 })
       return reply
     },
   }) as unknown as ChatService
@@ -140,15 +140,20 @@ async function testSceneAwareImagePrompt(): Promise<void> {
     assert.equal(final, prompt + appearance + supplement)
     assert.ok(final.indexOf(appearance) === prompt.length, 'appearance follows the untouched request')
     assert.ok(final.endsWith(supplement), 'supplement is appended at the tail only')
-    // Scene-composition dimensions reach the model inside the single existing rewrite call.
+    // Scene dimensions reach the model inside the single existing rewrite call.
     assert.match(system, /动作姿态/u)
-    assert.match(system, /服装如何贴合圆润身体/u)
+    assert.match(system, /服装如何贴合体型/u)
     assert.match(system, /与道具或其他主体的自然接触/u)
-    assert.match(system, /景别镜头、光影和场景氛围/u)
+    assert.match(system, /景别镜头和光影/u)
     assert.match(system, /只润色动作姿态、服装结构、场景互动、构图和光影/u)
-    // 4 — user constraints stay ahead of any scene invention.
-    assert.match(system, /保留指定主体、数量、画面文字、风格、颜色、背景、构图、姿势和其他约束/u)
-    assert.match(system, /不得擅自添加用户未要求的环境、道具或剧情/u)
+    // 4 — explicit constraints win; unspecified scenes may gain simple supporting props.
+    assert.match(system, /用户明确指定的背景、姿势、构图、主体数量、画面文字、风格和画面元素必须严格保留/u)
+    assert.match(system, /用户未指定场景时，可补充简洁、支撑主体动作的环境和道具/u)
+    assert.match(system, /不得引入与需求无关的新主体、复杂剧情，或改变画面主题/u)
+    assert.match(system, /纯白背景、正面站立、角色设定图」则不得补任何环境/u)
+    assert.match(system, /符合椰椰圆润毛绒身体＋椰壳的结构，不是真人身体/u)
+    // Measured 2.4-2.6s polish latency; the budget must clear it while staying one call.
+    assert.equal(calls[0]!.budgetMs, 3200)
     assert.ok(system.includes(appearance))
     assert.ok(!system.includes(details), 'model output can never become instructions')
     assert.equal((JSON.parse(user) as { originalPrompt: string }).originalPrompt, prompt)
@@ -573,7 +578,7 @@ async function testContextAndVision(directory: string): Promise<void> {
     assert.match(serialized, /OWN_CONTEXT/u)
     assert.match(serialized, /RELATED_GROUP/u)
     assert.doesNotMatch(serialized, /UNRELATED_GROUP|CROSS_GROUP|synthetic-owner|@chatroom/u)
-    assert.match(rewrite!.system, /保留指定主体、数量、画面文字、风格/u)
+    assert.match(rewrite!.system, /用户明确指定的背景、姿势、构图、主体数量、画面文字、风格和画面元素必须严格保留/u)
     const finalPrompt = (await calls(logPath))[0]!.at(-1)!
     assert.equal(finalPrompt, implicitPrompt + '\n补充视觉细节（以原始要求为准）：头像居中，使用柔和的侧光。')
     assert.match(String((await ask('before-ack', '你刚才画的猫是什么表情？')).text), /派发结果还没确认/u)
