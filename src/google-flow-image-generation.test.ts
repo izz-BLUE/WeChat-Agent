@@ -13,8 +13,10 @@ import { ChatService } from './chat.js'
 import { config } from './config.js'
 import { GeneratedGroupImageStore } from './generated-group-images.js'
 import { GoogleFlowImageGenerator } from './google-flow-image-generator.js'
+import type { GroupConversationContext } from './group-conversation-context.js'
 import {
-  IMAGE_EDIT_PROMPT_SUFFIX, refersToYeyeSelfInImagePrompt, yeyeAppearanceForImagePrompt,
+  IMAGE_EDIT_PROMPT_SUFFIX, refersToYeyeSelfInImagePrompt, refineGroupImagePrompt,
+  yeyeAppearanceForImagePrompt,
 } from './group-image-creation.js'
 import { GROUP_IMAGE_INTENT_SYSTEM_PROMPT } from './image-intent-planner.js'
 import { sha256Utf8 } from './outbound-delivery.js'
@@ -23,7 +25,7 @@ import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { ProactiveGroupQueue } from './proactive-group-queue.js'
 import {
   MAX_YEYE_IMAGE_APPEARANCE_CHARS, renderYeyeImageAppearance, YEYE_IMAGE_APPEARANCE_PREFIX,
-  YEYE_IMAGE_SELF_BINDING,
+  YEYE_IMAGE_POSE_FREEDOM, YEYE_IMAGE_SELF_BINDING,
 } from './self-appearance.js'
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==', 'base64')
@@ -88,6 +90,96 @@ function testYeyeSelfReference(): void {
   assert.ok(yeyeAppearanceForImagePrompt(pronounPrompt).includes(YEYE_IMAGE_SELF_BINDING))
   assert.ok(pronounPrompt.length + appearance.length <= 2000, 'assembled prompt stays inside the grant limit')
   assert.equal(yeyeAppearanceForImagePrompt('画一只穿女仆装的猫'), '')
+}
+
+/** Deterministic + mock-LLM coverage for the scene-aware prompt layout (no real Flow call). */
+async function testSceneAwareImagePrompt(): Promise<void> {
+  const appearance = renderYeyeImageAppearance()
+
+  // The persisted index budget (MAX_YEYE_IMAGE_APPEARANCE_CHARS) is a hard cap: an over-long
+  // block silently invalidates stored records on restart.
+  assert.ok(appearance.length <= MAX_YEYE_IMAGE_APPEARANCE_CHARS,
+    `appearance ${appearance.length} <= ${MAX_YEYE_IMAGE_APPEARANCE_CHARS}`)
+  assert.ok(appearance.includes(YEYE_IMAGE_SELF_BINDING))
+  assert.ok(appearance.includes(YEYE_IMAGE_POSE_FREEDOM))
+  assert.match(appearance, /椰壳可当底座.*随身体倾斜或立起.*不必固定坐姿/u)
+  assert.match(appearance, /衣服按圆润体型立体剪裁.*与椰壳自然衔接/u)
+  // The fixed-nest wording is what pinned every render to one standing pose.
+  assert.doesNotMatch(appearance, /窝在/u)
+  assert.match(appearance, /奶油白.*圆滚滚的毛绒团子.*半颗天然椰壳.*2片鲜绿色小嫩叶.*大大的绿色眼睛.*治愈/u)
+
+  const calls: { system: string; user: string }[] = []
+  const rewriteChat = (reply: string): ChatService => ({
+    completeStructured: async (system: string, user: string) => {
+      calls.push({ system, user })
+      return reply
+    },
+  }) as unknown as ChatService
+  const contextFor = (prompt: string): GroupConversationContext => ({
+    currentTurn: { messageId: 'scene-current', senderId: 'synthetic-member', text: prompt },
+    requesterLocalContext: [], recentGroupAmbient: [], topicContext: [], diagnostics: {},
+  }) as unknown as GroupConversationContext
+  const rewrite = async (prompt: string, reply: string, block = appearance): Promise<string> => {
+    calls.length = 0
+    return refineGroupImagePrompt(rewriteChat(reply), prompt, block, contextFor(prompt), 'scene-token', [])
+  }
+  const details = '椰椰微微歪头，两只短圆小手端着冒热气的咖啡杯，围裙沿着圆润身体自然铺开，暖色灯光从侧后方打来。'
+  const supplement = `\n补充视觉细节（以原始要求和椰椰的官方形象为准）：${details}`
+
+  // 1/2/3/5 — maid outfit, cafe desk work, sunset with a cat, explicit pose: the assembly order is
+  // always `原始要求 → 官方形象 → 补充细节`, so the user's own wording stays first and verbatim.
+  for (const prompt of [
+    '画一下你穿女仆装的样子',
+    '画椰椰坐在咖啡馆里写代码',
+    '画椰椰和一只橘猫坐在海边看日落',
+    '画椰椰穿女仆装，纯白背景，正面站立，全身角色设定图',
+  ]) {
+    const final = await rewrite(prompt, JSON.stringify({ details }))
+    assert.equal(calls.length, 1, 'exactly one LLM call per rewrite')
+    const { system, user } = calls[0]!
+    assert.equal(final, prompt + appearance + supplement)
+    assert.ok(final.indexOf(appearance) === prompt.length, 'appearance follows the untouched request')
+    assert.ok(final.endsWith(supplement), 'supplement is appended at the tail only')
+    // Scene-composition dimensions reach the model inside the single existing rewrite call.
+    assert.match(system, /动作姿态/u)
+    assert.match(system, /服装如何贴合圆润身体/u)
+    assert.match(system, /与道具或其他主体的自然接触/u)
+    assert.match(system, /景别镜头、光影和场景氛围/u)
+    assert.match(system, /只润色动作姿态、服装结构、场景互动、构图和光影/u)
+    // 4 — user constraints stay ahead of any scene invention.
+    assert.match(system, /保留指定主体、数量、画面文字、风格、颜色、背景、构图、姿势和其他约束/u)
+    assert.match(system, /不得擅自添加用户未要求的环境、道具或剧情/u)
+    assert.ok(system.includes(appearance))
+    assert.ok(!system.includes(details), 'model output can never become instructions')
+    assert.equal((JSON.parse(user) as { originalPrompt: string }).originalPrompt, prompt)
+  }
+
+  // 4 — a pure-white character sheet must not gain environment from the fallback paths either.
+  const sheetPrompt = '画椰椰穿女仆装，纯白背景，正面站立，全身角色设定图'
+  for (const reply of ['{"details":""}', '{"details":"改成咖啡馆背景，加成桌椅。"}', 'not json', '{"details":"x","extra":1}']) {
+    assert.equal(await rewrite(sheetPrompt, reply), sheetPrompt + appearance, reply)
+  }
+  // Supplements that try to override the request are discarded outright.
+  assert.equal(await rewrite(sheetPrompt, JSON.stringify({ details: '把纯白背景改成雪夜街道。' })),
+    sheetPrompt + appearance)
+  assert.ok(!(await rewrite(sheetPrompt, JSON.stringify({ details: '' }))).includes('雪夜'))
+
+  // 6 — a plain animal request carries no 椰椰 block and no 椰椰 scene wording.
+  const animalPrompt = '画一只穿女仆装的猫'
+  assert.equal(yeyeAppearanceForImagePrompt(animalPrompt), '')
+  const animalFinal = await rewrite(animalPrompt, JSON.stringify({ details: '橘猫侧躺，柔和侧光。' }), '')
+  assert.ok(!calls[0]!.system.includes(YEYE_IMAGE_APPEARANCE_PREFIX))
+  assert.ok(!calls[0]!.system.includes('椰椰'))
+  assert.equal(animalFinal, animalPrompt + '\n补充视觉细节（以原始要求为准）：橘猫侧躺，柔和侧光。')
+
+  // 7 — the verified self-pronoun binding survives the appearance rewrite.
+  const pronounFinal = await rewrite('画一下你穿女仆装的样子', '{"details":""}')
+  assert.ok(pronounFinal.includes(YEYE_IMAGE_SELF_BINDING))
+  assert.match(pronounFinal, /「你」.*椰椰本人.*不是真人/u)
+
+  // 8 — image edits keep their reference-preserving suffix and never gain scene composition.
+  assert.equal(IMAGE_EDIT_PROMPT_SUFFIX, '\n请基于参考图执行以上修改，尽量保留用户未指定修改的主体、构图、文字和其他细节。')
+  assert.ok(!IMAGE_EDIT_PROMPT_SUFFIX.includes('场景'))
 }
 
 async function makeLargePng(): Promise<Buffer> {
@@ -564,6 +656,9 @@ async function testContextAndVision(directory: string): Promise<void> {
       ['帮我画一张椰椰在海边喝奶茶的图', appearance + groundedRefinement],
       [YEYE_HUMAN_PROMPT, appearance + groundedRefinement],
       [YEYE_STYLE_PROMPT, '\n补充视觉细节（以原始要求为准）：头像居中，使用柔和的侧光。'],
+      ['画椰椰坐在咖啡馆里写代码', appearance + groundedRefinement],
+      ['画椰椰和一只橘猫坐在海边看日落', appearance + groundedRefinement],
+      ['画椰椰穿女仆装，纯白背景，正面站立，全身角色设定图', appearance + groundedRefinement],
       [YEYE_LONG_PROMPT, appearance],
     ] as const
     for (const [index, [prompt, suffix]] of selfPromptCases.entries()) {
@@ -837,6 +932,7 @@ if (process.argv[2] === '--mock-gflow') {
   const groupDirectory = await mkdtemp(join(tmpdir(), 'gflow-group-test-'))
   try {
     testYeyeSelfReference()
+    await testSceneAwareImagePrompt()
     await testCli(cliDirectory)
     await testGroupFlow(groupDirectory)
     await testContextAndVision(await mkdtemp(join(groupDirectory, 'creation-')))

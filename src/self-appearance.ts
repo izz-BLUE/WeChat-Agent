@@ -44,11 +44,17 @@ export const YEYE_IMAGE_SELF_BINDING = '原始要求里的「你」「你自己�
 // Keep the generated-image index compatible with previous versions of this text.
 export const MAX_YEYE_IMAGE_APPEARANCE_CHARS = 400
 
+// The shell used to be described as a fixed nest ("窝在…里"), which the image model read as a
+// standing pose lock and as a surface clothes are pasted onto. Keep it part of the body, but let
+// the scene decide how it sits relative to the plush body.
+export const YEYE_IMAGE_POSE_FREEDOM = '姿态、动作、表情和服装随场景变化：椰壳可当底座，也可随身体倾斜或立起，不必固定坐姿；衣服按圆润体型立体剪裁，与椰壳自然衔接。'
+
 export function renderYeyeImageAppearance(): string {
   const { body, shell, face, sprout, visualStyle } = CANONICAL_SELF_APPEARANCE
   return YEYE_IMAGE_APPEARANCE_PREFIX + YEYE_IMAGE_SELF_BINDING +
-    `${body.color}、${body.shape}的毛绒团子，有${body.texture}，窝在${shell.color}${shell.shape}里。` +
+    `${body.color}、${body.shape}的毛绒团子，有${body.texture}，${shell.color}${shell.shape}是身体的一部分。` +
     `头顶长着${sprout.leafCount}片${sprout.color}小嫩叶。${face.eyes}，${face.expression}，${face.mouth}，脸颊有${face.blush}。默认采用${visualStyle}。` +
+    YEYE_IMAGE_POSE_FREEDOM +
     '这些特征仅用于当前画面中的椰椰。场景、动作、服装、道具、画风、主体数量和画面文字以原始要求为准。' +
     '通常保留奶白毛绒团子、椰壳、头顶嫩叶和治愈感。明确要求拟人或大幅变体时，可用椰壳元素、嫩叶发饰、奶白绒感、绿眼睛等转译这些特征。'
 }
