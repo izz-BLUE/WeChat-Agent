@@ -3,8 +3,10 @@ import { constants } from 'node:fs'
 import { access, lstat, mkdir, open, stat, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import type { ContextualImagePromptFailure, ContextualImagePromptResolution } from './group-image-creation.js'
 import { sha256Utf8 } from './outbound-delivery.js'
 import { isNativeLocalImagePath } from './proactive-group-queue.js'
+import type { RequestDeadline } from './request-deadline.js'
 
 const execFileAsync = promisify(execFile)
 const DEFAULT_TIMEOUT_MS = 180_000
@@ -22,7 +24,7 @@ type FlowGenerationResult =
 
 export type FlowGenerationStart =
   | { status: 'DUPLICATE' }
-  | { status: 'NEEDS_CLARIFICATION' }
+  | { status: 'PROMPT_RESOLUTION_FAILED'; reason: ContextualImagePromptFailure['status'] }
   | { status: 'GENERATION_FAILED'; error: FlowGenerationError }
   | { status: 'GENERATING'; taskKey: string; completion: Promise<FlowGenerationResult> }
 
@@ -36,7 +38,7 @@ interface GoogleFlowImageGeneratorOptions {
 
 type GenerationInput =
   | { refinePrompt: () => Promise<string>; referencePath?: never; resolvePrompt?: never }
-  | { resolvePrompt: (signal: AbortSignal) => Promise<string | null>; referencePath?: never; refinePrompt?: never }
+  | { resolvePrompt: (signal: AbortSignal) => Promise<ContextualImagePromptResolution>; requestDeadline: RequestDeadline; referencePath?: never; refinePrompt?: never }
   | { referencePath: string; refinePrompt?: never; resolvePrompt?: never }
 
 export class GoogleFlowImageGenerator {
@@ -98,12 +100,18 @@ export class GoogleFlowImageGenerator {
       // Keep the existing task reservation while resolving the required prompt.
       // No CLI call or GENERATING response is possible until resolution succeeds.
       const resolvePrompt = input.resolvePrompt
-      const resolved = await Promise.resolve().then(() => resolvePrompt(signal)).catch(() => null)
-      if (resolved === null || signal.aborted) {
-        this.activeTask = undefined
-        return signal.aborted ? { status: 'GENERATION_FAILED', error: 'TIMEOUT' } : { status: 'NEEDS_CLARIFICATION' }
+      let resolution: ContextualImagePromptResolution
+      try {
+        resolution = await resolvePrompt(signal)
+      } catch {
+        resolution = { status: 'PROVIDER_ERROR' }
       }
-      prompt = resolved
+      if (signal.aborted || input.requestDeadline.expired()) resolution = { status: 'TIMEOUT' }
+      if (resolution.status !== 'SUCCESS') {
+        this.activeTask = undefined
+        return { status: 'PROMPT_RESOLUTION_FAILED', reason: resolution.status }
+      }
+      prompt = resolution.prompt
     }
     const completion = (async () => {
       const refinePrompt = input?.refinePrompt

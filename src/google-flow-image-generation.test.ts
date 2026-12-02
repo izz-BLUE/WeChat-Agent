@@ -6,8 +6,10 @@ import { createConnection, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { runRawAgentPipeline } from './agent-adapter.js'
 import { MAX_AGENT_IMAGE_BYTES } from './agent-image-input.js'
 import { ChatService } from './chat.js'
 import { config } from './config.js'
@@ -206,11 +208,15 @@ async function testContextualGeneration(directory: string): Promise<void> {
   const opening = '你觉得你穿女仆装的话，裙子短一点好看吗？'
   const preference = '我觉得裙子太短不太适合我诶，还是稍微长一点好看。'
   const delegation = '那你自己决定吧，反正要好看。'
+  const design = '那就长裙到椰壳下面一点、奶油白底配浅棕色围裙，领口别个小椰子扣。头顶两片叶子用薄荷绿缎带松松系个蝴蝶结，袖子短一截。'
+  const designQuotes = ['长裙到椰壳下面一点', '奶油白底', '浅棕色围裙', '小椰子扣', '薄荷绿缎带', '袖子短一截']
   const conflict = '椰椰穿女仆装一定要画成超短裙。'
+  const otherGroup = '椰椰穿女仆装要戴红色帽子。'
   const independent = '画一只穿宇航服的橘猫'
-  const base = '画椰椰穿女仆装，裙摆稍长一些。'
+  const base = '画椰椰穿奶油白女仆装，长裙到椰壳下面一点，搭浅棕色围裙、短袖和小椰子扣，头顶用薄荷绿缎带系蝴蝶结。'
   const details = '椰椰站在咖啡馆吧台旁，两只短圆小手端着托盘，侧光掠过自然垂落的裙摆。'
   const clarification = '想让我画谁或画什么？有想保留的细节也告诉我一下吧。'
+  const providerError = '刚刚没能整理好画图内容，稍后再试一下吧。'
   for (const text of [followUp, '就按刚才说的画出来', '画我们商量好的那套', '那就把它画出来', '帮我画一张图吧', 'Draw it for me.']) {
     assert.equal(requiresGroupImageContext(text), true, text)
   }
@@ -249,29 +255,33 @@ async function testContextualGeneration(directory: string): Promise<void> {
 
   type Turn = { turn: number; author: string; text: string }
   const rewriteInputs: { currentRequest: string; originalPrompt: string; requesterRecent: Turn[] }[] = []
-  let mode: 'resolved' | '503' | 'unresolved' | 'forged-evidence' | 'incomplete' = 'resolved'
+  let mode = 'granular'
   let releaseRewrite!: () => void
   const rewriteHeld = new Promise<void>((resolve) => { releaseRewrite = resolve })
   const originalFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
     assert.equal(url, 'https://synthetic-provider.invalid/chat/completions')
     const [system, user] = JSON.parse(String(init?.body)).messages.map((message: { content: string }) => message.content)
-    let content = preference
+    let content = String(user).includes(delegation) ? design : preference
     if (system.includes('当前生图请求依赖前文')) {
       const payload = JSON.parse(user) as typeof rewriteInputs[number]
       rewriteInputs.push(payload)
       if (mode === '503') return new Response('synthetic error', { status: 503 })
       if (mode === 'unresolved') content = '{"resolvedPrompt":null}'
+      else if (mode === 'bad-json') content = 'not JSON'
+      else if (mode === 'missing-field') content = JSON.stringify({ resolvedPrompt: base, details })
       else {
         const requester = payload.requesterRecent.find((line) => line.author === '发起人' && line.text === opening)!
-        const assistant = payload.requesterRecent.find((line) => line.author === '椰椰' && line.text.includes(preference))!
-        const delegated = payload.requesterRecent.find((line) => line.author === '发起人' && line.text === delegation)!
+        const assistant = payload.requesterRecent.find((line) => line.author === '椰椰' && line.text.includes(design))!
+        const untrustedQuotes: Record<string, string> = {
+          'forged-evidence': '不存在的红色斗篷', 'other-requester': conflict, 'other-group': otherGroup,
+        }
+        const quotes = mode === 'compact' ? [design] : designQuotes
         content = JSON.stringify({
           resolvedPrompt: mode === 'incomplete' ? '画一张好看的图' : base, details,
           evidence: [
-            { turn: requester.turn, quote: mode === 'forged-evidence' ? conflict : opening },
-            { turn: assistant.turn, quote: preference },
-            { turn: delegated.turn, quote: delegation },
+            { turn: requester.turn, quote: untrustedQuotes[mode] ?? opening },
+            ...quotes.map((quote) => ({ turn: assistant.turn, quote })),
           ],
         })
         await rewriteHeld
@@ -287,9 +297,11 @@ async function testContextualGeneration(directory: string): Promise<void> {
     const opinion = await send(inbound(ROOM_A, 'opinion', opening))
     assert.match(String(opinion.text), /稍微长一点好看/u)
     assert.equal((await ack(opinion, 'SENT')).kind, 'DELIVERY_ACK_ACCEPTED')
-    assert.equal((await passive(ROOM_A, 'delegate', delegation, 'OWNER')).kind, 'CONTEXT_ACCEPTED')
+    const delegated = await send(inbound(ROOM_A, 'delegate', delegation))
+    assert.ok(String(delegated.text).startsWith(design))
+    assert.equal((await ack(delegated, 'SENT')).kind, 'DELIVERY_ACK_ACCEPTED')
     assert.equal((await passive(ROOM_A, 'interjection', conflict, 'MEMBER')).kind, 'CONTEXT_ACCEPTED')
-    assert.equal((await passive(ROOM_B, 'other-group', '椰椰穿女仆装要戴红色帽子。', 'OWNER')).kind, 'CONTEXT_ACCEPTED')
+    assert.equal((await passive(ROOM_B, 'other-group', otherGroup, 'OWNER')).kind, 'CONTEXT_ACCEPTED')
 
     const envelope = generate('resolved')
     let replied = false
@@ -300,9 +312,10 @@ async function testContextualGeneration(directory: string): Promise<void> {
     assert.equal((await calls(logPath)).length, 0)
     const payload = rewriteInputs[0]!
     assert.equal(payload.originalPrompt, followUp)
-    assert.deepEqual(payload.requesterRecent.map(({ author, text }) => [author, text.includes(preference) ? preference : text]), [
-      ['发起人', opening], ['椰椰', preference], ['发起人', delegation],
-    ])
+    assert.deepEqual(payload.requesterRecent.map(({ author }) => author), ['发起人', '椰椰', '发起人', '椰椰'])
+    for (const [i, text] of [opening, preference, delegation, design].entries()) {
+      assert.ok(payload.requesterRecent[i]?.text.startsWith(text))
+    }
     assert.doesNotMatch(JSON.stringify(payload), /超短裙|红色帽子/u)
     releaseRewrite()
     assert.match(String((await response).text), /正在用 Google Flow 生图/u)
@@ -319,23 +332,29 @@ async function testContextualGeneration(directory: string): Promise<void> {
     assert.equal(indexed.finalPrompt, submitted.at(-1))
     assert.equal(indexed.dispatchStatus, 'DISPATCHED')
 
-    for (const failure of ['503', 'unresolved', 'forged-evidence', 'incomplete'] as const) {
+    mode = 'compact'
+    assert.match(String((await send(generate('compact'))).text), /正在用 Google Flow 生图/u)
+    assert.equal((await ack(await nextImage(), 'DISPATCHED')).kind, 'DELIVERY_ACK_ACCEPTED')
+    assert.deepEqual((await calls(logPath)).map((entry) => entry.at(-1)), [submitted.at(-1), submitted.at(-1)])
+
+    for (const failure of ['503', 'unresolved', 'bad-json', 'missing-field', 'forged-evidence', 'other-requester', 'other-group', 'incomplete']) {
       mode = failure
       const before: number = rewriteInputs.length
-      assert.ok(String((await send(generate(failure))).text).startsWith(clarification), failure)
+      const expected = failure === 'unresolved' ? clarification : providerError
+      assert.ok(String((await send(generate(failure))).text).startsWith(expected), failure)
       assert.equal(rewriteInputs.length, before + 1)
-      assert.equal((await calls(logPath)).length, 1, failure)
+      assert.equal((await calls(logPath)).length, 2, failure)
     }
     const before = rewriteInputs.length
     assert.ok(String((await send(generate('no-history', '就按刚才说的画出来', 'contextual-empty@chatroom'))).text)
       .startsWith(clarification))
     assert.equal(rewriteInputs.length, before)
-    assert.equal((await calls(logPath)).length, 1)
+    assert.equal((await calls(logPath)).length, 2)
 
     assert.match(String((await send(generate('independent', independent))).text), /正在用 Google Flow 生图/u)
     assert.equal((await ack(await nextImage(), 'DISPATCHED')).kind, 'DELIVERY_ACK_ACCEPTED')
     assert.equal(rewriteInputs.length, before + 1)
-    assert.deepEqual((await calls(logPath)).map((entry) => entry.at(-1)), [submitted.at(-1), independent])
+    assert.deepEqual((await calls(logPath)).map((entry) => entry.at(-1)), [submitted.at(-1), submitted.at(-1), independent])
 
     const edit = '把托盘换成竹篮'
     const referenceId = generatedImageEditId(indexed)
@@ -354,6 +373,87 @@ async function testContextualGeneration(directory: string): Promise<void> {
     secondSocket.destroy()
     socket.destroy()
     await server.stop()
+  }
+}
+
+async function testContextualResolutionDeadlines(directory: string): Promise<void> {
+  const { generator, logPath } = fixture(directory)
+  const chat = new ChatService('https://synthetic-provider.invalid', 'synthetic-key', 'synthetic-text')
+  const text = '行，那你画出来给我看看'
+  const history = '给我看看椰椰穿女仆装，裙摆长一点。'
+  const base = '画椰椰穿长裙摆的女仆装。'
+  const response = () => Response.json({ choices: [{ message: { content: JSON.stringify({
+    resolvedPrompt: base, details: '', evidence: [{ turn: 1, quote: '女仆装' }],
+  }) } }] })
+  const originalFetch = globalThis.fetch
+  const cases = [
+    { id: 'after-old-deadline', requestBudgetMs: 50000, delayMs: 8000, success: true },
+    { id: 'required-deadline', requestBudgetMs: 50000, delayMs: 12000, success: false },
+    { id: 'outer-deadline', requestBudgetMs: 5000, delayMs: 5000, success: false },
+  ]
+
+  for (const { id, requestBudgetMs, delayMs, success } of cases) {
+    const agent = new ProductionChatAgent(chat, { googleFlowImageGenerator: generator, requestDeadlineMs: requestBudgetMs })
+    const before = (await calls(logPath)).length
+    let providerCalls = 0
+    let providerCalled!: (signal: AbortSignal) => void
+    const called = new Promise<AbortSignal>((resolve) => { providerCalled = resolve })
+    let finishProvider!: (value: Response) => void
+    const held = new Promise<Response>((resolve) => { finishProvider = resolve })
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, 'https://synthetic-provider.invalid/chat/completions')
+      providerCalls += 1
+      providerCalled(init!.signal!)
+      // A provider that ignores cancellation must still be unable to start Flow late.
+      return held
+    }
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+    try {
+      const raw = inbound(ROOM_A, id, text, 'OWNER', plannedGrant(directory, ROOM_A, id, text)).message
+      agent.observePassiveContext({
+        conversationType: 'GROUP', conversationId: ROOM_A, conversationKey: ROOM_A,
+        requesterId: raw.requesterId, senderId: raw.senderId, messageId: 'history',
+        text: history, timestamp: Date.now(),
+      })
+      let finished = false
+      const reply = runRawAgentPipeline(raw, agent).then((value) => { finished = true; return value })
+      const signal = await called
+      if (success) {
+        mock.timers.tick(6001)
+        await Promise.resolve()
+        assert.equal(signal.aborted, false)
+        assert.equal(finished, false)
+        mock.timers.tick(delayMs - 6001)
+        finishProvider(response())
+      } else {
+        mock.timers.tick(delayMs)
+      }
+      const result = await reply
+      assert.equal(result.status, 'AGENT_RESULT')
+      assert.equal(signal.aborted, !success)
+      if (success) {
+        assert.match(result.outboundCommand!.text, /正在用 Google Flow 生图/u)
+      } else {
+        assert.match(result.outboundCommand!.text, /^刚刚整理画图内容有点超时了，能再试一次吗？/u)
+        finishProvider(response())
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        assert.equal((await calls(logPath)).length, before)
+        assert.equal(agent.pollProactiveOutbound(true), null)
+      }
+      assert.equal(providerCalls, 1)
+    } finally {
+      finishProvider(response())
+      globalThis.fetch = originalFetch
+      mock.timers.reset()
+    }
+    if (success) {
+      const image = await waitFor(async () => agent.pollProactiveOutbound(true))
+      assert.equal((await calls(logPath)).at(-1)?.at(-1), base + renderYeyeImageAppearance())
+      assert.equal(agent.observeOutboundDelivery({
+        outboundId: image.outboundId, requestMessageId: image.requestMessageId,
+        contentSha256: image.contentSha256, status: 'DISPATCHED', errorCode: '',
+      }).accepted, true)
+    }
   }
 }
 
@@ -1112,6 +1212,7 @@ if (process.argv[2] === '--mock-gflow') {
     await testGroupFlow(groupDirectory)
     await testContextAndVision(await mkdtemp(join(groupDirectory, 'creation-')))
     await testContextualGeneration(await mkdtemp(join(groupDirectory, 'contextual-')))
+    await testContextualResolutionDeadlines(await mkdtemp(join(groupDirectory, 'resolution-deadline-')))
     await testImageEdits(await mkdtemp(join(groupDirectory, 'edit-')))
     if (process.argv[2]) await testPairedRuntime(await mkdtemp(join(groupDirectory, 'paired-')), process.argv[2])
     console.log('Google Flow CLI and group image generation tests passed')

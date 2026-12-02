@@ -3,7 +3,7 @@ import type { GeneratedGroupImage } from './generated-group-images.js'
 import { ASSISTANT_LABEL, CURRENT_REQUESTER_LABEL } from './group-ambient-context.js'
 import type { GroupConversationContext } from './group-conversation-context.js'
 import { sha256Utf8 } from './outbound-delivery.js'
-import { RequestDeadline } from './request-deadline.js'
+import { isRequestDeadlineExceeded, RequestDeadline } from './request-deadline.js'
 import { renderYeyeImageAppearance, YEYE_IMAGE_APPEARANCE_PREFIX } from './self-appearance.js'
 
 const MAX_PROMPT_CHARS = 2000
@@ -11,6 +11,8 @@ const MAX_PROMPT_CHARS = 2000
 // ~3.6s), so 2500ms and 3200ms both dropped most scene supplements. 6000ms covers the observed
 // tail while keeping exactly one call.
 const REWRITE_BUDGET_MS = 6000
+export const REQUIRED_RESOLVE_BUDGET_MS = 12000
+export const IMAGE_PROMPT_RESOLUTION_PHASE = 'GROUP_IMAGE_PROMPT_REWRITE'
 export const IMAGE_EDIT_PROMPT_SUFFIX = '\n请基于参考图执行以上修改，尽量保留用户未指定修改的主体、构图、文字和其他细节。'
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' })
 const commonWords = new Set([
@@ -116,32 +118,47 @@ function appendVisualDetails(basePrompt: string, appearance: string, details: st
   return basePrompt.length + supplement.length <= MAX_PROMPT_CHARS ? groundedPrompt + supplement : groundedPrompt
 }
 
+export type ContextualImagePromptFailure = { status: 'TIMEOUT' | 'INSUFFICIENT_CONTEXT' | 'PROVIDER_ERROR' }
+
+export type ContextualImagePromptResolution =
+  | { status: 'SUCCESS'; basePrompt: string; prompt: string }
+  | ContextualImagePromptFailure
+
 export async function resolveContextualGroupImagePrompt(
   chat: ChatService,
   originalPrompt: string,
   context: GroupConversationContext,
   msgIdToken: string,
   privateValues: readonly string[],
+  requestDeadline: RequestDeadline,
   signal: AbortSignal,
-): Promise<{ basePrompt: string; prompt: string } | null> {
+): Promise<ContextualImagePromptResolution> {
+  const now = Date.now()
+  const budgetMs = Math.min(REQUIRED_RESOLVE_BUDGET_MS, requestDeadline.deadlineAt - now)
+  if (signal.aborted || budgetMs <= 0) return { status: 'TIMEOUT' }
+  const resolutionDeadline = new RequestDeadline(budgetMs, Date.now, now)
   const redact = (text: string) => redactPromptText(text, privateValues)
   const requesterRecent = recentRequesterTurns(context, redact).map((line, index) => ({ ...line, turn: index + 1 }))
-  if (!requesterRecent.some((line) => line.author === '发起人')) return null
+  if (!requesterRecent.some((line) => line.author === '发起人')) return { status: 'INSUFFICIENT_CONTEXT' }
   try {
     const raw = await chat.completeStructured(CONTEXTUAL_REWRITE_SYSTEM, JSON.stringify({
       currentRequest: redact(context.currentTurn.text), originalPrompt: redact(originalPrompt), requesterRecent,
-    }), new RequestDeadline(REWRITE_BUDGET_MS), msgIdToken, 'GROUP_IMAGE_PROMPT_REWRITE', signal)
+    }), resolutionDeadline, msgIdToken, IMAGE_PROMPT_RESOLUTION_PHASE, signal)
+    if (signal.aborted || resolutionDeadline.expired()) return { status: 'TIMEOUT' }
     const result: unknown = JSON.parse(raw)
-    if (!result || typeof result !== 'object' || Array.isArray(result) ||
-        Object.keys(result).sort().join(',') !== 'details,evidence,resolvedPrompt' ||
-        !('resolvedPrompt' in result) || typeof result.resolvedPrompt !== 'string' ||
+    if (!result || typeof result !== 'object' || Array.isArray(result) || !('resolvedPrompt' in result)) {
+      return { status: 'PROVIDER_ERROR' }
+    }
+    const keys = Object.keys(result)
+    if (result.resolvedPrompt === null && keys.length === 1) return { status: 'INSUFFICIENT_CONTEXT' }
+    if (keys.sort().join(',') !== 'details,evidence,resolvedPrompt' || typeof result.resolvedPrompt !== 'string' ||
         !('details' in result) || typeof result.details !== 'string' ||
-        !('evidence' in result) || !Array.isArray(result.evidence)) return null
+        !('evidence' in result) || !Array.isArray(result.evidence)) return { status: 'PROVIDER_ERROR' }
     const basePrompt = result.resolvedPrompt.trim()
     if (!/^画\s*\S/u.test(basePrompt) || basePrompt.length > MAX_PROMPT_CHARS || requiresGroupImageContext(basePrompt) ||
         !isSafeImagePromptText(basePrompt, privateValues) ||
-        basePrompt.includes(YEYE_IMAGE_APPEARANCE_PREFIX.trimStart())) return null
-    if (result.evidence.length === 0 || result.evidence.length > requesterRecent.length) return null
+        basePrompt.includes(YEYE_IMAGE_APPEARANCE_PREFIX.trimStart())) return { status: 'PROVIDER_ERROR' }
+    if (result.evidence.length === 0) return { status: 'PROVIDER_ERROR' }
     const sources = result.evidence.map((item: unknown) => {
       if (!item || typeof item !== 'object' || Object.keys(item).length !== 2 ||
           !('turn' in item) || typeof item.turn !== 'number' || !Number.isInteger(item.turn) ||
@@ -149,11 +166,14 @@ export async function resolveContextualGroupImagePrompt(
       const line = requesterRecent[item.turn - 1]
       return line?.text.includes(item.quote) ? line : undefined
     })
-    if (sources.includes(undefined) || !sources.some((line) => line?.author === '发起人')) return null
+    if (sources.includes(undefined) || !sources.some((line) => line?.author === '发起人')) {
+      return { status: 'PROVIDER_ERROR' }
+    }
     const appearance = yeyeAppearanceForImagePrompt(basePrompt)
-    return { basePrompt, prompt: appendVisualDetails(basePrompt, appearance, result.details.trim(), privateValues) }
-  } catch {
-    return null
+    const prompt = appendVisualDetails(basePrompt, appearance, result.details.trim(), privateValues)
+    return signal.aborted || resolutionDeadline.expired() ? { status: 'TIMEOUT' } : { status: 'SUCCESS', basePrompt, prompt }
+  } catch (error) {
+    return { status: signal.aborted || isRequestDeadlineExceeded(error) ? 'TIMEOUT' : 'PROVIDER_ERROR' }
   }
 }
 

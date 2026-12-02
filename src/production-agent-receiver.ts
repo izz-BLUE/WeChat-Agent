@@ -16,8 +16,9 @@ import {
 } from './generated-group-images.js'
 import {
   generatedImageEditId, generatedImageReference, IMAGE_EDIT_PROMPT_SUFFIX, latestGeneratedImageVersions,
+  IMAGE_PROMPT_RESOLUTION_PHASE, REQUIRED_RESOLVE_BUDGET_MS,
   refineGroupImagePrompt, requiresGroupImageContext, resolveContextualGroupImagePrompt,
-  selectGeneratedImage, selectGeneratedImageForEdit, yeyeAppearanceForImagePrompt,
+  selectGeneratedImage, selectGeneratedImageForEdit, yeyeAppearanceForImagePrompt, type ContextualImagePromptFailure,
 } from './group-image-creation.js'
 import {
   OwnerChatGroupDispatchPlanner,
@@ -186,6 +187,12 @@ function isAuthorizedOwnerGroupCommand(request: AgentRequest): boolean {
     request.botMentionSpans?.trust === 'VALID' &&
     request.botMentionSpans.spans.length > 0 &&
     request.userContentSpan?.trust === 'VALID'
+}
+
+const IMAGE_PROMPT_FAILURE_REPLIES: Record<ContextualImagePromptFailure['status'], string> = {
+  TIMEOUT: '刚刚整理画图内容有点超时了，能再试一次吗？',
+  INSUFFICIENT_CONTEXT: '想让我画谁或画什么？有想保留的细节也告诉我一下吧。',
+  PROVIDER_ERROR: '刚刚没能整理好画图内容，稍后再试一下吧。',
 }
 
 function flowFailureReply(error: FlowGenerationError, edit: boolean): string {
@@ -1069,7 +1076,7 @@ export class ProductionChatAgent implements AgentExecutor {
       }
       result = 'DEADLINE_FALLBACK'
       const fallback = finalizeYeyeReply(
-        REQUEST_DEADLINE_FALLBACK_REPLY,
+        deadline.phase === IMAGE_PROMPT_RESOLUTION_PHASE ? IMAGE_PROMPT_FAILURE_REPLIES.TIMEOUT : REQUEST_DEADLINE_FALLBACK_REPLY,
         true,
         this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
       )
@@ -1787,32 +1794,46 @@ export class ProductionChatAgent implements AgentExecutor {
       currentSpeakerLabel: question.senderName,
     })
     const input = referencePath !== undefined ? { referencePath } : needsContext ? {
+      requestDeadline: deadline,
       resolvePrompt: async (signal: AbortSignal) => {
+        deadline.mark(IMAGE_PROMPT_RESOLUTION_PHASE)
         const resolved = await resolveContextualGroupImagePrompt(
-          this.chatService, originalPrompt, assembleContext(), msgIdToken, guardValues(request), signal,
+          this.chatService, originalPrompt, assembleContext(), msgIdToken, guardValues(request), deadline, signal,
         )
-        if (!resolved) return null
-        // The existing image index expects the executable base as a prefix and
-        // uses it as the subject description for later image references.
-        originalPrompt = resolved.basePrompt
-        return resolved.prompt
+        if (resolved.status === 'SUCCESS') {
+          // Later image references use the executable base as their subject description.
+          originalPrompt = resolved.basePrompt
+        }
+        return resolved
       },
     } : {
       refinePrompt: () => refineGroupImagePrompt(
         this.chatService, originalPrompt, appearance, assembleContext(), msgIdToken, guardValues(request),
       ),
     }
+    const logResolution = (result: ContextualImagePromptFailure['status'] | 'SUCCESS', flowStarted: boolean): void => {
+      emitDiagnostic(console.log, this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+        'GROUP_IMAGE_PROMPT_RESOLUTION', {
+          phase: IMAGE_PROMPT_RESOLUTION_PHASE, msgIdToken, result, flowStarted,
+          budgetMs: REQUIRED_RESOLVE_BUDGET_MS, latencyMs: deadline.phaseLatencyMs(IMAGE_PROMPT_RESOLUTION_PHASE),
+        })
+    }
     const started = await withRequestDeadline(deadline, (signal) =>
-      generator.start(conversationId, messageId, prompt, grant.outputFile, signal, input))
+      generator.start(conversationId, messageId, prompt, grant.outputFile, signal, input)).catch((error: unknown) => {
+      if (deadline.phase === IMAGE_PROMPT_RESOLUTION_PHASE && isRequestDeadlineExceeded(error)) logResolution('TIMEOUT', false)
+      throw error
+    })
     if (started.status === 'DUPLICATE') return ''
-    if (started.status === 'NEEDS_CLARIFICATION') {
-      return '想让我画谁或画什么？有想保留的细节也告诉我一下吧。'
+    if (started.status === 'PROMPT_RESOLUTION_FAILED') {
+      logResolution(started.reason, false)
+      return IMAGE_PROMPT_FAILURE_REPLIES[started.reason]
     }
     if (started.status === 'GENERATION_FAILED') {
       this.logGroupImageGeneration(msgIdToken, started.status, started.error)
       return flowFailureReply(started.error, edit)
     }
 
+    if (needsContext) logResolution('SUCCESS', true)
     this.logGroupImageGeneration(msgIdToken, started.status, undefined, started.taskKey.slice(0, 12))
     const target = {
       conversationType: 'GROUP' as const, conversationId,
