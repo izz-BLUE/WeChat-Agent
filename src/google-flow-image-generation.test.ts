@@ -13,7 +13,9 @@ import { ChatService } from './chat.js'
 import { config } from './config.js'
 import { GeneratedGroupImageStore } from './generated-group-images.js'
 import { GoogleFlowImageGenerator } from './google-flow-image-generator.js'
-import { IMAGE_EDIT_PROMPT_SUFFIX, refersToYeyeSelfInImagePrompt } from './group-image-creation.js'
+import {
+  IMAGE_EDIT_PROMPT_SUFFIX, refersToYeyeSelfInImagePrompt, yeyeAppearanceForImagePrompt,
+} from './group-image-creation.js'
 import { GROUP_IMAGE_INTENT_SYSTEM_PROMPT } from './image-intent-planner.js'
 import { sha256Utf8 } from './outbound-delivery.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
@@ -21,6 +23,7 @@ import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { ProactiveGroupQueue } from './proactive-group-queue.js'
 import {
   MAX_YEYE_IMAGE_APPEARANCE_CHARS, renderYeyeImageAppearance, YEYE_IMAGE_APPEARANCE_PREFIX,
+  YEYE_IMAGE_SELF_BINDING,
 } from './self-appearance.js'
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==', 'base64')
@@ -75,6 +78,16 @@ function testYeyeSelfReference(): void {
     '椰椰，帮我画一只猫', '画一只猫送给你', '把椰椰两个字加进去', '加上标题「椰椰和猫」',
     '不要把椰椰画进去', '画一只猫，不要画你',
   ]) assert.equal(refersToYeyeSelfInImagePrompt(prompt), false, prompt)
+
+  // Production regression (2026-12-02): '画一下你穿女仆装的样子' reached Flow with the
+  // canonical block but rendered a real woman. A bare 「你」 must be bound to 椰椰.
+  assert.ok(appearance.includes(YEYE_IMAGE_SELF_BINDING))
+  assert.match(appearance, /「你」.*椰椰本人.*不是真人/u)
+  const pronounPrompt = '画一下你穿女仆装的样子'
+  assert.equal(yeyeAppearanceForImagePrompt(pronounPrompt), appearance)
+  assert.ok(yeyeAppearanceForImagePrompt(pronounPrompt).includes(YEYE_IMAGE_SELF_BINDING))
+  assert.ok(pronounPrompt.length + appearance.length <= 2000, 'assembled prompt stays inside the grant limit')
+  assert.equal(yeyeAppearanceForImagePrompt('画一只穿女仆装的猫'), '')
 }
 
 async function makeLargePng(): Promise<Buffer> {

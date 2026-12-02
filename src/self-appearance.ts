@@ -39,12 +39,14 @@ export const CANONICAL_SELF_IDENTITY_NAMES: readonly string[] = Object.freeze([
 ])
 
 export const YEYE_IMAGE_APPEARANCE_PREFIX = '\n椰椰的官方形象：'
+// The image model resolves a bare 「你」 to a real person unless the block names the subject.
+export const YEYE_IMAGE_SELF_BINDING = '原始要求里的「你」「你自己」「你本人」都指椰椰本人：画面主体是椰椰这个毛绒吉祥物，不是真人。'
 // Keep the generated-image index compatible with previous versions of this text.
 export const MAX_YEYE_IMAGE_APPEARANCE_CHARS = 400
 
 export function renderYeyeImageAppearance(): string {
   const { body, shell, face, sprout, visualStyle } = CANONICAL_SELF_APPEARANCE
-  return YEYE_IMAGE_APPEARANCE_PREFIX +
+  return YEYE_IMAGE_APPEARANCE_PREFIX + YEYE_IMAGE_SELF_BINDING +
     `${body.color}、${body.shape}的毛绒团子，有${body.texture}，窝在${shell.color}${shell.shape}里。` +
     `头顶长着${sprout.leafCount}片${sprout.color}小嫩叶。${face.eyes}，${face.expression}，${face.mouth}，脸颊有${face.blush}。默认采用${visualStyle}。` +
     '这些特征仅用于当前画面中的椰椰。场景、动作、服装、道具、画风、主体数量和画面文字以原始要求为准。' +
