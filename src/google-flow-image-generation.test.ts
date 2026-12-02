@@ -152,8 +152,8 @@ async function testSceneAwareImagePrompt(): Promise<void> {
     assert.match(system, /不得引入与需求无关的新主体、复杂剧情，或改变画面主题/u)
     assert.match(system, /纯白背景、正面站立、角色设定图」则不得补任何环境/u)
     assert.match(system, /符合椰椰圆润毛绒身体＋椰壳的结构，不是真人身体/u)
-    // Measured 2.4-2.6s polish latency; the budget must clear it while staying one call.
-    assert.equal(calls[0]!.budgetMs, 3200)
+    // Measured 2.4-5.3s polish latency; the budget must clear the tail while staying one call.
+    assert.equal(calls[0]!.budgetMs, 6000)
     assert.ok(system.includes(appearance))
     assert.ok(!system.includes(details), 'model output can never become instructions')
     assert.equal((JSON.parse(user) as { originalPrompt: string }).originalPrompt, prompt)

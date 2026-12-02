@@ -8,9 +8,9 @@ import { renderYeyeImageAppearance } from './self-appearance.js'
 
 const MAX_PROMPT_CHARS = 2000
 // Measured on the production deepseek-flash provider: polish round trips span 2.4-5.3s (median
-// ~3.5s), so 2500ms dropped most scene supplements. 3200ms rescues the faster half while keeping
-// exactly one call and the same fallback path; raising it further is a sizing decision, not a fix.
-const REWRITE_BUDGET_MS = 3200
+// ~3.6s), so 2500ms and 3200ms both dropped most scene supplements. 6000ms covers the observed
+// tail while keeping exactly one call and the same fallback path.
+const REWRITE_BUDGET_MS = 6000
 export const IMAGE_EDIT_PROMPT_SUFFIX = '\n请基于参考图执行以上修改，尽量保留用户未指定修改的主体、构图、文字和其他细节。'
 const segmenter = new Intl.Segmenter('zh', { granularity: 'word' })
 const commonWords = new Set([
