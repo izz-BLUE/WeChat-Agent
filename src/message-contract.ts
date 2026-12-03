@@ -100,6 +100,7 @@ export type ImageAssociationStatus = 'AMBIGUOUS' | 'UNAVAILABLE' | 'UNSUPPORTED_
 /** Raw fields emitted by the current WeixinHook message event. */
 export interface RawHookMessage {
   groupImageGeneration?: unknown
+  groupVoiceAuthorized?: unknown
   requestDeadlineAtMs?: number
   /** Trusted Runtime selection outcome, separate from untrusted chat text. */
   imageAssociationStatus?: ImageAssociationStatus
@@ -168,6 +169,7 @@ export interface RawHookMessage {
 }
 
 export interface InboundMessage {
+  groupVoiceAuthorized?: true
   groupImageGeneration?: GroupImageGenerationAdmission
   requestDeadlineAtMs?: number
   imageAssociationStatus?: ImageAssociationStatus
@@ -487,6 +489,7 @@ export function normalizeRawHookMessage(raw: RawHookMessage): NormalizationResul
     message: {
       ...(raw.imageAssociationStatus === undefined ? {} : { imageAssociationStatus: raw.imageAssociationStatus }),
       ...(raw.requestDeadlineAtMs === undefined ? {} : { requestDeadlineAtMs: raw.requestDeadlineAtMs }),
+      ...(raw.groupVoiceAuthorized === true ? { groupVoiceAuthorized: true as const } : {}),
       ...(raw.groupImageGeneration === undefined ? {} : {
         groupImageGeneration: normalizeGroupImageGeneration(raw.groupImageGeneration),
       }),

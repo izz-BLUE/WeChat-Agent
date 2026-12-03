@@ -30,6 +30,7 @@ import { config } from './config.js'
 export type MentionState = 'MENTIONED' | 'NOT_MENTIONED' | 'UNKNOWN'
 
 export interface AgentRequest {
+  groupVoiceAuthorized?: true
   groupImageGeneration?: GroupImageGenerationAdmission
   requestDeadlineAtMs?: number
   media?: AgentImageInput
@@ -101,6 +102,7 @@ export interface OutboundCommand {
   conversationId: string
   text: string
   imagePath?: string
+  voiceSilk?: string
   groupImageGrantId?: string
   /**
    * Declared send intent for the proactive poll path only. The normal inbound
@@ -150,6 +152,8 @@ export interface OwnerAliasWakeContext extends AgentPassiveContext {
 }
 
 export interface AgentExecutor {
+  /** undefined falls through to Chat; null consumes a voice command without sending. */
+  completeVoice?(request: AgentRequest): Promise<OutboundCommand | null | undefined>
   complete(request: AgentRequest): Promise<string | null | undefined>
   /** Dedicated local UI path; it must not return or stage a WeChat outbound. */
   ownerChatHandler?: OwnerChatHandlerLike
@@ -259,6 +263,7 @@ export function toMentionState(message: Pick<InboundMessage, 'isMentioned'>): Me
 export function toAgentRequest(message: InboundMessage): AgentRequest {
   return {
     ...(message.groupImageGeneration === undefined ? {} : { groupImageGeneration: message.groupImageGeneration }),
+    ...(message.groupVoiceAuthorized ? { groupVoiceAuthorized: true } : {}),
     ...(message.requestDeadlineAtMs === undefined ? {} : { requestDeadlineAtMs: message.requestDeadlineAtMs }),
     conversationKey: conversationKey(message),
     messageId: message.messageId,
@@ -403,6 +408,10 @@ async function executeAdmittedRequest(
 ): Promise<AgentPipelineResult> {
   let agentResult: AgentResult
   try {
+    const voice = request.groupVoiceAuthorized ? await agent.completeVoice?.(request) : undefined
+    if (voice !== undefined) {
+      return { status: 'AGENT_RESULT', normalization, policy, request, agentResult: { kind: 'NO_REPLY' }, outboundCommand: voice }
+    }
     agentResult = mapAgentResponse(await agent.complete(request))
   } catch {
     agentResult = mapAgentError()

@@ -102,6 +102,10 @@ Agent 处理派发 ACK 时只更新关联和调度本地写入。Runtime 的现�
 
 运行 `npm run test:google-flow-image` 可使用模拟 gflow 和模拟 Runtime 验证 Agent 路径。
 
+## 群聊豆包语音
+
+显式 @ 椰椰后可用 `/语音 <正文>`。Runtime 在唯一授权群的可信入站上标注 `groupVoiceAuthorized: true`。Agent 在同一次命名管道请求中返回 `OUTBOUND_COMMAND`，用空 `text` 和内联 `voiceSilk` 承载单条 Base64 SILK v3，`contentSha256` 为该 Base64 文本的 UTF-8 SHA-256。Runtime 校验请求 ID、原群、内容哈希和音频容器，再使用现有实例共享内存及 VehShim 协程发出。Native 返回后回传 `DISPATCHED` ACK，送达由现场证据确认。详见 [人工验收](doubao-tts-manual-acceptance.md)。
+
 ## 外部 runtime 的责任
 
 - 管理微信客户端、Native/Hook/Bridge 的生命周期和权限。

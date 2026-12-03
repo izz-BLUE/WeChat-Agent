@@ -27,6 +27,7 @@ export interface PendingOutboundReply extends OutboundIdentity {
   conversationId: string
   text: string
   imagePath?: string
+  voiceSha256?: string
   groupImageGrantId?: string
   /** The inbound request timestamp; this preserves the existing event semantics. */
   timestamp: number
@@ -64,7 +65,7 @@ interface PendingState extends PendingOutboundReply {
 
 export type PendingOutboundReplyInput = Pick<
   PendingOutboundReply,
-  'conversationType' | 'conversationId' | 'requestMessageId' | 'text' | 'imagePath' | 'groupImageGrantId' | 'timestamp' | 'replyToSpeakerId' | 'assistantOrigin'
+  'conversationType' | 'conversationId' | 'requestMessageId' | 'text' | 'imagePath' | 'voiceSha256' | 'groupImageGrantId' | 'timestamp' | 'replyToSpeakerId' | 'assistantOrigin'
 >
 
 /** SHA-256 of the exact UTF-8 payload crossing the Agent outbound boundary. */
@@ -89,9 +90,11 @@ export class PendingOutboundReplyStore {
   }
 
   public stage(input: PendingOutboundReplyInput): OutboundIdentity {
-    const payload = input.imagePath ?? input.text
+    const payload = input.voiceSha256 ?? input.imagePath ?? input.text
     if (!isConversationType(input.conversationType) || !input.conversationId.trim() ||
         !input.requestMessageId.trim() || !payload.trim() || !Number.isFinite(input.timestamp) ||
+        (input.voiceSha256 !== undefined && (input.conversationType !== 'GROUP' ||
+          input.text !== '' || input.imagePath !== undefined || !/^[a-f0-9]{64}$/u.test(input.voiceSha256))) ||
         (input.imagePath !== undefined && (input.conversationType !== 'GROUP' ||
           (input.assistantOrigin !== 'OWNER_COMMANDED_DISPATCH' &&
             !(input.assistantOrigin === 'GROUP_REPLY' && input.groupImageGrantId !== undefined)) || input.text !== '')) ||
@@ -115,7 +118,7 @@ export class PendingOutboundReplyStore {
     const identity: OutboundIdentity = {
       outboundId,
       requestMessageId: input.requestMessageId,
-      contentSha256: sha256Utf8(payload),
+      contentSha256: input.voiceSha256 ?? sha256Utf8(payload),
     }
     this.pending.set(outboundId, {
       ...input,
@@ -166,11 +169,11 @@ export class PendingOutboundReplyStore {
     if (pending.requestMessageId !== ack.requestMessageId) {
       return { accepted: false, reason: 'REQUEST_ID_MISMATCH' }
     }
-    const image = pending.imagePath !== undefined
-    if (image ? ack.status === 'SENT' : ack.status === 'DISPATCHED') {
+    const media = pending.imagePath !== undefined || pending.voiceSha256 !== undefined
+    if (media ? ack.status === 'SENT' : ack.status === 'DISPATCHED') {
       return { accepted: false, reason: 'INVALID_ACK' }
     }
-    if ((image || ack.status === 'SENT') && pending.contentSha256 !== ack.contentSha256) {
+    if ((media || ack.status === 'SENT') && pending.contentSha256 !== ack.contentSha256) {
       return { accepted: false, reason: 'CONTENT_HASH_MISMATCH' }
     }
 

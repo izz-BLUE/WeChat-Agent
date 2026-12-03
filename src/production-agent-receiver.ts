@@ -61,7 +61,10 @@ import {
   type OutboundDeliveryAck,
   type OutboundIdentity,
   type DeliveryAckResult,
+  sha256Utf8,
 } from './outbound-delivery.js'
+import { doubaoTtsFromEnvironment, type DoubaoTtsClient } from './doubao-tts.js'
+import { encodeVoiceSilk } from './voice-silk.js'
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { MemoryExtractor } from './memory-extractor.js'
 import { GROUP_SCOPE_KEYWORDS, isExplicitMemoryCommand, MemoryService } from './memory-service.js'
@@ -384,6 +387,7 @@ export interface ProductionChatAgentOptions {
   ownerDispatchPlanner?: OwnerDispatchPlannerLike | null
   ownerChatGroupDispatchPlanner?: OwnerChatGroupDispatchPlannerLike | null
   ownerPrivateDispatchPlanner?: OwnerPrivateDispatchPlannerLike | null
+  voiceTts?: Pick<DoubaoTtsClient, 'synthesize'>
   googleFlowImageGenerator?: GoogleFlowImageGenerator
   generatedGroupImageStore?: GeneratedGroupImageStore
   proactiveQueue?: ProactiveGroupQueue
@@ -429,6 +433,7 @@ export class ProductionChatAgent implements AgentExecutor {
   private readonly restartContinuity: RestartContinuityStore | null
   private readonly ownerDispatchPlanner: OwnerDispatchPlannerLike | null
   private readonly ownerPrivateDispatchPlanner: OwnerPrivateDispatchPlannerLike | null
+  private readonly voiceTts?: Pick<DoubaoTtsClient, 'synthesize'>
   private readonly proactiveQueue: ProactiveGroupQueue
   private readonly googleFlowImageGenerator?: GoogleFlowImageGenerator
   private readonly generatedGroupImages?: GeneratedGroupImageStore
@@ -495,6 +500,7 @@ export class ProductionChatAgent implements AgentExecutor {
     this.googleFlowImageGenerator = options.googleFlowImageGenerator
     this.generatedGroupImages = options.generatedGroupImageStore ??
       (this.googleFlowImageGenerator ? new GeneratedGroupImageStore() : undefined)
+    this.voiceTts = options.voiceTts
     this.proactiveQueue = options.proactiveQueue ?? new ProactiveGroupQueue({
       maxEntries: options.proactiveQueueMaxEntries ?? DEFAULT_PROACTIVE_QUEUE_MAX_ENTRIES,
       ttlMs: options.proactiveQueueTtlMs ?? DEFAULT_PROACTIVE_QUEUE_TTL_MS,
@@ -795,7 +801,7 @@ export class ProductionChatAgent implements AgentExecutor {
       }
     }, (pending) => {
       const image = pending.imagePath !== undefined
-      if (!image && ack.status !== 'DISPATCHED') this.corpus?.delivered(pending.outboundId, ack.status)
+      if (!image && pending.voiceSha256 === undefined && ack.status !== 'DISPATCHED') this.corpus?.delivered(pending.outboundId, ack.status)
       if (pending.assistantOrigin === 'OWNER_COMMANDED_DISPATCH' || pending.groupImageGrantId !== undefined) {
         const delivery = this.ownerDispatchDelivery.settle(ack, image)
         if (pending.imagePath && pending.groupImageGrantId !== undefined && delivery && delivery.status !== 'SENT') {
@@ -851,6 +857,39 @@ export class ProductionChatAgent implements AgentExecutor {
         }
       })
     return planner.plan(request, this.ambient.recentEvents(room).map((line) => line.text), signal, candidates)
+  }
+
+  public async completeVoice(request: AgentRequest): Promise<OutboundCommand | null> {
+    if (!this.voiceTts || !request.groupVoiceAuthorized || request.conversationType !== 'GROUP' ||
+        !request.explicitlyAddressed || request.requesterSource !== 'Signature' ||
+        request.senderId !== request.requesterId || request.userContentSpan?.trust !== 'VALID' ||
+        request.metadata.rawMessageType !== SUPPORTED_TEXT_MESSAGE_TYPE || request.media || request.quotedContext) {
+      return null
+    }
+    const body = canonicalUserText(request.rawText ?? request.text, request.botMentionSpans ?? ABSENT_BOT_MENTION_SPANS,
+      request.userContentSpan).replace(/^(?:@椰椰\s*)+/u, '').trimStart()
+    const command = /^\/语音(?:\s|[：:]|$)/u.exec(body)
+    if (!command) return null
+    const text = body.slice(command[0].length).trim()
+    const remaining = (request.requestDeadlineAtMs ?? Infinity) - Date.now()
+    const budget = Math.min(20_000, remaining, this.requestDeadlineMs)
+    if (budget <= 0 || this.pendingOutbound.hasPendingForRequest(request.messageId)) return null
+    const signal = AbortSignal.timeout(budget)
+    try {
+      const pcm = await this.voiceTts.synthesize(text, signal)
+      const { silk, durationMs } = await encodeVoiceSilk(pcm)
+      signal.throwIfAborted()
+      const voiceSilk = silk.toString('base64')
+      const identity = this.pendingOutbound.stage({
+        conversationType: 'GROUP', conversationId: request.conversationId, requestMessageId: request.messageId,
+        timestamp: request.timestamp, text: '', voiceSha256: sha256Utf8(voiceSilk),
+      })
+      console.log(`[GROUP_VOICE] status=GENERATED durationMs=${durationMs} bytes=${silk.length}`)
+      return { ...identity, conversationType: 'GROUP', conversationId: request.conversationId, text: '', voiceSilk }
+    } catch {
+      console.log('[GROUP_VOICE] status=GENERATION_FAILED')
+      return null
+    }
   }
 
   public async complete(request: AgentRequest): Promise<string> {
@@ -2057,6 +2096,7 @@ export function createProductionAgent(options: ProductionReceiverOptions): Agent
     ownerPrivateDispatchPlanner: new OwnerPrivateDispatchPlanner(
       (system, user, deadline, msgIdToken, phase) => chatService.completeStructured(system, user, deadline, msgIdToken, phase),
     ),
+    voiceTts: doubaoTtsFromEnvironment(),
     googleFlowImageGenerator: config.googleFlowImageEnabled ? new GoogleFlowImageGenerator({
       executable: config.googleFlowExecutable,
       profile: config.googleFlowProfile,
