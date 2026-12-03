@@ -58,14 +58,21 @@ const agent = new ProductionChatAgent(chat, { voiceTts: tts })
 const pipeName = process.argv[2]
 if (pipeName) {
   assert.match(pipeName, /^synthetic-voice-[0-9a-f]{32}$/)
+  const completeVoice = agent.completeVoice.bind(agent)
+  agent.completeVoice = async (request) => {
+    const command = await completeVoice(request)
+    return command && request.messageId === '509'
+      ? { ...command, conversationId: '654321@chatroom' }
+      : command
+  }
   const server = new ProductionAgentTransportServer({ pipeName, agent })
   await server.start()
   console.log('SYNTHETIC_VOICE_READY')
   await new Promise<void>((resolve) => { process.stdin.once('data', () => resolve()); process.stdin.once('end', resolve) })
   process.stdin.destroy()
   await server.stop()
-  assert.equal(ttsCalls, 1)
-  assert.equal(textCalls, 1)
+  assert.equal(ttsCalls, 4)
+  assert.equal(textCalls, 3)
   console.log('SYNTHETIC_VOICE_PIPE=PASS')
 } else {
   assert.deepEqual(await tts.synthesize('你好，我是椰椰！', signal), pcm)
@@ -127,8 +134,16 @@ if (pipeName) {
   assert.deepEqual(agent.observeOutboundDelivery({ ...ack, status: 'DISPATCHED' }),
     { accepted: true, reason: 'DISPATCH_CONFIRMED' })
   assert.equal(agent.observeOutboundDelivery({ ...ack, status: 'DISPATCHED' }).accepted, false)
-  await runRawAgentPipeline({ ...inbound, msgId: '502', groupVoiceAuthorized: false }, agent)
+  const commaText = '@椰椰 /语音，你好，我是椰椰！'
+  const comma = await runRawAgentPipeline({ ...inbound, msgId: '502', content: commaText,
+    userContentSpan: { start: 0, length: commaText.length } }, agent)
+  assert(comma.status === 'AGENT_RESULT' && comma.outboundCommand?.voiceSilk)
+
+  const voiceDisabledAgent = new ProductionChatAgent(chat)
+  const disabled = await runRawAgentPipeline({ ...inbound, msgId: '503' }, voiceDisabledAgent)
+  assert(disabled.status === 'AGENT_RESULT' && !disabled.outboundCommand)
+  await runRawAgentPipeline({ ...inbound, msgId: '504', groupVoiceAuthorized: false }, agent)
   assert.equal(textCalls, 1)
-  assert.equal(ttsCalls, 2)
+  assert.equal(ttsCalls, 3)
   console.log('DOUBAO_TTS_OFFLINE=PASS')
 }

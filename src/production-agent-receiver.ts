@@ -868,7 +868,7 @@ export class ProductionChatAgent implements AgentExecutor {
     }
     const body = canonicalUserText(request.rawText ?? request.text, request.botMentionSpans ?? ABSENT_BOT_MENTION_SPANS,
       request.userContentSpan).replace(/^(?:@椰椰\s*)+/u, '').trimStart()
-    const command = /^\/语音(?:\s|[：:]|$)/u.exec(body)
+    const command = /^\/语音(?:\s|[：:，]|$)/u.exec(body)
     if (!command) return null
     const text = body.slice(command[0].length).trim()
     const remaining = (request.requestDeadlineAtMs ?? Infinity) - Date.now()
