@@ -14,6 +14,17 @@ export function doubaoTtsFromEnvironment(): DoubaoTtsClient | undefined {
     process.env.DOUBAO_TTS_MODEL_ID?.trim() || undefined)
 }
 
+export class DoubaoTtsError extends Error {
+  public constructor(
+    public readonly stage: 'HTTP_REQUEST' | 'RESPONSE_PARSE' | 'PCM_VALIDATION',
+    code: string,
+    public readonly httpStatus?: number,
+    cause?: unknown,
+  ) {
+    super(code, { cause })
+  }
+}
+
 export class DoubaoTtsClient {
   public constructor(
     private readonly apiKey: string,
@@ -27,29 +38,51 @@ export class DoubaoTtsClient {
       throw new Error('TTS_TEXT_INVALID')
     }
     if (!this.apiKey.trim()) throw new Error('TTS_KEY_MISSING')
-    const response = await this.request(`${ENDPOINT}/${encodeURIComponent(this.voice)}/streaming`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Api-Key': this.apiKey,
-        'X-Request-Id': randomUUID(),
-      },
-      redirect: 'error',
-      signal,
-      body: JSON.stringify({
-        text,
-        model_id: this.model,
-        language_code: 'zh',
-        output_format: { format: 'pcm', sample_rate: VOICE_SAMPLE_RATE },
-        voice_settings: { speed: 1, volume: 1, pitch: 0 },
-        enable_subtitle: false,
-      }),
-    })
-    if (!response.ok || !response.body) {
-      await response.body?.cancel()
-      throw new Error(`TTS_HTTP_${response.status}`)
+    let response: Response
+    try {
+      response = await this.request(`${ENDPOINT}/${encodeURIComponent(this.voice)}/streaming`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Api-Key': this.apiKey,
+          'X-Request-Id': randomUUID(),
+        },
+        redirect: 'error',
+        signal,
+        body: JSON.stringify({
+          text,
+          model_id: this.model,
+          language_code: 'zh',
+          output_format: { format: 'pcm', sample_rate: VOICE_SAMPLE_RATE },
+          voice_settings: { speed: 1, volume: 1, pitch: 0 },
+          enable_subtitle: false,
+        }),
+      })
+    } catch (cause) {
+      throw new DoubaoTtsError('HTTP_REQUEST', 'TTS_REQUEST_FAILED', undefined, cause)
     }
-    return readPcm(response.body, signal)
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      throw new DoubaoTtsError('HTTP_REQUEST', `TTS_HTTP_${response.status}`, response.status)
+    }
+    if (!response.body) {
+      throw new DoubaoTtsError('RESPONSE_PARSE', 'TTS_BODY_MISSING', response.status)
+    }
+
+    let pcm: Buffer
+    try {
+      pcm = await readPcm(response.body, signal)
+    } catch (cause) {
+      const stage = cause instanceof Error && cause.message === 'TTS_AUDIO_TOO_LONG'
+        ? 'PCM_VALIDATION' : 'RESPONSE_PARSE'
+      throw new DoubaoTtsError(stage, 'TTS_RESPONSE_INVALID', response.status, cause)
+    }
+    try {
+      validateVoicePcm(pcm)
+    } catch (cause) {
+      throw new DoubaoTtsError('PCM_VALIDATION', 'TTS_PCM_VALIDATION_FAILED', response.status, cause)
+    }
+    return pcm
   }
 }
 
@@ -103,9 +136,7 @@ async function readPcm(body: ReadableStream<Uint8Array>, signal: AbortSignal): P
     }
     signal.throwIfAborted()
     if (!final || remainder.trim()) throw new Error('TTS_STREAM_INCOMPLETE')
-    const pcm = Buffer.concat(parts, total)
-    validateVoicePcm(pcm)
-    return pcm
+    return Buffer.concat(parts, total)
   } finally {
     await reader.cancel().catch(() => {})
     reader.releaseLock()

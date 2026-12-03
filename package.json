@@ -23,7 +23,7 @@
     "pretest": "npm run test:owner-chat",
     "pretest:contract": "npm run test:owner-chat",
     "test:contract": "npm run build && node dist/message-contract.test.js",
-    "test:doubao-tts": "npm run build && node dist/doubao-tts.test.js",
+    "test:doubao-tts": "npm run build && node dist/doubao-tts.test.js && node dist/doubao-tts-preview.test.js",
     "test:image-intent": "npm run build && node dist/image-intent-planner.test.js",
     "test:google-flow-image": "npm run build && node dist/google-flow-image-generation.test.js",
     "test:image-admission": "npm run build && node dist/image-admission.test.js",

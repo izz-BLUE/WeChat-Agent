@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { decode } from 'silk-wasm'
 import { ChatService } from './chat.js'
-import { DoubaoTtsClient, DOUBAO_VOICE, DOUBAO_MODEL } from './doubao-tts.js'
+import { DoubaoTtsClient, DoubaoTtsError, DOUBAO_VOICE, DOUBAO_MODEL } from './doubao-tts.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { encodeVoiceSilk, validateVoicePcm, validateVoiceSilk } from './voice-silk.js'
@@ -86,7 +86,9 @@ if (pipeName) {
   const cut = new DoubaoTtsClient('fixture', undefined, undefined, async () => new Response(new ReadableStream({
     pull(controller) { controller.error(new Error('mock disconnect')) },
   })))
-  await assert.rejects(cut.synthesize('断流', signal), /mock disconnect/)
+  await assert.rejects(cut.synthesize('断流', signal), (error: unknown) =>
+    error instanceof DoubaoTtsError && error.stage === 'RESPONSE_PARSE' &&
+    error.httpStatus === 200 && error.cause instanceof Error && error.cause.message === 'mock disconnect')
 
   assert.throws(() => validateVoicePcm(pcm, 24000), /VOICE_PCM_INVALID/)
   assert.throws(() => validateVoicePcm(Buffer.alloc(0)), /VOICE_PCM_INVALID/)
