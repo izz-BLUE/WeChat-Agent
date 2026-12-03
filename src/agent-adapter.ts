@@ -154,6 +154,7 @@ export interface OwnerAliasWakeContext extends AgentPassiveContext {
 export interface AgentExecutor {
   /** undefined falls through to Chat; null consumes a voice command without sending. */
   completeVoice?(request: AgentRequest): Promise<OutboundCommand | null | undefined>
+  completeResponse?(request: AgentRequest): Promise<string | OutboundCommand>
   complete(request: AgentRequest): Promise<string | null | undefined>
   /** Dedicated local UI path; it must not return or stage a WeChat outbound. */
   ownerChatHandler?: OwnerChatHandlerLike
@@ -412,7 +413,11 @@ async function executeAdmittedRequest(
     if (voice !== undefined) {
       return { status: 'AGENT_RESULT', normalization, policy, request, agentResult: { kind: 'NO_REPLY' }, outboundCommand: voice }
     }
-    agentResult = mapAgentResponse(await agent.complete(request))
+    const response = agent.completeResponse ? await agent.completeResponse(request) : await agent.complete(request)
+    if (response && typeof response === 'object') {
+      return { status: 'AGENT_RESULT', normalization, policy, request, agentResult: { kind: 'NO_REPLY' }, outboundCommand: response }
+    }
+    agentResult = mapAgentResponse(response)
   } catch {
     agentResult = mapAgentError()
   }

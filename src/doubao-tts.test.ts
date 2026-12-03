@@ -5,6 +5,7 @@ import { DoubaoTtsClient, DoubaoTtsError, DOUBAO_VOICE, DOUBAO_MODEL } from './d
 import { ProductionChatAgent } from './production-agent-receiver.js'
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { encodeVoiceSilk, validateVoicePcm, validateVoiceSilk } from './voice-silk.js'
+import { VOICE_REPLY_INTENT_PROMPT } from './voice-reply.js'
 import { runRawAgentPipeline } from './agent-adapter.js'
 import type { RawHookMessage } from './message-contract.js'
 
@@ -39,7 +40,9 @@ const mockFetch: typeof fetch = async (url, options) => {
   const headers = new Headers(options.headers)
   assert.equal(headers.get('X-Api-Key'), 'fixture-key')
   assert.match(headers.get('X-Request-Id') ?? '', /^[0-9a-f-]{36}$/)
-  assert.deepEqual(JSON.parse(options.body as string), {
+  const body = JSON.parse(options.body as string) as { text: string }
+  if (body.text === '模拟语音准备失败。') return new Response(null, { status: 503 })
+  assert.deepEqual(body, {
     text: '你好，我是椰椰！',
     model_id: DOUBAO_MODEL,
     language_code: 'zh',
@@ -58,6 +61,16 @@ const agent = new ProductionChatAgent(chat, { voiceTts: tts })
 const pipeName = process.argv[2]
 if (pipeName) {
   assert.match(pipeName, /^synthetic-voice-[0-9a-f]{32}$/)
+  chat.completeStructured = async (system, user) => {
+    assert.equal(system, VOICE_REPLY_INTENT_PROMPT)
+    const content = JSON.parse(user) as string
+    return content.startsWith('用语音') ? 'VOICE' : 'TEXT'
+  }
+  chat.reply = async (_context, question, request) => {
+    textCalls++
+    if (request.responseMode !== 'VOICE') return '离线普通文本。'
+    return question.text.includes('准备失败') ? '模拟语音准备失败。' : '你好，我是椰椰！'
+  }
   const completeVoice = agent.completeVoice.bind(agent)
   agent.completeVoice = async (request) => {
     const command = await completeVoice(request)
@@ -65,14 +78,18 @@ if (pipeName) {
       ? { ...command, conversationId: '654321@chatroom' }
       : command
   }
+  const observeAck = agent.observeOutboundDelivery.bind(agent)
+  agent.observeOutboundDelivery = (ack) => ack.requestMessageId === '513'
+    ? { accepted: false, reason: 'UNKNOWN_OUTBOUND' }
+    : observeAck(ack)
   const server = new ProductionAgentTransportServer({ pipeName, agent })
   await server.start()
   console.log('SYNTHETIC_VOICE_READY')
   await new Promise<void>((resolve) => { process.stdin.once('data', () => resolve()); process.stdin.once('end', resolve) })
   process.stdin.destroy()
   await server.stop()
-  assert.equal(ttsCalls, 4)
-  assert.equal(textCalls, 3)
+  assert.equal(ttsCalls, 8)
+  assert.equal(textCalls, 7)
   console.log('SYNTHETIC_VOICE_PIPE=PASS')
 } else {
   assert.deepEqual(await tts.synthesize('你好，我是椰椰！', signal), pcm)

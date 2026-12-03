@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict'
+import { runRawAgentPipeline, type OutboundCommand } from './agent-adapter.js'
+import { ChatService } from './chat.js'
+import type { RawHookMessage } from './message-contract.js'
+import { sha256Utf8 } from './outbound-delivery.js'
+import { ProductionChatAgent } from './production-agent-receiver.js'
+import { WebSearchPlanner } from './web-search-planner.js'
+import { VOICE_REPLY_INTENT_PROMPT, VOICE_SHORTEN_PROMPT, isSpeakableReply } from './voice-reply.js'
+import { validateVoiceSilk } from './voice-silk.js'
+
+const pcm = Buffer.alloc(32002)
+for (let index = 0; index < pcm.length / 2; index++) {
+  pcm.writeInt16LE(Math.round(16000 * Math.sin(index * Math.PI / 20)), index * 2)
+}
+const intro = '你好，我是椰椰，平时在群里陪大家聊天，也能帮忙查资料。'
+const news = '云帆实验室今天公开了潮汐模型的评测报告。'
+const explicit = new Set([
+  '用语音回答我。', '用语音介绍一下你自己', '语音告诉我今天有什么新闻。',
+  '能不能用语音说说这件事。', '这次用语音回复。',
+  '帮我查一下今天的天气，然后用语音告诉我。', '用语音告诉我今天有什么 AI 新闻',
+  '用语音回答边界测试', '用语音回答压缩测试', '用语音回答失败测试',
+])
+let messageId = 1000
+const events: string[] = []
+const spoken: string[] = []
+let draft: string | undefined
+let shortening: 'SELECT' | 'INVALID' = 'SELECT'
+let ttsError = false
+const realFetch = globalThis.fetch
+const chat = new ChatService('https://chat-fixture.invalid', 'fixture', 'mock-model')
+globalThis.fetch = async (url, init) => {
+  assert.equal(url, 'https://chat-fixture.invalid/chat/completions')
+  const { messages: [{ content: system }, { content: user }] } =
+    JSON.parse(String(init?.body)) as { messages: { content: string }[] }
+  let answer: string
+  if (system === VOICE_REPLY_INTENT_PROMPT) {
+    events.push('INTENT')
+    answer = explicit.has(JSON.parse(user) as string) ? 'VOICE' : 'TEXT'
+  } else if (system === VOICE_SHORTEN_PROMPT) {
+    events.push('SHORTEN')
+    const { sentences } = JSON.parse(user) as { sentences: string[] }
+    answer = JSON.stringify([shortening === 'SELECT' ? sentences[0] : '资料没有提供的结论。'])
+  } else if (system.startsWith('你是 Web Search Planner')) {
+    events.push('PLANNER')
+    const currentQuestion = user.split('[Canonical Current Question]').at(-1) ?? ''
+    const isNews = /新闻|天气/u.test(currentQuestion)
+    answer = isNews
+      ? 'ACTION=SEARCH\nREASON=FRESH_INFORMATION\nQUERY=今日公开资讯\nALT_QUERY=\nSEARCH_MODE=NEWS_RECENT\nRECENCY_WINDOW=DAY_1'
+      : 'ACTION=DIRECT\nREASON=DIRECT_SUFFICIENT\nQUERY=\nALT_QUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'
+  } else if (system.startsWith('你是 Retrieval Quality Gate')) {
+    events.push('SEARCH_QUALITY')
+    assert.match(user, /潮汐模型的评测报告/u)
+    answer = 'DECISION=ANSWERABLE\nREASON=EVIDENCE_SUFFICIENT\nMISSING_EVIDENCE=\nRETRY_QUERY=\nRETRY_ALT_QUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'
+  } else {
+    events.push(user.includes('[本轮输出方式]') ? 'FINAL_VOICE' : 'FINAL_TEXT')
+    assert.match(system, /椰椰/u)
+    if (user.includes('潮汐模型的评测报告')) {
+      assert.match(user, /\[S1\]/u)
+      answer = `**${news}** [S1] https://example.com/news`
+    } else {
+      answer = draft ?? intro
+    }
+  }
+  return Response.json({ choices: [{ message: { content: answer } }] })
+}
+const agent = new ProductionChatAgent(chat, {
+  webSearchPlanner: new WebSearchPlanner(chat.completeStructured.bind(chat)),
+  webSearchProvider: {
+    search: async (request) => {
+      events.push('SEARCH')
+      assert.equal(request.query, '今日公开资讯')
+      assert.equal(request.mode, 'NEWS_RECENT')
+      return { results: [{
+        sourceId: 'S1', title: '云帆实验室评测报告', url: 'https://example.com/news',
+        snippet: news, publishedAt: '2026-12-04T04:00:00Z',
+      }] }
+    },
+  },
+  runtimeClock: { now: () => new Date('2026-12-04T06:00:00Z') },
+  runtimeTimeZone: 'Asia/Shanghai',
+  voiceTts: {
+    synthesize: async (text) => {
+      events.push('TTS')
+      spoken.push(text)
+      if (ttsError) throw new Error('offline audio unavailable')
+      return pcm
+    },
+  },
+})
+
+async function turn(question: string, options: Partial<RawHookMessage> = {}): Promise<OutboundCommand | null> {
+  const group = '123456@chatroom'
+  const content = `@椰椰 ${question}`
+  const inbound: RawHookMessage = {
+    msgId: String(++messageId), type: 1, timestamp: Date.now(), from: group, wxid: 'mock-member',
+    content, conversationType: 'GROUP', conversationId: group, senderId: 'mock-member',
+    signature: 'mock-member', requesterId: 'mock-member', requesterSource: 'Signature',
+    requesterRole: 'MEMBER', ownerConfigured: false, isMentioned: false, explicitlyAddressed: true,
+    activationSource: 'TEXT_MENTION', userContentSpan: { start: 0, length: content.length },
+    groupVoiceAuthorized: true, ...options,
+  }
+  events.length = 0
+  const result = await runRawAgentPipeline(inbound, agent)
+  return result.status === 'AGENT_RESULT' ? result.outboundCommand : null
+}
+
+function expectVoice(command: OutboundCommand | null, expectedText: string): OutboundCommand {
+  assert(command?.voiceSilk)
+  assert.equal(command.text, '')
+  assert.equal(command.contentSha256, sha256Utf8(command.voiceSilk))
+  assert.equal(validateVoiceSilk(Buffer.from(command.voiceSilk, 'base64')), 1020)
+  assert.equal(spoken.at(-1), expectedText)
+  return command
+}
+
+try {
+  expectVoice(await turn('/语音，我是椰椰。'), '我是椰椰。')
+  assert.deepEqual(events, ['TTS'])
+  const generated = expectVoice(await turn('用语音介绍一下你自己'), intro)
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'FINAL_VOICE', 'TTS'])
+  const { outboundId, requestMessageId, contentSha256 } = generated
+  // A missing or mismatched ACK leaves the outbound pending without a resend.
+  const ack = { outboundId, requestMessageId, contentSha256, errorCode: '' }
+  assert.equal(agent.observeOutboundDelivery({ ...ack, status: 'SENT' }).accepted, false)
+  assert.equal(agent.observeOutboundDelivery({ ...ack, status: 'DISPATCHED', contentSha256: '0'.repeat(64) }).accepted, false)
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'FINAL_VOICE', 'TTS'])
+  assert.equal(agent.observeOutboundDelivery({ ...ack, status: 'DISPATCHED' }).accepted, true)
+  assert.equal(agent.observeOutboundDelivery({ ...ack, status: 'DISPATCHED' }).accepted, false)
+
+  expectVoice(await turn('用语音告诉我今天有什么 AI 新闻'), news)
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'FINAL_VOICE', 'TTS'])
+  const textNews = await turn('今天有什么 AI 新闻')
+  assert(textNews?.text.includes(news) && !textNews.voiceSilk)
+  assert.deepEqual(events, ['PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'FINAL_TEXT'])
+  for (const question of explicit) {
+    if (/测试|自我|你自己|AI 新闻/u.test(question)) continue
+    const expected = /新闻|天气/u.test(question) ? news : intro
+    expectVoice(await turn(question), expected)
+  }
+
+  for (const question of ['你会发语音吗？', '微信语音有什么功能？', '为什么刚才没有收到语音？',
+    '帮我解释一下语音识别技术。', '椰椰今天怎么样？']) {
+    const answer = await turn(question)
+    assert(answer?.text && !answer.voiceSilk)
+    assert(events.includes('FINAL_TEXT') && !events.includes('TTS'))
+  }
+  const anotherGroup = await turn('你好', { from: '654321@chatroom', conversationId: '654321@chatroom' })
+  assert.equal(anotherGroup?.conversationId, '654321@chatroom')
+  assert(anotherGroup?.text && !anotherGroup.voiceSilk)
+  assert.deepEqual(events, ['PLANNER', 'FINAL_TEXT'])
+  assert.equal(await turn('用语音回答我。', { content: '用语音回答我。', explicitlyAddressed: false,
+    activationSource: 'NONE', userContentSpan: { start: 0, length: '用语音回答我。'.length } }), null)
+  assert.deepEqual([...events], [])
+  assert.equal(await turn('用语音回答我。', { conversationType: 'DIRECT', conversationId: 'mock-peer', from: 'mock-peer' }), null)
+  assert.deepEqual([...events], [])
+  const unauthorized = await turn('用语音回答我。', { groupVoiceAuthorized: false })
+  assert(unauthorized?.text && !unauthorized.voiceSilk)
+  assert.deepEqual(events, ['PLANNER', 'FINAL_TEXT'])
+
+  assert.equal(isSpeakableReply('𠮷'.repeat(100)), true)
+  assert.equal(isSpeakableReply('𠮷'.repeat(101)), false)
+  draft = '𠮷'.repeat(100)
+  expectVoice(await turn('用语音回答边界测试'), draft)
+  draft = '𠮷'.repeat(101)
+  const longSingleSentence = await turn('用语音回答边界测试')
+  assert(longSingleSentence?.text.includes(draft) && !longSingleSentence.voiceSilk)
+  assert(!events.includes('TTS'))
+
+  draft = intro + '补充说明。'.repeat(22)
+  expectVoice(await turn('用语音回答压缩测试'), intro)
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'FINAL_VOICE', 'SHORTEN', 'TTS'])
+  shortening = 'INVALID'
+  const unfaithful = await turn('用语音回答压缩测试')
+  assert(unfaithful?.text.includes(intro) && !unfaithful.voiceSilk)
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'FINAL_VOICE', 'SHORTEN'])
+
+  draft = undefined
+  ttsError = true
+  const fallback = await turn('用语音回答失败测试')
+  assert(fallback && fallback.text.includes(intro) && !fallback.voiceSilk)
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'FINAL_VOICE', 'TTS'])
+  assert.equal(agent.observeOutboundDelivery({ ...fallback, status: 'SENT', errorCode: '' }).accepted, true)
+  console.log('NATURAL_VOICE_REPLY_OFFLINE=PASS')
+} finally {
+  globalThis.fetch = realFetch
+}

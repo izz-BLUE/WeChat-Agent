@@ -106,6 +106,10 @@ Agent 处理派发 ACK 时只更新关联和调度本地写入。Runtime 的现�
 
 所有能接收可信群消息并具备原生群发送地址的微信群均可使用语音。两端启用 `DOUBAO_TTS_ENABLED=1` 后，显式 @ 椰椰并发送 `/语音 <正文>` 或 `/语音，<正文>`。Runtime 核验可信入站、命令及 100 字符上限，在合格请求上标注 `groupVoiceAuthorized: true`。Agent 在同一次命名管道请求中返回 `OUTBOUND_COMMAND`，用空 `text` 和内联 `voiceSilk` 承载单条 Base64 SILK v3，`contentSha256` 为该 Base64 文本的 UTF-8 SHA-256。Runtime 校验请求 ID、原群、内容哈希和音频容器，再使用现有实例共享内存及 VehShim 协程发出。Native 返回后回传 `DISPATCHED` ACK，送达由现场证据确认。详见 [人工验收](doubao-tts-manual-acceptance.md)。
 
+V1.1 要求配对运行两端候选。Runtime 将同一 `groupVoiceAuthorized` 许可用于符合原有身份、显式寻址、群地址和发送策略要求的文字入站。显式命令仍直接朗读。其他已获许可的请求由 Agent 结合本轮正文判断是否明确要求语音。请求先通过现有 Planner、搜索、回答与来源校验，再将最终回答适配为最多 100 个 Unicode 字符的口语。需要缩短时，使用现有模型从已校验回答中选取完整句子，发送前核对句子和长度。
+
+自然语言路径只在准备语音失败且出站尚未开始时返回原文字回答。Runtime 对语音继续核对原群、请求 ID、哈希与语音出站结果。Native 调用或 ACK 出现不确定时沿用现有处理，无补发。语音的 `DISPATCHED` ACK 只结算派发，助手上下文仍由文字的 `SENT` ACK 提交。
+
 ## 外部 runtime 的责任
 
 - 管理微信客户端、Native/Hook/Bridge 的生命周期和权限。

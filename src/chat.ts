@@ -69,6 +69,7 @@ import { validateAgentImage, validateImageBytes, type AgentImageInput } from './
 import type { GeneratedGroupImageInput } from './generated-group-images.js'
 import { config } from './config.js'
 import { renderSelfAppearance } from './self-appearance.js'
+import { VOICE_REPLY_PROMPT } from './voice-reply.js'
 
 export interface ChatReplyOutcome {
   /** Observed final-answer metadata only; never includes provider bodies. */
@@ -113,6 +114,7 @@ export interface AdaptiveSearchRecoveryHandler {
 export type ChatPromptMessage = GroupConversationPromptMessage
 
 export interface ChatRequestContext {
+  responseMode?: 'VOICE'
   /** Process-local runtime metadata; anchor remains untrusted requester data. */
   continuation?: ContinuationPromptContext
   botDisplayName: string
@@ -1359,7 +1361,8 @@ export function buildUserPrompt(
     continuationPromptSection(request) +
     currentTurnSection +
     quotedContextSection +
-    webSearchSection(request.webSearch)
+    webSearchSection(request.webSearch) +
+    (request.responseMode === 'VOICE' ? VOICE_REPLY_PROMPT : '')
 }
 
 function continuationPromptSection(request: ChatRequestContext): string {
@@ -2118,7 +2121,8 @@ export class ChatService {
               internalValues,
               effectiveRequest.conversationType === 'GROUP' ? responseDepth : undefined,
               groupSpeakerAttributionContext(context, question, effectiveRequest, presentation),
-            ) + continuationPromptSection(effectiveRequest),
+            ) + continuationPromptSection(effectiveRequest) +
+              (effectiveRequest.responseMode === 'VOICE' ? VOICE_REPLY_PROMPT : ''),
             persistentSink,
             messageId,
             deadline,

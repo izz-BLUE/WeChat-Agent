@@ -65,6 +65,10 @@ import {
 } from './outbound-delivery.js'
 import { doubaoTtsFromEnvironment, type DoubaoTtsClient } from './doubao-tts.js'
 import { encodeVoiceSilk } from './voice-silk.js'
+import {
+  isSpeakableReply, replySentences, selectSpokenSentences, spokenReplyText,
+  VOICE_REPLY_CUE, VOICE_REPLY_INTENT_PROMPT, VOICE_SHORTEN_PROMPT,
+} from './voice-reply.js'
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { MemoryExtractor } from './memory-extractor.js'
 import { GROUP_SCOPE_KEYWORDS, isExplicitMemoryCommand, MemoryService } from './memory-service.js'
@@ -859,40 +863,111 @@ export class ProductionChatAgent implements AgentExecutor {
     return planner.plan(request, this.ambient.recentEvents(room).map((line) => line.text), signal, candidates)
   }
 
-  public async completeVoice(request: AgentRequest): Promise<OutboundCommand | null> {
-    if (!this.voiceTts || !request.groupVoiceAuthorized || request.conversationType !== 'GROUP' ||
-        !request.explicitlyAddressed || request.requesterSource !== 'Signature' ||
-        request.senderId !== request.requesterId || request.userContentSpan?.trust !== 'VALID' ||
-        request.metadata.rawMessageType !== SUPPORTED_TEXT_MESSAGE_TYPE || request.media || request.quotedContext) {
-      return null
-    }
-    const body = canonicalUserText(request.rawText ?? request.text, request.botMentionSpans ?? ABSENT_BOT_MENTION_SPANS,
+  private canReplyWithVoice(request: AgentRequest): boolean {
+    return !!this.voiceTts && request.groupVoiceAuthorized === true && request.conversationType === 'GROUP' &&
+      request.explicitlyAddressed && request.requesterSource === 'Signature' &&
+      request.senderId === request.requesterId && request.userContentSpan?.trust === 'VALID' &&
+      request.metadata.rawMessageType === SUPPORTED_TEXT_MESSAGE_TYPE && !request.quotedContext
+  }
+
+  private voiceRequestBody(request: AgentRequest): string {
+    return canonicalUserText(request.rawText ?? request.text, request.botMentionSpans ?? ABSENT_BOT_MENTION_SPANS,
       request.userContentSpan).replace(/^(?:@椰椰\s*)+/u, '').trimStart()
+  }
+
+  public async completeVoice(request: AgentRequest): Promise<OutboundCommand | null | undefined> {
+    const body = this.voiceRequestBody(request)
     const command = /^\/语音(?:\s|[：:，]|$)/u.exec(body)
-    if (!command) return null
+    if (!command) return undefined
+    if (!this.canReplyWithVoice(request) || request.media) return null
+
     const text = body.slice(command[0].length).trim()
     const remaining = (request.requestDeadlineAtMs ?? Infinity) - Date.now()
-    const budget = Math.min(20_000, remaining, this.requestDeadlineMs)
-    if (budget <= 0 || this.pendingOutbound.hasPendingForRequest(request.messageId)) return null
-    const signal = AbortSignal.timeout(budget)
+    return this.synthesizeVoice(request, text, Math.min(remaining, this.requestDeadlineMs), 'DIRECT_READ')
+  }
+
+  private async synthesizeVoice(
+    request: AgentRequest, text: string, remainingMs: number, mode: 'DIRECT_READ' | 'GENERATED_REPLY',
+  ): Promise<OutboundCommand | null> {
+    const tts = this.voiceTts
+    const budget = Math.min(20_000, remainingMs)
+    if (!tts || budget <= 0 || this.pendingOutbound.hasPendingForRequest(request.messageId)) return null
+    let stage = 'TTS'
     try {
-      const pcm = await this.voiceTts.synthesize(text, signal)
-      const { silk, durationMs } = await encodeVoiceSilk(pcm)
-      signal.throwIfAborted()
+      const { silk, durationMs } = await withRequestDeadline(new RequestDeadline(budget), async (signal) => {
+        const pcm = await tts.synthesize(text, signal)
+        stage = 'SILK'
+        return encodeVoiceSilk(pcm)
+      })
+      if (this.pendingOutbound.hasPendingForRequest(request.messageId)) return null
       const voiceSilk = silk.toString('base64')
+      stage = 'OUTBOUND_STAGE'
       const identity = this.pendingOutbound.stage({
         conversationType: 'GROUP', conversationId: request.conversationId, requestMessageId: request.messageId,
         timestamp: request.timestamp, text: '', voiceSha256: sha256Utf8(voiceSilk),
       })
-      console.log(`[GROUP_VOICE] status=GENERATED durationMs=${durationMs} bytes=${silk.length}`)
+      console.log(`[GROUP_VOICE] mode=${mode} status=GENERATED durationMs=${durationMs} bytes=${silk.length}`)
       return { ...identity, conversationType: 'GROUP', conversationId: request.conversationId, text: '', voiceSilk }
     } catch {
-      console.log('[GROUP_VOICE] status=GENERATION_FAILED')
+      console.log(`[GROUP_VOICE] mode=${mode} status=GENERATION_FAILED stage=${stage}`)
       return null
     }
   }
 
-  public async complete(request: AgentRequest): Promise<string> {
+  private async wantsVoiceReply(request: AgentRequest, deadline: RequestDeadline, msgIdToken: string): Promise<boolean> {
+    if (!this.canReplyWithVoice(request)) return false
+    const imageStatus = request.groupImageGeneration?.status
+    if (imageStatus && imageStatus !== 'PLANNED_NONE' && imageStatus !== 'PLANNED_VIEW') return false
+    const body = this.voiceRequestBody(request)
+    if (!VOICE_REPLY_CUE.test(body)) return false
+    const budget = Math.min(3_000, deadline.remainingMs() - 1_000)
+    if (budget <= 0) return false
+    try {
+      const decision = await withRequestDeadline(new RequestDeadline(budget), (signal) =>
+        this.chatService.completeStructured(VOICE_REPLY_INTENT_PROMPT, JSON.stringify(body),
+          deadline, msgIdToken, 'STRUCTURED_PROVIDER', signal))
+      return decision.trim() === 'VOICE'
+    } catch {
+      console.log('[GROUP_VOICE] mode=TEXT status=INTENT_UNAVAILABLE')
+      return false
+    }
+  }
+
+  private async prepareVoiceReply(
+    request: AgentRequest, answer: string, deadline: RequestDeadline, msgIdToken: string,
+  ): Promise<OutboundCommand | null> {
+    let text = spokenReplyText(sanitizeFinalAnswer(answer).text)
+    if (!isSpeakableReply(text)) {
+      const sentences = replySentences(text)
+      const budget = Math.min(3_000, deadline.remainingMs() - 2_000)
+      if (sentences.some(isSpeakableReply) && budget > 0) {
+        try {
+          const selected = await withRequestDeadline(new RequestDeadline(budget), (signal) =>
+            this.chatService.completeStructured(VOICE_SHORTEN_PROMPT,
+              JSON.stringify({ question: this.voiceRequestBody(request), sentences }),
+              deadline, msgIdToken, 'STRUCTURED_PROVIDER', signal))
+          text = selectSpokenSentences(selected, sentences)
+        } catch {
+          text = ''
+        }
+      }
+      if (!isSpeakableReply(text)) {
+        console.log('[GROUP_VOICE] mode=GENERATED_REPLY status=TEXT_FALLBACK reason=SPOKEN_TEXT_INVALID')
+        return null
+      }
+    }
+    const command = await this.synthesizeVoice(request, text, deadline.remainingMs() - 500, 'GENERATED_REPLY')
+    if (!command) console.log('[GROUP_VOICE] mode=GENERATED_REPLY status=TEXT_FALLBACK reason=AUDIO_UNAVAILABLE')
+    return command
+  }
+
+  public async completeResponse(request: AgentRequest): Promise<string | OutboundCommand> {
+    const output: { voice?: OutboundCommand } = {}
+    const text = await this.complete(request, output)
+    return output.voice ?? text
+  }
+
+  public async complete(request: AgentRequest, output?: { voice?: OutboundCommand }): Promise<string> {
     const currentRequestMedia = request.media
     if (currentRequestMedia !== undefined) {
       if (request.conversationType !== 'GROUP' || !request.explicitlyAddressed || request.metadata.rawMessageType !== 1) {
@@ -910,7 +985,20 @@ export class ProductionChatAgent implements AgentExecutor {
     const deadlineDiagnostics: RequestDeadlineDiagnostics = {}
     let result: 'COMPLETED' | 'DEADLINE_FALLBACK' | 'FAILURE_FALLBACK' | 'FAILED' = 'COMPLETED'
     try {
-      const answer = await this.completeWithinDeadline(request, deadline, msgIdToken, deadlineDiagnostics, false, currentRequestMedia)
+      const stageVoiceReply = output && await this.wantsVoiceReply(request, deadline, msgIdToken)
+        ? async (answer: string): Promise<OutboundIdentity | null> => {
+            const voice = answer.trim() ? await this.prepareVoiceReply(request, answer, deadline, msgIdToken) : null
+            if (voice) {
+              output.voice = voice
+              // DISPATCHED is the media ACK. Only a SENT text reply stages continuity.
+              return null
+            }
+            return this.stageOutbound(request, answer, msgIdToken)
+          }
+        : undefined
+      const answer = await this.completeWithinDeadline(request, deadline, msgIdToken, deadlineDiagnostics,
+        false, currentRequestMedia, stageVoiceReply)
+      if (output?.voice) return ''
       deadline.throwIfExpired()
       const finalAnswer = finalizeYeyeReply(
         answer,
@@ -924,8 +1012,10 @@ export class ProductionChatAgent implements AgentExecutor {
         if (this.pendingOutbound.hasPendingForRequest(request.messageId)) {
           throw new Error('PENDING_OUTBOUND_TEXT_MISMATCH')
         }
-        this.stageOutbound(request, finalAnswer, msgIdToken)
+        if (stageVoiceReply) await stageVoiceReply(answer)
+        else this.stageOutbound(request, finalAnswer, msgIdToken)
       }
+      if (output?.voice) return ''
       const turn = this.corpusTurns.get(request)
       if (turn) {
         const identity = this.pendingOutbound.getIdentityFor(request.messageId, finalAnswer)
@@ -1029,6 +1119,7 @@ export class ProductionChatAgent implements AgentExecutor {
     deadlineDiagnostics: RequestDeadlineDiagnostics,
     aliasWake = false,
     currentRequestMedia?: AgentImageInput,
+    stageVoiceReply?: (answer: string) => Promise<OutboundIdentity | null>,
   ): Promise<string> {
     if (isVerifiedOwnerDirect(request)) {
       return this.tryOwnerPrivateDispatch(request, deadline, msgIdToken)
@@ -1113,7 +1204,6 @@ export class ProductionChatAgent implements AgentExecutor {
       : undefined
     if (continuationTurn?.kind === 'MAX_UNIT' || continuationTurn?.kind === 'BUSY') {
       const reply = continuationTurn.kind === 'MAX_UNIT' ? CONTINUATION_MAX_UNIT_REPLY : CONTINUATION_BUSY_REPLY
-      this.stageOutbound(request, reply, msgIdToken)
       return reply
     }
     const preferenceIntent = !aliasWake && request.conversationType === 'GROUP'
@@ -1542,6 +1632,7 @@ export class ProductionChatAgent implements AgentExecutor {
         memberInteractionProfile,
         conversationDynamics,
         groupReplyPressure,
+        ...(stageVoiceReply ? { responseMode: 'VOICE' as const } : {}),
         // Preserve the existing structural split for Planner/diagnostic callers.
         // The final GROUP prompt uses the explicit mixed context below, so these
         // legacy views are not rendered as an additional prompt section.
@@ -1576,7 +1667,9 @@ export class ProductionChatAgent implements AgentExecutor {
 
     deadline.throwIfExpired()
     if (!aliasWake) {
-      const identity = this.stageOutbound(request, answer, msgIdToken)
+      const identity = stageVoiceReply
+        ? await stageVoiceReply(answer)
+        : this.stageOutbound(request, answer, msgIdToken)
       const outcome = replyOutcome.value
       if (identity !== null && request.conversationType === 'GROUP' && preferenceFramingTrusted &&
           outcome?.text === answer && outcome.normalActiveGroupChat) {
