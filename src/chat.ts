@@ -22,7 +22,7 @@ import {
 } from './speaker-labels.js'
 import { emitDiagnostic, formatDiagnosticLine, type PersistentRuntimeLogSink } from './persistent-runtime-log.js'
 import { isCurrentSelfIdentityQuery } from './memory-relevance.js'
-import { appendGroundedSources, buildWebSearchContext, inspectGroundedSources, type WebSearchMode, type WebSearchResult, type WebSearchWindow } from './web-search.js'
+import { appendGroundedSources, buildWebSearchContext, inspectGroundedSources, selectGroundedSources, type WebSearchMode, type WebSearchResult, type WebSearchWindow } from './web-search.js'
 import { formatRuntimeTimeFacts, type RuntimeTimeFacts } from './runtime-time.js'
 import { formatGroupStyleProfile, neutralGroupStyleProfile, type GroupStyleProfile } from './group-style.js'
 import { formatMemberInteractionProfile, type MemberInteractionProfile } from './member-interaction-profile.js'
@@ -104,6 +104,7 @@ export interface ChatWebSearchContext {
   maxContextChars?: number
   mode?: WebSearchMode
   window?: WebSearchWindow
+  reviewSameDayAnswer?: (answer: string, cited: readonly WebSearchResult[]) => Promise<boolean>
 }
 
 export interface AdaptiveSearchRecoveryHandler {
@@ -519,7 +520,7 @@ const WEB_SEARCH_RULES = `[Web Search Results]（如果本轮提供）来自互�
 - ACTION 必须保持来源动作和强度：launch、announce、pause、investigate、report、consider、plan、test、roll out 等不能升级或替换成更强动作；“启动调查”不等于“认定违规”，“测试”不等于“正式上线”，“计划”不等于“已经实施”。
 - OBJECT 必须保持动作对象及其限定关系；“暂停 ChatGPT Pro 的新注册”不得改成“暂停 ChatGPT Pro”“关闭 ChatGPT”或“停止订阅服务”。
 - SCOPE 必须保持来源中的范围限制，包括 new users、selected users、some users、pilot、limited rollout、地区、enterprise customers、beta 等；部分用户、试点或单一地区不得扩大成全体、全面或全球。
-- TIME 必须保留来源真实时间边界；“今天/昨天/最近/本周”等只能依据 PublishedAt 与 Runtime Time 判断，来源是昨天或更早时不得自动说成今天。
+- TIME 必须保留来源真实时间边界；“今天/昨天/最近/本周”等只能依据事件发生时间、PublishedAt 与 Runtime Time 判断，来源是昨天或更早时不得自动说成今天。PublishedAt 只是文章发布时间，不能仅凭文章今天发布就把回顾、预告、转载或未写明事件日期的旧事说成今天发生；若缺失 PublishedAt 但来源正文明确给出事件日期，仍可据此判断。
 - CERTAINTY 和 ATTRIBUTION 必须保持原等级：may/could/reportedly/according to/sources say/expected/plans to/considering 要保留“可能、据报道/报道称、有消息称、预计、计划、正在考虑”等限定；单一来源的夸张说法要说“据该报道”或“目前这条消息主要来自报道中的说法”，不能包装成已确认事实。
 - 多个来源冲突时不要强行裁决或合并成确定结论；自然说明“目前几家来源说法不完全一致”，或分别保留相反说法，除非搜索材料本身提供了足够依据。
 - 搜索结果很多不代表要制造多个主题；真正重要的只有一件时直接说这一件。来源不足以支持强结论时，直接降低确定性，例如“目前搜到的公开信息还比较有限”。
@@ -768,6 +769,7 @@ ${GROUP_SOCIAL_OUTPUT_RULES}
 - 不得输出任何身份标识、内部字段、Memory 原始元数据、conversation id、requester id、target id 或其它运行时内部值。`
 
 export const WEB_SEARCH_GROUNDING_FAILURE_REPLY = '我查到了些资料，但这次没法可靠对应到具体来源，先不乱下结论。'
+const RECENT_NEWS_INSUFFICIENT_REPLY = '当前没有查到足够近期信息，无法可靠确认最新情况。'
 export const REQUEST_DEADLINE_FALLBACK_REPLY = '这次处理有点超时了，稍后再问我一次。'
 export const MIN_FINAL_ANSWER_BUDGET_MS = 8_000
 export const MIN_GROUNDING_REPAIR_BUDGET_MS = MIN_FINAL_ANSWER_BUDGET_MS
@@ -2070,11 +2072,21 @@ export class ChatService {
 
     if (effectiveRequest.webSearch?.status === 'FAILED') {
       if (effectiveRequest.webSearch.mode === 'NEWS_RECENT') {
-        return finalizeAnswer('当前没有查到足够近期信息，无法可靠确认最新情况。', undefined, undefined, false)
+        return finalizeAnswer(RECENT_NEWS_INSUFFICIENT_REPLY, undefined, undefined, false)
       }
       return finalizeAnswer(discloseWebSearchFailure(rendered), WEB_SEARCH_FAILURE_DISCLOSURE, bound, false)
     }
     if (effectiveRequest.webSearch?.status === 'PASS' && effectiveRequest.webSearch.results.length > 0) {
+      const search = effectiveRequest.webSearch
+      const finalizeGroundedAnswer = async (text: string, boundary: typeof bound | undefined): Promise<string> => {
+        if (search.reviewSameDayAnswer && !await search.reviewSameDayAnswer(
+          text, selectGroundedSources(text, search.results, internalValues).selected,
+        )) {
+          return finalizeAnswer(RECENT_NEWS_INSUFFICIENT_REPLY, undefined, undefined, false)
+        }
+        return finalizeAnswer(appendGroundedSources(text, search.results, internalValues, reportSourceUsage),
+          undefined, boundary)
+      }
       const initialUsage = inspectGroundedSources(rendered, effectiveRequest.webSearch.results, internalValues)
       reportGroundingGate(
         'INITIAL',
@@ -2171,28 +2183,10 @@ export class ChatService {
           return finalizeAnswer(WEB_SEARCH_GROUNDING_FAILURE_REPLY, undefined, undefined, false)
         }
 
-        return finalizeAnswer(
-          appendGroundedSources(
-            repairedRendered,
-            effectiveRequest.webSearch.results,
-            internalValues,
-            reportSourceUsage,
-          ),
-          undefined,
-          repairedBoundary,
-        )
+        return finalizeGroundedAnswer(repairedRendered, repairedBoundary)
       }
 
-      return finalizeAnswer(
-        appendGroundedSources(
-          rendered,
-          effectiveRequest.webSearch.results,
-          internalValues,
-          reportSourceUsage,
-        ),
-        undefined,
-        bound,
-      )
+      return finalizeGroundedAnswer(rendered, bound)
     }
     return finalizeAnswer(rendered, undefined, bound)
   }

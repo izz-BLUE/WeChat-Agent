@@ -384,6 +384,39 @@ async function main(): Promise<void> {
   const prompt = buildRetrievalQualityGateUserPrompt(input)
   assert.ok(!prompt.includes('conversationId') && !prompt.includes('memoryId'))
   assert.equal(parseRetrievalQualityProtocol(retryProtocol('问题 MEMORYID=secret'), { primaryQuery: '原问题' }).valid, false)
+
+  let capturedReviewSystem = ''
+  let capturedReviewUser = ''
+  const sameDayReviewGate = new RetrievalQualityGate(async (system, user) => {
+    capturedReviewSystem = system
+    capturedReviewUser = user
+    return retryProtocol('重试查询')
+  })
+  const retryRejected = await sameDayReviewGate.decide({
+    question: '今天有什么 AI 新闻',
+    round: 'FINAL_ANSWER',
+    mode: 'NEWS_RECENT',
+    primaryQuery: 'AI news today',
+    alternateQuery: null,
+    results: [{
+      sourceId: 'S1',
+      title: '云帆实验室动态',
+      hostname: 'example.com',
+      snippet: '2026年12月4日公开评测报告',
+      publishedAt: '2026-12-03T18:00:00Z',
+      publishedLocalDate: '2026-12-04',
+      pageFetchStatus: 'SKIPPED',
+    }],
+    sameDayReview: { localDate: '2026-12-04', timeZone: 'Asia/Shanghai', answer: '云帆实验室今天公开了评测报告。[S1]' },
+  })
+  assert.equal(retryRejected.result, 'FAIL')
+  assert.equal(retryRejected.failureReason, 'INVALID_PROTOCOL')
+  assert.match(capturedReviewSystem, /PublishedAt 是文章发布时间，不是事件发生时间/u)
+  assert.match(capturedReviewSystem, /不得仅因 PublishedAt 缺失而拒绝/u)
+  assert.match(capturedReviewUser, /\[S1\] hostname=example\.com/u)
+  assert.match(capturedReviewUser, /PublishedLocalDate: 2026-12-04/u)
+  assert.match(capturedReviewUser, /\[Same-day News Review\]/u)
+  console.log('RETRIEVAL_SAME_DAY_REVIEW_CONTRACT=PASS')
   console.log('RETRIEVAL_ADAPTIVE_SEARCH_SHARED_PATH=PASS')
   console.log('RETRIEVAL_NO_RAW_PRIVATE_LOG=PASS')
 }

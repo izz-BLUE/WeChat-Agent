@@ -57,7 +57,7 @@ export interface GroundedSourceUsage {
 
 export type GroundedSourceUsageReporter = (usage: GroundedSourceUsage) => void
 
-function selectGroundedSources(
+export function selectGroundedSources(
   answer: string,
   results: readonly WebSearchResult[],
   forbiddenValues: readonly string[],
@@ -251,22 +251,30 @@ function hostOf(url: string): string {
   }
 }
 
-function deduplicateQualityResults(input: readonly WebSearchResult[]): WebSearchResult[] {
-  const seenUrls = new Set<string>()
-  const seenTitles = new Set<string>()
+function deduplicateQualityResults(
+  input: readonly WebSearchResult[],
+  preferReplacement?: (existing: WebSearchResult, candidate: WebSearchResult) => boolean,
+): WebSearchResult[] {
+  const seenUrls = new Map<string, number>()
+  const seenTitles = new Map<string, number>()
   const deduped: WebSearchResult[] = []
   for (const item of input) {
     const url = canonicalizeKnownUrl(item.url)
-    if (seenUrls.has(url)) {
-      continue
-    }
     const titleKey = normalizeTitleForDedup(item.title)
-    if (titleKey.length > 0 && seenTitles.has(titleKey)) {
+    const existingIndex = seenUrls.get(url) ?? (titleKey.length > 0 ? seenTitles.get(titleKey) : undefined)
+    if (existingIndex !== undefined) {
+      const existing = deduped[existingIndex]
+      if (existing !== undefined && preferReplacement?.(existing, item) === true) {
+        deduped[existingIndex] = { ...item, url }
+        seenUrls.set(url, existingIndex)
+        if (titleKey.length > 0) seenTitles.set(titleKey, existingIndex)
+      }
       continue
     }
-    seenUrls.add(url)
+    const nextIndex = deduped.length
+    seenUrls.set(url, nextIndex)
     if (titleKey.length > 0) {
-      seenTitles.add(titleKey)
+      seenTitles.set(titleKey, nextIndex)
     }
     deduped.push({ ...item, url })
   }
@@ -378,6 +386,132 @@ function dateDistanceInDays(runtimeLocalDate: string, publishedLocalDate: string
   return Math.floor((runtime - published) / 86_400_000)
 }
 
+const ENGLISH_MONTH_PATTERNS = [
+  'jan(?:uary)?',
+  'feb(?:ruary)?',
+  'mar(?:ch)?',
+  'apr(?:il)?',
+  'may',
+  'jun(?:e)?',
+  'jul(?:y)?',
+  'aug(?:ust)?',
+  'sep(?:t(?:ember)?)?',
+  'oct(?:ober)?',
+  'nov(?:ember)?',
+  'dec(?:ember)?',
+] as const
+
+function parseIsoLocalDate(localDate: string): { year: number; month: number; day: number } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(localDate.trim())
+  if (match === null) return null
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const date = new Date(Date.UTC(year, month - 1, day))
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    return null
+  }
+  return { year, month, day }
+}
+
+/** Resolve a parseable publish date into the runtime local calendar date (YYYY-MM-DD). */
+export function resolvePublishedLocalDate(value: string | null | undefined, timeZone: string): string | null {
+  return parsedPublishedAt(value, timeZone)?.localDate ?? null
+}
+
+function hasExplicitSameDayDate(text: string, localDate: string, allowYearless: boolean): boolean {
+  const parsed = parseIsoLocalDate(localDate)
+  if (parsed === null || text.length === 0) return false
+  const { year, month, day } = parsed
+  const monthName = ENGLISH_MONTH_PATTERNS[month - 1]!
+
+  const fullNumericOrCjk = new RegExp(
+    `(?<!\\d)${year}\\s*[-/.年]\\s*0?${month}\\s*[-/.月]\\s*0?${day}(?:\\s*[日号])?(?!\\d)`,
+    'u',
+  )
+  const fullEnglishMdy = new RegExp(
+    `\\b(?:${monthName})\\.?\\s+0?${day}(?:st|nd|rd|th)?,?\\s+${year}\\b`,
+    'iu',
+  )
+  const fullEnglishDmy = new RegExp(
+    `\\b0?${day}(?:st|nd|rd|th)?\\s+(?:of\\s+)?(?:${monthName})\\.?,?\\s+${year}\\b`,
+    'iu',
+  )
+  if (fullNumericOrCjk.test(text) || fullEnglishMdy.test(text) || fullEnglishDmy.test(text)) {
+    return true
+  }
+  if (!allowYearless) return false
+
+  const cjkMonthDay = new RegExp(`(?<!\\d)0?${month}\\s*月\\s*0?${day}\\s*[日号](?!\\d)`, 'gu')
+  for (const match of text.matchAll(cjkMonthDay)) {
+    const prefix = text.slice(Math.max(0, (match.index ?? 0) - 8), match.index ?? 0)
+    const yearMatch = /(\d{2,4})\s*年\s*$/u.exec(prefix)
+    if (yearMatch === null) return true
+    const matchedYear = Number(yearMatch[1])
+    if (matchedYear === year || matchedYear === year % 100) return true
+  }
+
+  const englishMonthDay = new RegExp(
+    `(?:\\b(?:${monthName})\\.?\\s+0?${day}(?:st|nd|rd|th)?\\b|\\b0?${day}(?:st|nd|rd|th)?\\s+(?:of\\s+)?(?:${monthName})\\.?\\b)`,
+    'giu',
+  )
+  for (const match of text.matchAll(englishMonthDay)) {
+    const end = (match.index ?? 0) + match[0].length
+    const suffix = text.slice(end, end + 10)
+    const yearMatch = /^\s*,?\s*(\d{4})\b/u.exec(suffix)
+    if (yearMatch === null || Number(yearMatch[1]) === year) return true
+  }
+  return false
+}
+
+/** A date anchor makes evidence eligible for review. Article time alone
+ * cannot establish the date of the event described by the article. */
+export function hasSameDayNewsDateAnchor(result: WebSearchResult, localDate: string, timeZone: string): boolean {
+  const parsed = parsedPublishedAt(result.publishedAt, timeZone)
+  if (parsed?.localDate === localDate) return true
+  const distance = parsed === null ? null : dateDistanceInDays(localDate, parsed.localDate)
+  const allowYearless = parsed === null || (distance !== null && Math.abs(distance) <= 1)
+  return [result.publishedAt ?? '', result.title, result.snippet, result.pageText ?? '']
+    .some((text) => hasExplicitSameDayDate(text, localDate, allowYearless))
+}
+
+const SAME_DAY_CLAIM_NEGATION_BEFORE = /(?:没有|没|暂未|暂无|暂时没(?:有)?|还未|尚未|未(?:能)?(?:查到|找到|看到|搜到|发现|确认)|无法确认)[^，,。！？；\n]{0,12}(?:今天|今日|本日|当天|\btoday\b)/giu
+const SAME_DAY_CLAIM_NEGATION_AFTER = /(?:今天|今日|本日|当天|\btoday\b)[^，,。！？；\n]{0,10}(?:没有|没(?:有)?(?:查到|找到|看到|搜到|发现|新|什么)|暂未|暂无|暂时没|还没|尚未|无法确认)/giu
+const SAME_DAY_POSITIVE_CUE = /今天|今日|本日|当天|刚刚|\btoday\b/iu
+const NON_TODAY_QUALIFIER = /最近|近期|近日|近几天|这几天|昨天|昨日|前天|前几天|本周|上周|上个月|上月|此前|早些时候|之前|日前|没有查到足够近期信息|无法可靠确认最新情况|earlier|recently|yesterday|last\s+(?:week|month)/iu
+const EXPLICIT_ANY_DATE = /(?<!\d)\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}(?:[日号])?(?!\d)|(?<!\d)\d{1,2}\s*月\s*\d{1,2}\s*[日号](?!\d)/u
+
+/**
+ * Determine whether an answer to a same-day news question makes an explicit or
+ * implicit same-day claim that must be verified against cited event dates.
+ * Honest non-today / recent-window answers without a same-day claim do not need
+ * same-day event verification.
+ */
+export function answerNeedsSameDayReview(answer: string, localDate: string): boolean {
+  const plain = answer.replace(/\[S\d+\]/gu, '').trim()
+  if (plain.length === 0) return false
+  const clauses = plain.split(/[。！？!?\n；;]+/u).map((clause) => clause.trim()).filter(Boolean)
+  let hadNegatedToday = false
+  for (const clause of clauses) {
+    const withoutNegation = clause
+      .replace(SAME_DAY_CLAIM_NEGATION_BEFORE, () => {
+        hadNegatedToday = true
+        return ''
+      })
+      .replace(SAME_DAY_CLAIM_NEGATION_AFTER, () => {
+        hadNegatedToday = true
+        return ''
+      })
+    if (SAME_DAY_POSITIVE_CUE.test(withoutNegation) || hasExplicitSameDayDate(withoutNegation, localDate, true)) {
+      return true
+    }
+  }
+  if (hadNegatedToday || NON_TODAY_QUALIFIER.test(plain) || EXPLICIT_ANY_DATE.test(plain)) {
+    return false
+  }
+  return true
+}
+
 function windowDaySpan(window: WebSearchWindow): number {
   return window === 'DAY_1' ? 0 : window === 'DAY_3' ? 2 : Number.POSITIVE_INFINITY
 }
@@ -458,8 +592,19 @@ export function rankWebSearchResults(
   input: readonly WebSearchResult[],
   options: WebSearchQualityOptions,
 ): RankedWebSearchResults {
-  const deduped = deduplicateQualityResults(input)
   const runtimeTimeZone = options.runtimeTimeZone ?? 'UTC'
+  const preferAnchoredDuplicate = options.mode === 'NEWS_RECENT' && options.runtimeLocalDate !== undefined
+    ? (existing: WebSearchResult, candidate: WebSearchResult): boolean => {
+      const localDate = options.runtimeLocalDate!
+      const existingAnchored = hasSameDayNewsDateAnchor(existing, localDate, runtimeTimeZone)
+      const candidateAnchored = hasSameDayNewsDateAnchor(candidate, localDate, runtimeTimeZone)
+      if (!existingAnchored && candidateAnchored) return true
+      if (existingAnchored && !candidateAnchored) return false
+      return parsedPublishedAt(existing.publishedAt, runtimeTimeZone) === null &&
+        parsedPublishedAt(candidate.publishedAt, runtimeTimeZone) !== null
+    }
+    : undefined
+  const deduped = deduplicateQualityResults(input, preferAnchoredDuplicate)
   const window = options.window ?? (options.mode === 'NEWS_RECENT' ? 'DAY_3' : 'GENERAL')
   const decorated = deduped.map((item, providerIndex) => {
     const published = parsedPublishedAt(item.publishedAt, runtimeTimeZone)

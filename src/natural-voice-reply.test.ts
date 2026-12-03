@@ -14,6 +14,7 @@ for (let index = 0; index < pcm.length / 2; index++) {
 }
 const intro = '你好，我是椰椰，平时在群里陪大家聊天，也能帮忙查资料。'
 const news = '云帆实验室今天公开了潮汐模型的评测报告。'
+const noRecentNews = '当前没有查到足够近期信息，无法可靠确认最新情况。'
 const explicit = new Set([
   '用语音回答我。', '用语音介绍一下你自己', '语音告诉我今天有什么新闻。',
   '能不能用语音说说这件事。', '这次用语音回复。',
@@ -26,6 +27,7 @@ const spoken: string[] = []
 let draft: string | undefined
 let shortening: 'SELECT' | 'INVALID' = 'SELECT'
 let ttsError = false
+let newsFixture: 'TODAY' | 'NO_DATES_AFTER_RETRY' | 'TODAY_AFTER_RETRY' | 'TODAY_ARTICLE_OLD_EVENT' = 'TODAY'
 const realFetch = globalThis.fetch
 const chat = new ChatService('https://chat-fixture.invalid', 'fixture', 'mock-model')
 globalThis.fetch = async (url, init) => {
@@ -44,13 +46,25 @@ globalThis.fetch = async (url, init) => {
     events.push('PLANNER')
     const currentQuestion = user.split('[Canonical Current Question]').at(-1) ?? ''
     const isNews = /新闻|天气/u.test(currentQuestion)
+    const window = /最近/u.test(currentQuestion) ? 'DAY_3' : 'DAY_1'
     answer = isNews
-      ? 'ACTION=SEARCH\nREASON=FRESH_INFORMATION\nQUERY=今日公开资讯\nALT_QUERY=\nSEARCH_MODE=NEWS_RECENT\nRECENCY_WINDOW=DAY_1'
+      ? `ACTION=SEARCH\nREASON=FRESH_INFORMATION\nQUERY=今日公开资讯\nALT_QUERY=\nSEARCH_MODE=NEWS_RECENT\nRECENCY_WINDOW=${window}`
       : 'ACTION=DIRECT\nREASON=DIRECT_SUFFICIENT\nQUERY=\nALT_QUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'
   } else if (system.startsWith('你是 Retrieval Quality Gate')) {
-    events.push('SEARCH_QUALITY')
     assert.match(user, /潮汐模型的评测报告/u)
-    answer = 'DECISION=ANSWERABLE\nREASON=EVIDENCE_SUFFICIENT\nMISSING_EVIDENCE=\nRETRY_QUERY=\nRETRY_ALT_QUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'
+    if (user.includes('[Same-day News Review]')) {
+      events.push('SAME_DAY_REVIEW')
+      assert.match(system, /PublishedAt 是文章发布时间/u)
+      assert.match(user, /\[S1\] hostname=example\.com/u)
+      const eventIsOld = newsFixture === 'TODAY_ARTICLE_OLD_EVENT'
+      if (eventIsOld) assert.match(user, /上月公开/u)
+      answer = `DECISION=${eventIsOld ? 'STOP' : 'ANSWERABLE'}\nREASON=${eventIsOld ? 'EVENT_DATE_UNCONFIRMED' : 'EVENT_DATE_CONFIRMED'}\nMISSING_EVIDENCE=\nRETRY_QUERY=\nRETRY_ALT_QUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE`
+    } else {
+      events.push('SEARCH_QUALITY')
+      answer = newsFixture.endsWith('AFTER_RETRY')
+        ? 'DECISION=RETRY\nREASON=NO_CONFIRMED_TODAY_NEWS\nMISSING_EVIDENCE=当天事件日期\nRETRY_QUERY=潮汐评测原始公告日期\nRETRY_ALT_QUERY=\nSEARCH_MODE=NEWS_RECENT\nRECENCY_WINDOW=DAY_1'
+        : 'DECISION=ANSWERABLE\nREASON=EVIDENCE_SUFFICIENT\nMISSING_EVIDENCE=\nRETRY_QUERY=\nRETRY_ALT_QUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'
+    }
   } else {
     events.push(user.includes('[本轮输出方式]') ? 'FINAL_VOICE' : 'FINAL_TEXT')
     assert.match(system, /椰椰/u)
@@ -67,12 +81,16 @@ const agent = new ProductionChatAgent(chat, {
   webSearchPlanner: new WebSearchPlanner(chat.completeStructured.bind(chat)),
   webSearchProvider: {
     search: async (request) => {
-      events.push('SEARCH')
-      assert.equal(request.query, '今日公开资讯')
+      assert(['今日公开资讯', '潮汐评测原始公告日期'].includes(request.query))
       assert.equal(request.mode, 'NEWS_RECENT')
+      const retry = request.query === '潮汐评测原始公告日期'
+      events.push(retry ? 'RETRY_SEARCH' : 'SEARCH')
+      const snippet = newsFixture === 'TODAY_ARTICLE_OLD_EVENT' ? news.replace('今天公开', '上月公开')
+        : retry && newsFixture === 'TODAY_AFTER_RETRY' ? news.replace('今天', '于2026年12月4日')
+        : newsFixture === 'TODAY' ? news : news.replace('今天', '')
       return { results: [{
-        sourceId: 'S1', title: '云帆实验室评测报告', url: 'https://example.com/news',
-        snippet: news, publishedAt: '2026-12-04T04:00:00Z',
+        sourceId: 'S1', title: '云帆实验室评测报告', url: retry ? 'https://example.com/retry' : 'https://example.com/news',
+        snippet, publishedAt: newsFixture.endsWith('AFTER_RETRY') ? undefined : '2026-12-04T04:00:00Z',
       }] }
     },
   },
@@ -128,15 +146,35 @@ try {
   assert.equal(agent.observeOutboundDelivery({ ...ack, status: 'DISPATCHED' }).accepted, false)
 
   expectVoice(await turn('用语音告诉我今天有什么 AI 新闻'), news)
-  assert.deepEqual(events, ['INTENT', 'PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'FINAL_VOICE', 'TTS'])
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'FINAL_VOICE', 'SAME_DAY_REVIEW', 'TTS'])
   const textNews = await turn('今天有什么 AI 新闻')
   assert(textNews?.text.includes(news) && !textNews.voiceSilk)
-  assert.deepEqual(events, ['PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'FINAL_TEXT'])
+  assert.deepEqual(events, ['PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'FINAL_TEXT', 'SAME_DAY_REVIEW'])
   for (const question of explicit) {
     if (/测试|自我|你自己|AI 新闻/u.test(question)) continue
     const expected = /新闻|天气/u.test(question) ? news : intro
     expectVoice(await turn(question), expected)
   }
+
+  newsFixture = 'NO_DATES_AFTER_RETRY'
+  expectVoice(await turn('用语音告诉我今天有什么 AI 新闻'), noRecentNews)
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'RETRY_SEARCH', 'FINAL_VOICE', 'TTS'])
+  const stale = await turn('今天有什么 AI 新闻')
+  assert(stale?.text.startsWith(noRecentNews) && !stale.voiceSilk)
+  assert.deepEqual(events, ['PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'RETRY_SEARCH', 'FINAL_TEXT'])
+  const ordinaryNews = await turn('最近有什么 AI 新闻')
+  assert(ordinaryNews?.text.includes('潮汐模型') && !ordinaryNews.voiceSilk)
+  assert(events.includes('FINAL_TEXT') && !events.includes('SAME_DAY_REVIEW'))
+
+  newsFixture = 'TODAY_AFTER_RETRY'
+  expectVoice(await turn('用语音告诉我今天有什么 AI 新闻'), news)
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'RETRY_SEARCH', 'FINAL_VOICE', 'SAME_DAY_REVIEW', 'TTS'])
+
+  newsFixture = 'TODAY_ARTICLE_OLD_EVENT'
+  const oldEvent = await turn('今天有什么 AI 新闻')
+  assert(oldEvent?.text.startsWith(noRecentNews) && !oldEvent.text.includes('今天公开'))
+  assert.deepEqual(events, ['PLANNER', 'SEARCH', 'SEARCH_QUALITY', 'FINAL_TEXT', 'SAME_DAY_REVIEW'])
+  newsFixture = 'TODAY'
 
   for (const question of ['你会发语音吗？', '微信语音有什么功能？', '为什么刚才没有收到语音？',
     '帮我解释一下语音识别技术。', '椰椰今天怎么样？']) {

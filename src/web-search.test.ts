@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { readFileSync } from 'node:fs'
-import { appendGroundedSources, enrichWebSearchResultsWithPageEvidence, extractWebPageText, fetchWebPage, inspectGroundedSources, rankWebSearchResults, SearXNGWebSearchProvider, TavilyWebSearchProvider, WebSearchError, buildWebSearchContext, normalizeWebSearchResults, type GroundedSourceUsage, type WebPageDnsLookup, type WebPageFetchImplementation, type WebSearchProvider, type WebSearchRequest, type WebSearchResult } from './web-search.js'
+import { answerNeedsSameDayReview, appendGroundedSources, enrichWebSearchResultsWithPageEvidence, extractWebPageText, fetchWebPage, hasSameDayNewsDateAnchor, inspectGroundedSources, rankWebSearchResults, SearXNGWebSearchProvider, TavilyWebSearchProvider, WebSearchError, buildWebSearchContext, normalizeWebSearchResults, type GroundedSourceUsage, type WebPageDnsLookup, type WebPageFetchImplementation, type WebSearchProvider, type WebSearchRequest, type WebSearchResult } from './web-search.js'
 import { formatWebSearchDecisionProtocol, WebSearchPlanner, parseWebSearchDecisionProtocol, type WebSearchPlanInput, type WebSearchPlannerLike } from './web-search-planner.js'
 import { buildSystemPrompt, ChatService, type ChatRequestContext } from './chat.js'
 import type { GroupMessage } from './context.js'
@@ -2806,6 +2806,159 @@ async function main(): Promise<void> {
       'receiver no longer starts a search stage through the search module')
     check(!executor.includes("from './production-agent-receiver.js'"),
       'search module must not depend on the receiver')
+  })
+
+  await test('same-day news date anchor accepts timezone-matched publish dates and explicit event dates without publishedAt', () => {
+    const base = { sourceId: 'S1', title: 'AI Release', url: 'https://example.com/release', snippet: 'No date here' }
+    check(hasSameDayNewsDateAnchor({ ...base, publishedAt: '2026-12-03T18:00:00Z' }, '2026-12-04', 'Asia/Shanghai'),
+      'UTC timestamp converting to localDate in Asia/Shanghai was rejected')
+    check(hasSameDayNewsDateAnchor({ ...base, publishedAt: '2026-12-04' }, '2026-12-04', 'Asia/Shanghai'),
+      'date-only publishedAt matching localDate was rejected')
+    check(hasSameDayNewsDateAnchor({ ...base, snippet: '云帆实验室于2026年12月4日公开了评测报告。' }, '2026-12-04', 'Asia/Shanghai'),
+      'explicit CJK event date without publishedAt was rejected')
+    check(hasSameDayNewsDateAnchor({ ...base, snippet: '12月4日消息，云帆实验室公开评测报告。' }, '2026-12-04', 'Asia/Shanghai'),
+      'yearless CJK month-day without conflicting year was rejected')
+    check(hasSameDayNewsDateAnchor({ ...base, snippet: 'On Dec 4, 2026, Yunfan Lab released the benchmark.' }, '2026-12-04', 'Asia/Shanghai'),
+      'explicit English MDY date without publishedAt was rejected')
+    check(hasSameDayNewsDateAnchor({ ...base, pageText: 'Published 4 December 2026 in Beijing.' }, '2026-12-04', 'Asia/Shanghai'),
+      'explicit English DMY date in pageText without publishedAt was rejected')
+    check(!hasSameDayNewsDateAnchor({ ...base, snippet: '2025年12月4日发布旧版评测报告。' }, '2026-12-04', 'Asia/Shanghai'),
+      'previous-year CJK date was falsely treated as a same-day anchor')
+    check(!hasSameDayNewsDateAnchor({ ...base, snippet: 'Released on Dec 4, 2025.' }, '2026-12-04', 'Asia/Shanghai'),
+      'previous-year English date was falsely treated as a same-day anchor')
+    check(!hasSameDayNewsDateAnchor({ ...base, publishedAt: '2026-12-01', snippet: '预告将于12月4日召开。' }, '2026-12-04', 'Asia/Shanghai'),
+      'older article with yearless month-day was falsely treated as a same-day anchor')
+    check(!hasSameDayNewsDateAnchor(base, '2026-12-04', 'Asia/Shanghai'),
+      'undated result with no date text was falsely treated as a same-day anchor')
+  })
+
+  await test('same-day news claim classifier requires review for same-day or unqualified claims and spares honest recent replies', () => {
+    check(answerNeedsSameDayReview('云帆实验室今天公开了潮汐模型的评测报告。[S1]', '2026-12-04'),
+      'explicit today claim was not flagged for review')
+    check(answerNeedsSameDayReview('云帆实验室于2026年12月4日公开了评测报告。[S1]', '2026-12-04'),
+      'explicit today date claim was not flagged for review')
+    check(answerNeedsSameDayReview('云帆实验室公开了潮汐模型的评测报告。[S1]', '2026-12-04'),
+      'unqualified bare news claim was not flagged for review')
+    check(answerNeedsSameDayReview('今天没查到其他动态，但云帆实验室今天发布了新模型。[S1]', '2026-12-04'),
+      'mixed negated and positive today claim was not flagged for review')
+    check(!answerNeedsSameDayReview('最近主要是模型能力和安全合作两条线在推进。[S1]', '2026-12-04'),
+      'honest recent-scope reply was wrongly forced into same-day review')
+    check(!answerNeedsSameDayReview('第二个窗口查到了一条近期消息[S1]', '2026-12-04'),
+      'DAY_3 fallback recent reply was wrongly forced into same-day review')
+    check(!answerNeedsSameDayReview('目前没有查到今天的新闻，不过昨天（12月3日）发布了更新。[S1]', '2026-12-04'),
+      'negated today with yesterday disclosure was wrongly forced into same-day review')
+  })
+
+  await test('same-day news rejects valid sourceId with no date anchor, distinguishes article publish date vs event date, and accepts explicit event date without publishedAt', async () => {
+    const askToday = () => request({
+      text: '@椰椰 今天有什么 AI 新闻',
+      rawText: '@椰椰 今天有什么 AI 新闻',
+      userContentSpan: { trust: 'VALID', span: { start: 0, length: '@椰椰 今天有什么 AI 新闻'.length } },
+    })
+    const planner = plannerFrom('ACTION=SEARCH\nREASON=FRESH_INFORMATION\nQUERY=AI news today\nSEARCH_MODE=NEWS_RECENT\nRECENCY_WINDOW=DAY_1')
+    const clock = { now: () => new Date('2026-12-04T06:00:00.000Z') }
+
+    // 1. Valid [S1] alone with no date anchor cannot pass a "今天发布" assertion.
+    let reviewCalls = 0
+    const noDateFinal = fakeFinalChat('云帆实验室今天发布了潮汐模型。[S1]')
+    try {
+      const agent = new ProductionChatAgent(noDateFinal.chat, {
+        webSearchPlanner: planner,
+        webSearchProvider: fakeProvider([{ sourceId: 'S1', title: '云帆实验室动态', url: 'https://example.com/a', snippet: '云帆实验室发布了潮汐模型。' }]).provider,
+        retrievalQualityGate: {
+          decide: async (input) => {
+            if (input.sameDayReview) reviewCalls += 1
+            return { result: 'PASS', decision: { decision: 'ANSWERABLE', reason: 'EVIDENCE_SUFFICIENT', missingEvidence: '', retryQuery: null, retryAlternateQuery: null, mode: 'GENERAL', window: 'GENERAL' } }
+          },
+        },
+        runtimeClock: clock,
+        runtimeTimeZone: 'Asia/Shanghai',
+      })
+      const reply = await agent.complete(askToday())
+      check(reply.startsWith('当前没有查到足够近期信息，无法可靠确认最新情况。'), `unanchored today claim was allowed: ${reply}`)
+      check(reviewCalls === 0, 'unanchored cited source should fail before invoking LLM same-day review')
+    } finally {
+      noDateFinal.restore()
+    }
+
+    // 2. Article published today about an older event is rejected when reviewer sees event date mismatch.
+    let sawSameDayReview = false
+    const oldEventFinal = fakeFinalChat('云帆实验室今天发布了潮汐模型。[S1]')
+    try {
+      const agent = new ProductionChatAgent(oldEventFinal.chat, {
+        webSearchPlanner: planner,
+        webSearchProvider: fakeProvider([{
+          sourceId: 'S1', title: '回顾潮汐模型', url: 'https://example.com/b',
+          snippet: '云帆实验室上个月发布了潮汐模型，今天我们做一次复盘。', publishedAt: '2026-12-04T03:00:00Z',
+        }]).provider,
+        retrievalQualityGate: {
+          decide: async (input) => {
+            if (input.sameDayReview) {
+              sawSameDayReview = true
+              check(input.results[0]?.publishedLocalDate === '2026-12-04', 'same-day review did not pass resolved publishedLocalDate')
+              return { result: 'PASS', decision: { decision: 'STOP', reason: 'ARTICLE_TODAY_EVENT_OLD', missingEvidence: '', retryQuery: null, retryAlternateQuery: null, mode: 'GENERAL', window: 'GENERAL' } }
+            }
+            return { result: 'PASS', decision: { decision: 'ANSWERABLE', reason: 'EVIDENCE_SUFFICIENT', missingEvidence: '', retryQuery: null, retryAlternateQuery: null, mode: 'GENERAL', window: 'GENERAL' } }
+          },
+        },
+        runtimeClock: clock,
+        runtimeTimeZone: 'Asia/Shanghai',
+      })
+      const reply = await agent.complete(askToday())
+      check(sawSameDayReview, 'same-day review did not run for article published today')
+      check(reply.startsWith('当前没有查到足够近期信息，无法可靠确认最新情况。'), `old event in today article was allowed: ${reply}`)
+    } finally {
+      oldEventFinal.restore()
+    }
+
+    // 3. Missing publishedAt does NOT reject explicit English event date in snippet when reviewer confirms it.
+    let sawMissingPublishedAtReview = false
+    const englishEventFinal = fakeFinalChat('云帆实验室今天发布了潮汐模型。[S1]')
+    try {
+      const agent = new ProductionChatAgent(englishEventFinal.chat, {
+        webSearchPlanner: planner,
+        webSearchProvider: fakeProvider([{
+          sourceId: 'S1', title: 'Yunfan Release', url: 'https://example.com/c',
+          snippet: 'On Dec 4, 2026, Yunfan Lab officially released the Tide model.',
+        }]).provider,
+        retrievalQualityGate: {
+          decide: async (input) => {
+            if (input.sameDayReview) {
+              sawMissingPublishedAtReview = true
+              check(input.results[0]?.publishedAt === undefined, 'expected missing publishedAt in evidence')
+              return { result: 'PASS', decision: { decision: 'ANSWERABLE', reason: 'EVENT_DATE_CONFIRMED', missingEvidence: '', retryQuery: null, retryAlternateQuery: null, mode: 'GENERAL', window: 'GENERAL' } }
+            }
+            return { result: 'PASS', decision: { decision: 'ANSWERABLE', reason: 'EVIDENCE_SUFFICIENT', missingEvidence: '', retryQuery: null, retryAlternateQuery: null, mode: 'GENERAL', window: 'GENERAL' } }
+          },
+        },
+        runtimeClock: clock,
+        runtimeTimeZone: 'Asia/Shanghai',
+      })
+      const reply = await agent.complete(askToday())
+      check(sawMissingPublishedAtReview, 'same-day review did not run for explicit English date without publishedAt')
+      check(reply.includes('云帆实验室今天发布了潮汐模型。'), `explicit event date without publishedAt was wrongly rejected: ${reply}`)
+    } finally {
+      englishEventFinal.restore()
+    }
+
+    // 4. Uncited today source [S1] cannot vouch for a cited stale source [S2].
+    const uncitedTodayFinal = fakeFinalChat('旧项目今天发布了。[S2]')
+    try {
+      const agent = new ProductionChatAgent(uncitedTodayFinal.chat, {
+        webSearchPlanner: planner,
+        webSearchProvider: fakeProvider([
+          { sourceId: 'S1', title: '今天新闻', url: 'https://example.com/today', snippet: '2026年12月4日发布', publishedAt: '2026-12-04T02:00:00Z' },
+          { sourceId: 'S2', title: '旧项目动态', url: 'https://example.com/old', snippet: '旧项目发布', publishedAt: '2026-11-20T02:00:00Z' },
+        ]).provider,
+        retrievalQualityGate: answerableRetrievalQualityGate(),
+        runtimeClock: clock,
+        runtimeTimeZone: 'Asia/Shanghai',
+      })
+      const reply = await agent.complete(askToday())
+      check(reply.startsWith('当前没有查到足够近期信息，无法可靠确认最新情况。'), `uncited today source vouched for cited stale source: ${reply}`)
+    } finally {
+      uncitedTodayFinal.restore()
+    }
   })
 
   console.log(`[WEB_SEARCH_TEST_SUMMARY] cases=${cases} failures=${failures}`)

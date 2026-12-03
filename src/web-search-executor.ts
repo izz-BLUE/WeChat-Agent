@@ -12,10 +12,13 @@ import type { QuotedContext } from './message-contract.js'
 import type { RuntimeTimeFacts } from './runtime-time.js'
 import { isRequestDeadlineExceeded, RequestDeadline, withRequestDeadline } from './request-deadline.js'
 import {
+  answerNeedsSameDayReview,
   buildWebSearchContext,
   enrichWebSearchResultsWithPageEvidence,
+  hasSameDayNewsDateAnchor,
   normalizeWebSearchResults,
   rankWebSearchResults,
+  resolvePublishedLocalDate,
   WebSearchError,
   type WebPageDnsLookup,
   type WebPageFetchImplementation,
@@ -456,9 +459,12 @@ export class WebSearchExecutor {
       }
     }
 
-    const mode = decision.mode
+    const { mode, query } = decision
     const alternateQuery = decision.alternateQuery?.trim() || null
     const recencyWindow: WebSearchRecencyWindow = decision.recencyWindow
+    const sameDayNews = mode === 'NEWS_RECENT' && recencyWindow === 'DAY_1' &&
+      /今天|今日|本日|当天|\btoday\b/iu.test(question) &&
+      /新闻|消息|动态|快讯|资讯|报道|热点|大事件?|发布|进展|\b(?:news|headlines)\b/iu.test(question)
     const primaryWindow: WebSearchWindow = recencyWindow === 'DAY_1'
       ? 'DAY_1'
       : recencyWindow === 'DAY_3'
@@ -611,6 +617,7 @@ export class WebSearchExecutor {
       primary.window,
       enrichedRoundOne,
       ranked.report.datedResultCount,
+      runtimeTime,
       deadline,
       msgIdToken,
       input.forbiddenValues,
@@ -673,9 +680,64 @@ export class WebSearchExecutor {
         maxContextChars: this.webSearchMaxContextChars,
         mode: finalMode,
         window: finalWindow,
+        ...(sameDayNews ? {
+          reviewSameDayAnswer: (answer: string, cited: readonly WebSearchResult[]) => this.reviewSameDayAnswer(
+            { question, primaryQuery: query, alternateQuery, runtimeTime, deadline, msgIdToken,
+              forbiddenValues: input.forbiddenValues }, answer, cited,
+          ),
+        } : {}),
       },
       plannerAction: 'SEARCH',
     }
+  }
+
+  private async reviewSameDayAnswer(
+    request: {
+      question: string; primaryQuery: string; alternateQuery: string | null; runtimeTime: RuntimeTimeFacts
+      deadline: RequestDeadline; msgIdToken: string; forbiddenValues: readonly string[]
+    },
+    answer: string,
+    cited: readonly WebSearchResult[],
+  ): Promise<boolean> {
+    const { question, primaryQuery, alternateQuery, runtimeTime, deadline, msgIdToken, forbiddenValues } = request
+    if (!answerNeedsSameDayReview(answer, runtimeTime.localDate)) {
+      this.diagnose('WEB_SEARCH_SAME_DAY_NEWS', { result: 'PASS', reason: 'NO_SAME_DAY_CLAIM', msgIdToken })
+      return true
+    }
+    const budget = Math.min(4_000, deadline.remainingMs() - 2_000)
+    const hasDateAnchor = cited.some((result) =>
+      hasSameDayNewsDateAnchor(result, runtimeTime.localDate, runtimeTime.timeZone))
+    let reason = !hasDateAnchor ? 'NO_CITED_DATE_ANCHOR' : 'INSUFFICIENT_DEADLINE_BUDGET'
+    if (hasDateAnchor && budget > 0) {
+      const gate = await this.retrievalQualityGate.decide({
+        question: this.redactRetrievalQualityValue(question, forbiddenValues),
+        round: 'FINAL_ANSWER',
+        mode: 'NEWS_RECENT',
+        primaryQuery: this.redactRetrievalQualityValue(primaryQuery, forbiddenValues),
+        alternateQuery: alternateQuery === null ? null : this.redactRetrievalQualityValue(alternateQuery, forbiddenValues),
+        results: cited.slice(0, 8).map((result) => ({
+          sourceId: result.sourceId,
+          title: result.title,
+          hostname: this.webSearchHostname(result.url),
+          snippet: result.snippet,
+          publishedAt: result.publishedAt,
+          publishedLocalDate: resolvePublishedLocalDate(result.publishedAt, runtimeTime.timeZone),
+          pageFetchStatus: result.pageFetchStatus,
+          pageEvidence: result.pageText,
+        })),
+        sameDayReview: {
+          localDate: runtimeTime.localDate,
+          timeZone: runtimeTime.timeZone,
+          answer: this.redactRetrievalQualityValue(answer, forbiddenValues),
+        },
+      }, forbiddenValues, new RequestDeadline(budget), msgIdToken)
+      reason = gate.result === 'PASS' && gate.decision.decision === 'ANSWERABLE'
+        ? 'CITED_EVENT_SUPPORTED'
+        : 'CITED_EVENT_UNCONFIRMED'
+    }
+    const approved = reason === 'CITED_EVENT_SUPPORTED'
+    this.diagnose('WEB_SEARCH_SAME_DAY_NEWS', { result: approved ? 'PASS' : 'FAIL', reason, msgIdToken })
+    return approved
   }
 
   private async evaluateRetrievalQuality(
@@ -686,6 +748,7 @@ export class WebSearchExecutor {
     window: WebSearchWindow,
     results: readonly WebSearchResult[],
     datedResultCount: number,
+    runtimeTime: RuntimeTimeFacts,
     deadline: RequestDeadline,
     msgIdToken: string,
     forbiddenValues: readonly string[],
@@ -729,6 +792,7 @@ export class WebSearchExecutor {
       mode,
       primaryQuery: this.redactRetrievalQualityValue(primaryQuery, forbiddenValues),
       alternateQuery: alternateQuery === null ? null : this.redactRetrievalQualityValue(alternateQuery, forbiddenValues),
+      ...(mode === 'NEWS_RECENT' ? { runtimeTime: { localDate: runtimeTime.localDate, timeZone: runtimeTime.timeZone } } : {}),
       results: results.slice(0, 8).map((result) => ({
         title: result.title,
         hostname: this.webSearchHostname(result.url),
