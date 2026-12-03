@@ -31,7 +31,7 @@ import {
   type GroupConversationalMode,
 } from './group-conversational-restraint.js'
 import type { MemberInteractionProfile } from './member-interaction-profile.js'
-import { GROUP_SOCIAL_OUTPUT_BUDGETS } from './chat-renderer.js'
+import { GROUP_REPLY_LENGTH_BUDGETS, GROUP_SOCIAL_OUTPUT_BUDGETS, boundGroupReply } from './chat-renderer.js'
 
 let cases = 0
 let failures = 0
@@ -165,6 +165,59 @@ await test('light-cue-does-not-override-a-task-marker', () => {
   expectMode('这个报错怎么看', 'TASK_NORMAL')
   expectMode('摸摸我的代码里这个函数', 'TASK_NORMAL')
   expectMode('了解一下 Redis 持久化', 'TASK_NORMAL')
+})
+
+// CONV-01 regression: a reaction prefix must not downgrade the turn. The cue is
+// allowed to decide only when nothing but filler surrounds it (P1 audit rule).
+await test('p1-reaction-prefix-does-not-downgrade-a-real-follow-up', () => {
+  expectMode('哈哈，那 Java 虚拟线程呢', 'TASK_NORMAL')
+  expectMode('厉害了，那你说说看', 'TASK_NORMAL')
+  expectMode('牛，那你说说看', 'TASK_NORMAL')
+  expectMode('不错，那这个报错怎么修', 'TASK_NORMAL')
+  expectMode('哈哈，JVM 三色标记呢', 'TASK_NORMAL')
+  expectMode('笑死，这也能行', 'TASK_NORMAL')
+  expectMode('哈哈，这个为什么会报错？', 'TASK_NORMAL')
+  expectMode('牛逼，具体怎么实现的？', 'TASK_NORMAL')
+  expectMode('那怎么办？', 'TASK_NORMAL')
+  expectMode('收到，明天见', 'TASK_NORMAL')
+})
+
+await test('p1-pure-social-reactions-stay-social-light', () => {
+  expectMode('哈哈', 'SOCIAL_LIGHT')
+  expectMode('哈哈哈哈', 'SOCIAL_LIGHT')
+  expectMode('笑死我了', 'SOCIAL_LIGHT')
+  expectMode('牛逼！', 'SOCIAL_LIGHT')
+  expectMode('太牛了', 'SOCIAL_LIGHT')
+  expectMode('绝了', 'SOCIAL_LIGHT')
+  expectMode('服了', 'SOCIAL_LIGHT')
+  expectMode('收到', 'SOCIAL_LIGHT')
+  expectMode('摸摸你', 'SOCIAL_LIGHT')
+  expectMode('你真可爱', 'SOCIAL_LIGHT')
+})
+
+await test('p1-social-depth-only-shrinks-pure-reactions', () => {
+  assert.equal(resolveEffectiveGroupResponseDepth('SOCIAL_LIGHT'), 'SHORT')
+  assert.equal(resolveEffectiveGroupResponseDepth('TASK_NORMAL'), 'NORMAL')
+  // The downgraded follow-up now reaches the NORMAL budget, so its body survives.
+  const answer = '虚拟线程由 JVM 调度而不是操作系统调度，Spring Boot 3.2 之后把 Tomcat 换成虚拟线程执行器就能用。' +
+    '注意不要继续配大连接池，还要留意 synchronized 造成的载体线程 pinning，压测时看 pinning 事件就够了。' +
+    'CPU 密集型任务不要用虚拟线程，ThreadLocal 每个线程一份拷贝，量大时内存会明显上涨，迁移前先评估内存曲线。' +
+    '如果业务里大量使用 ThreadLocal 缓存，建议先小流量灰度，对比 GC 和 RSS 之后再全量切换，避免一次性踩内存坑。'
+  const normal = boundGroupReply(answer, { responseDepth: 'NORMAL', groupReplyPressure: 'MEDIUM' })
+  const short = boundGroupReply(answer, { responseDepth: 'SHORT', groupReplyPressure: 'MEDIUM' })
+  // A reply that a SHORT tier would cut sits inside the NORMAL budget, which is
+  // exactly what the corrected classification restores.
+  assert.ok(answer.length > GROUP_REPLY_LENGTH_BUDGETS.SHORT.MEDIUM, `fixture must exceed SHORT budget: ${answer.length}`)
+  assert.ok(answer.length < GROUP_REPLY_LENGTH_BUDGETS.NORMAL.MEDIUM, `fixture must fit NORMAL budget: ${answer.length}`)
+  assert.equal(normal.bounded, false, 'TASK_NORMAL must not be truncated at MEDIUM pressure')
+  assert.equal(normal.afterChars, answer.length)
+  assert.equal(short.bounded, true, 'SHORT still bounds a runaway answer')
+  assert.ok(short.afterChars < answer.length)
+  // Existing length policy is unchanged by this fix.
+  assert.deepEqual(GROUP_REPLY_LENGTH_BUDGETS.SHORT, { HIGH: 120, MEDIUM: 160, LOW: 200 })
+  assert.deepEqual(GROUP_REPLY_LENGTH_BUDGETS.NORMAL, { HIGH: 240, MEDIUM: 360, LOW: 480 })
+  assert.deepEqual(GROUP_SOCIAL_OUTPUT_BUDGETS.NORMAL, { targetChars: 280, hardChars: 500 })
+  assert.deepEqual(GROUP_SOCIAL_OUTPUT_BUDGETS.DETAILED, { targetChars: 550, hardChars: 900 })
 })
 
 await test('c-wo-ne-stays-social-light-for-roleplay-answer', () => {

@@ -9,7 +9,7 @@ import { normalizeRawHookMessage, type RawHookMessage } from './message-contract
 import { runRawAgentPipeline, toAgentRequest } from './agent-adapter.js'
 import { RequestDeadline } from './request-deadline.js'
 import { ImageIntentPlanner, IMAGE_INTENT_SYSTEM_PROMPT, GROUP_IMAGE_INTENT_SYSTEM_PROMPT,
-  hasPotentialImageTaskCue, parseImageIntentDecision, parseImageIntentRequest,
+  parseImageIntentDecision, parseImageIntentRequest,
   type ImageIntentRequest } from './image-intent-planner.js'
 
 let cases = 0
@@ -209,21 +209,25 @@ try {
     } finally { socket.destroy(); await server.stop() }
   })
 
-  await test('ordinary group chat skips extra LLM classification when no image cues exist', async () => {
+  const CHAT_TEXTS: ReadonlySet<string> = new Set(['你好', '今天天气不错', '1+1等于几', '给我来个笑话', '谢谢椰椰', '你喜欢女仆装吗', '这条普通聊天属于另一个群。'])
+  const TALK_ABOUT_IMAGES: ReadonlySet<string> = new Set(['你会画画吗', '你画过女仆装吗', '你觉得这张图怎么样', '我想学习怎么写生图提示词', '你上次画得挺好看'])
+
+  await test('every creation-eligible turn reaches the semantic decision without a local cue veto', async () => {
     const emptySummary = { observationCount: 0, availableCount: 0, currentRequesterCount: 0, otherMemberCount: 0, uncertain: false }
     const candidates = [{ id: '123456abcdef', description: '穿女仆装的椰椰', requestedByCurrentUser: true }]
     let calls = 0
+    const seen: string[] = []
     const planner = new ImageIntentPlanner(async (system, user) => {
       calls++
       assert.equal(system, GROUP_IMAGE_INTENT_SYSTEM_PROMPT)
       const text = JSON.parse(user).currentRequest as string
+      seen.push(text)
       if (text === '帮我处理一下图') return '{"action":"CLARIFY_CREATION","selector":"UNSPECIFIED"}'
       if (text === '给你换一套黑色西装' || text === '再给椰椰加一副眼镜' || text === '给刚才那张图戴个草帽' ||
           text === '把刚才的背景改成雪夜' || text === '把上一张图片换成动漫风格' || text === '挺好的，不过让它手里再拿面五星红旗吧。') {
         return '{"action":"IMAGE_EDIT","selector":"UNSPECIFIED"}'
       }
-      if (text === '你会画画吗' || text === '你画过女仆装吗' || text === '你觉得这张图怎么样' ||
-          text === '我想学习怎么写生图提示词' || text === '你上次画得挺好看') {
+      if (CHAT_TEXTS.has(text) || TALK_ABOUT_IMAGES.has(text)) {
         return '{"action":"NONE","selector":"UNSPECIFIED"}'
       }
       return '{"action":"IMAGE_GENERATE","selector":"UNSPECIFIED"}'
@@ -232,30 +236,44 @@ try {
       ...request(text), allowGeneration: true, summary: emptySummary,
     }, [], signal, generated)
 
-    for (const chat of ['你好', '今天天气不错', '1+1等于几', '给我来个笑话', '谢谢椰椰', '你喜欢女仆装吗', '这条普通聊天属于另一个群。']) {
-      assert.equal(hasPotentialImageTaskCue(chat, false), false, chat)
-      assert.deepEqual(await send(chat, []), { action: 'NONE', selector: 'UNSPECIFIED' })
+    // Ordinary chat is decided by the structured decision, not by a local veto:
+    // it is admitted (the Runtime already labelled the turn creation-eligible)
+    // and answered NONE, with exactly one provider attempt per turn.
+    for (const chat of CHAT_TEXTS) {
+      assert.deepEqual(await send(chat, []), { action: 'NONE', selector: 'UNSPECIFIED' }, chat)
     }
-    assert.equal(calls, 0)
+    assert.equal(calls, CHAT_TEXTS.size)
     for (const chat of ['你好', '今天天气不错', '谢谢椰椰']) {
       assert.deepEqual(await send(chat, candidates), { action: 'NONE', selector: 'UNSPECIFIED' })
     }
-    assert.equal(calls, 0)
+
+    // Phrasings the removed cue list could not enumerate must now reach the model.
+    const previouslyDropped = ['帮我弄张你穿西装的样子', '来个椰椰穿汉服的']
+    for (const gen of previouslyDropped) {
+      assert.equal((await send(gen, [])).action, 'IMAGE_GENERATE', gen)
+    }
+    for (const gen of previouslyDropped) {
+      assert.ok(seen.includes(gen), `planner never saw: ${gen}`)
+    }
 
     for (const gen of ['画一下你穿女仆装的样子', '你能画一下你穿女仆装的样子吗😺', '我想看看椰椰穿西装的样子，画一张',
-      '我想看看你穿女仆装是什么样', '你能不能穿着女仆装给我画一张', '给我整张赛博朋克猫咪头像', '画一张椰椰在海边喝奶茶的图片']) {
+      '我想看看你穿女仆装是什么样', '你能不能穿着女仆装给我画一张', '给我整张赛博朋克猫咪头像', '画一张椰椰在海边喝奶茶的图片',
+      '生成一张海边照片', '给我搞个穿西装的椰椰']) {
       assert.equal((await send(gen, [])).action, 'IMAGE_GENERATE', gen)
     }
     for (const edit of ['给你换一套黑色西装', '给刚才那张图戴个草帽', '把刚才的背景改成雪夜', '再给椰椰加一副眼镜', '把上一张图片换成动漫风格']) {
       assert.equal((await send(edit, [])).action, 'IMAGE_EDIT', edit)
     }
     assert.equal((await send('挺好的，不过让它手里再拿面五星红旗吧。', candidates)).action, 'IMAGE_EDIT')
-    for (const talk of ['你会画画吗', '你画过女仆装吗', '你觉得这张图怎么样', '我想学习怎么写生图提示词', '你上次画得挺好看']) {
+    for (const talk of TALK_ABOUT_IMAGES) {
       assert.equal((await send(talk, candidates)).action, 'NONE', talk)
     }
     assert.equal((await send('帮我处理一下图', candidates)).action, 'CLARIFY_CREATION')
     assert.match(IMAGE_INTENT_SYSTEM_PROMPT, /画一下你穿女仆装的样子.*一律输出 NONE/u)
+    // No duplicate attempt: the count equals the number of planned turns.
+    assert.equal(calls, CHAT_TEXTS.size + 3 + previouslyDropped.length + 9 + 5 + 1 + TALK_ABOUT_IMAGES.size + 1)
   })
+
 } finally {
   config.imageSemanticAdmissionEnabled = old.enabled; config.imageAdmissionEnabled = old.admission
   config.openAiImageModel = old.model; config.imageIntentTimeoutMs = old.timeout; globalThis.fetch = old.fetch

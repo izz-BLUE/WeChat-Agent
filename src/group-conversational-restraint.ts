@@ -64,6 +64,27 @@ const EXACT_SOCIAL_LIGHT_TEXTS: ReadonlySet<string> = new Set([
   '？', '？？', '？？？', '?', '??', '???', '！', '!!', '!!!', '。', '...', '。。。', '～', '~',
 ])
 
+/**
+ * Pure-social filler. A SOCIAL_LIGHT cue may only decide the turn when the
+ * message carries nothing besides these characters after the cue tokens are
+ * removed. "哈哈，那 Java 虚拟线程呢" leaves `Java 虚拟线程` behind and is a task;
+ * "笑死我了" leaves nothing and is a reaction.
+ *
+ * This is deliberately a closed character whitelist, not a noun/word test: a
+ * follow-up like "那你说说看" has no clear noun but must still stay TASK_NORMAL.
+ */
+const SOCIAL_FILLER_CHARACTERS: ReadonlySet<string> = new Set(
+  [...'我你您的了呀啊呢吧哦噢喔嘛啦咯呗哟哇嗯诶欸呐嘿呵哈真太也都就还很是好个那这他她它们儿哪'],
+)
+
+/** Cue tokens are removed one occurrence at a time, longest token first. */
+const SOCIAL_LIGHT_CUE_TOKENS: readonly string[] = SOCIAL_LIGHT_CUE_PATTERN.source
+  .split('|')
+  .filter((token) => token.length > 0)
+  // The pattern is a plain alternation of literal words; `\+1` is its only escape.
+  .map((token) => token.replace(/\\\+/gu, '+'))
+  .sort((left, right) => right.length - left.length)
+
 /** "第N章" style cues anchor the continuation to a story thread by themselves. */
 const STORY_CONTINUATION_CUE_PATTERN =
   /第[一二三四五六七八九十百千两\d]+章|下一章|再来一章|下一话|下一节|下一回|番外|后续剧情/u
@@ -268,7 +289,25 @@ function isSocialLight(compact: string): boolean {
   if (codePointLength(compact) > SOCIAL_LIGHT_MAX_CODE_POINTS) {
     return false
   }
-  return SOCIAL_LIGHT_CUE_PATTERN.test(compact) || isEmojiOrPunctuationOnly(compact)
+  if (!SOCIAL_LIGHT_CUE_PATTERN.test(compact)) {
+    return isEmojiOrPunctuationOnly(compact)
+  }
+  // A cue only decides the turn when nothing but filler surrounds it. Any
+  // leftover content — a topic, a verb, a question particle chain — stays a task.
+  return residualSocialContent(compact).length === 0
+}
+
+/**
+ * Everything that is not a social cue, punctuation, an emoji or a filler
+ * character. Empty means the message is a pure reaction.
+ */
+function residualSocialContent(compact: string): string {
+  let rest = compact
+  for (const token of SOCIAL_LIGHT_CUE_TOKENS) {
+    if (rest.includes(token)) rest = rest.split(token).join('')
+  }
+  rest = rest.replace(/[\s\p{P}\p{S}\p{Extended_Pictographic}\p{Emoji_Component}]/gu, '')
+  return [...rest].filter((character) => !SOCIAL_FILLER_CHARACTERS.has(character)).join('')
 }
 
 function isEmojiOrPunctuationOnly(text: string): boolean {
