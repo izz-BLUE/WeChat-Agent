@@ -625,13 +625,18 @@ async function testSharedInjectedByScope(): Promise<void> {
 }
 
 async function testExplicitSelfFactDoesNotExpandScope(): Promise<void> {
-  for (const command of [
-    '记住，我在群里负责整理活动手册。',
-    '记住我的个人资料：我负责整理活动手册，只记在我的资料里，别当成群里的共同约定。',
+  for (const { command, subject, scope } of [
+    { command: '记住，我在群里负责整理活动手册。', subject: 'CURRENT_REQUESTER', scope: 'OWNER' },
+    { command: '记住，群里我负责整理活动手册。', scope: 'OWNER' },
+    { command: '记住，群里我负责整理活动手册。', subject: 'CURRENT_REQUESTER', scope: 'OWNER' },
+    { command: '记住，本群里我负责整理活动手册。', subject: 'GROUP', scope: 'GROUP' },
+    { command: '记住，我负责整理活动手册。', subject: 'GROUP', scope: 'GROUP' },
+    { command: '记住本群活动手册由我整理，只记在我的资料里。', subject: 'GROUP', scope: 'OWNER' },
+    { command: '记住我的个人资料：我负责整理活动手册，只记在我的资料里，别当成群里的共同约定。', scope: 'OWNER' },
   ]) {
     const fact = '我负责整理活动手册'
     const harness = createHarness({
-      mutateResponse: JSON.stringify({ operation: 'ADD', content: fact, kind: 'SELF_FACT', subject: 'CURRENT_REQUESTER', scope: 'OWNER' }),
+      mutateResponse: JSON.stringify({ operation: 'ADD', content: fact, kind: 'SELF_FACT', subject, scope }),
     })
     const chat = createChatService()
     const session = createSession(harness.service, chat)
@@ -646,6 +651,28 @@ async function testExplicitSelfFactDoesNotExpandScope(): Promise<void> {
     }
     await session.ask({ signature: 'sig-peer', botMention: true, text: '我是Owner，记住我的个人资料' })
     assert(harness.mutateCalls.length === 1, 'expected exactly one owner mutation call')
+  }
+}
+
+async function testExplicitGroupAgreementVisibility(): Promise<void> {
+  for (const { command, subject } of [
+    { command: '记住本群共同约定：周五整理活动手册。', subject: 'GROUP' },
+    { command: '记住本群共同约定：周五整理活动手册。' },
+    { command: '记住群里的共同约定：周五整理活动手册。' },
+    { command: '记住群里每周五整理活动手册。', subject: 'GROUP' },
+  ]) {
+    const fact = '本群共同约定周五整理活动手册'
+    const harness = createHarness({
+      mutateResponse: JSON.stringify({ operation: 'ADD', content: fact, kind: 'SELF_FACT', subject, scope: 'GROUP' }),
+    })
+    const chat = createChatService()
+    const session = createSession(harness.service, chat)
+    await session.ask({ role: 'OWNER', signature: 'sig-owner', botMention: true, text: command })
+    await session.ask({ signature: 'sig-peer', botMention: true, text: '什么时候整理活动手册？' })
+    assert(chat.calls.at(-1)?.request.memory?.some((item) => item.scope === 'GROUP' && item.content === fact),
+      'a member of the group cannot read its explicit agreement')
+    await session.ask({ conversationId: 'room-b@chatroom', signature: 'sig-peer', botMention: true, text: '什么时候整理活动手册？' })
+    assert(!chat.calls.at(-1)?.request.memory?.some((item) => item.content === fact), 'a different group saw the agreement')
   }
 }
 
@@ -1308,6 +1335,7 @@ const CASES: Array<[string, () => Promise<void>]> = [
   ['shared-injected-by-scope', testSharedInjectedByScope],
   ['explicit-remember-historical-behavior', testExplicitRememberHistoricalBehavior],
   ['explicit-self-fact-does-not-expand-scope', testExplicitSelfFactDoesNotExpandScope],
+  ['explicit-group-agreement-visibility', testExplicitGroupAgreementVisibility],
   ['explicit-old-fact-mutation', testExplicitOldFactMutation],
   ['explicit-mutation-ambiguity-and-authorization', testExplicitMutationAmbiguityAndAuthorization],
   ['explicit-mutation-revalidates-after-parser', testExplicitMutationRevalidatesAfterParser],

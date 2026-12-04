@@ -288,9 +288,11 @@ export function isExplicitMemoryCommand(text: string): boolean {
 export const GROUP_SCOPE_KEYWORDS = ['这个群', '本群', '群里', '以后这个群'] as const
 
 const EXPLICIT_GROUP_ADD = new RegExp(
-  `^${POLITE_PREFIX}?(?:记住|记一下|记下来|记着)[\\s，,:：]*(?:以后)?(?:本群|这个群|群里)`,
+  `^${POLITE_PREFIX}?(?:记住|记一下|记下来|记着)[\\s，,:：]*(?:以后)?(?:(本群|这个群)[里内中]?|(群里))[\\s，,:：]*`,
   'u',
 )
+const PERSONAL_GROUP_STATEMENT = /^(?:我(?!们)|咱(?!们))/u
+const EXPLICIT_GROUP_AGREEMENT = /^(?:的)?(?:共同约定|共同规则|群规|约定|规则|公告)/u
 const PERSONAL_ONLY_ADD = /(?:只|仅)(?:记|记录|保存|存)(?:在|到|入)?我的(?:个人)?(?:资料|档案|记忆)(?:里|中)?/u
 
 const REQUESTER_LOCAL_PREFERENCE_KINDS: readonly MemoryKind[] = [
@@ -1160,9 +1162,13 @@ export class MemoryService {
       // Scope is derived from trusted role and explicit wording. A requester
       // subject stays personal even when the fact describes this group.
       const personalScope = this.personalScope(request.requesterRole)
-      const groupScoped = EXPLICIT_GROUP_ADD.test(request.question.trim()) &&
-        !PERSONAL_ONLY_ADD.test(request.question) &&
-        mutation.subject !== 'CURRENT_REQUESTER'
+      const groupPrefix = EXPLICIT_GROUP_ADD.exec(question)
+      const groupStatement = groupPrefix === null ? '' : question.slice(groupPrefix[0].length)
+      const groupScoped = groupPrefix !== null && groupStatement.length > 0 &&
+        !PERSONAL_GROUP_STATEMENT.test(groupStatement) &&
+        !PERSONAL_ONLY_ADD.test(question) &&
+        mutation.subject !== 'CURRENT_REQUESTER' &&
+        (groupPrefix[1] !== undefined || mutation.subject === 'GROUP' || EXPLICIT_GROUP_AGREEMENT.test(groupStatement))
       const scopeType = groupScoped ? MEMORY_SCOPE_GROUP : personalScope
       const content = normalizeContentForWrite(mutation.content ?? '', scopeType, request.requesterId)
       const kind = classifyMemoryKind(content, mutation.kind)
