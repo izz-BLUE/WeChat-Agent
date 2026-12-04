@@ -1643,6 +1643,9 @@ export class ProductionChatAgent implements AgentExecutor {
           ? activeContext.otherMembers
           : undefined,
         groupConversationContext: mixedGroupContext,
+        groupVoiceOutput: request.conversationType === 'GROUP'
+          ? this.canReplyWithVoice(request) ? 'AUTHORIZED_THIS_TURN' : this.voiceTts ? 'CONFIGURED' : 'UNAVAILABLE'
+          : undefined,
         groupImageGenerationAvailable: request.conversationType === 'GROUP'
           ? await this.googleFlowImageGenerator?.isAvailable() ?? false : undefined,
         webSearch,

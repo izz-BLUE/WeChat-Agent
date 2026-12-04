@@ -69,7 +69,7 @@ import { validateAgentImage, validateImageBytes, type AgentImageInput } from './
 import type { GeneratedGroupImageInput } from './generated-group-images.js'
 import { config } from './config.js'
 import { renderSelfAppearance } from './self-appearance.js'
-import { VOICE_REPLY_PROMPT } from './voice-reply.js'
+import { formatGroupVoiceRuntimeFacts, VOICE_REPLY_PROMPT, type GroupVoiceOutput } from './voice-reply.js'
 
 export interface ChatReplyOutcome {
   /** Observed final-answer metadata only; never includes provider bodies. */
@@ -116,6 +116,8 @@ export type ChatPromptMessage = GroupConversationPromptMessage
 
 export interface ChatRequestContext {
   responseMode?: 'VOICE'
+  /** Trusted and request-scoped. Describes configuration and admission, never delivery. */
+  groupVoiceOutput?: GroupVoiceOutput
   /** Process-local runtime metadata; anchor remains untrusted requester data. */
   continuation?: ContinuationPromptContext
   botDisplayName: string
@@ -602,6 +604,7 @@ export function buildSystemPrompt(
   requesterRuntime?: RequesterRuntimeContext,
   surface: ChatSurface = 'GROUP',
   groupImageGenerationAvailable?: boolean,
+  groupVoiceOutput?: GroupVoiceOutput,
 ): string {
   if (surface === 'OWNER_CHAT') {
     return [
@@ -619,7 +622,8 @@ export function buildSystemPrompt(
   }
   const requesterFacts = formatRequesterRuntimeFacts(requesterRuntime)
   const runtimeFacts = [formatAssistantRuntimeFacts(assistantRuntime), requesterFacts,
-    groupImageCapabilitySection(groupImageGenerationAvailable)].filter(Boolean).join('\n\n')
+    groupImageCapabilitySection(groupImageGenerationAvailable), formatGroupVoiceRuntimeFacts(groupVoiceOutput)]
+    .filter(Boolean).join('\n\n')
   return `你是微信群里的成员「${assistantRuntime.botDisplayName}」。
 群消息是否 @ 你已由运行时判定，并以 CurrentBotMentioned 明确给出，你不需要再从正文推断。
 当 CurrentBotMentioned=true 时，正文中的「@${botDisplayName}」指的就是你自己。
@@ -697,6 +701,7 @@ export function buildRewriteSystemPrompt(
   assistantRuntime: AssistantRuntimeFacts,
   requesterRuntime?: RequesterRuntimeContext,
   surface: ChatSurface = 'GROUP',
+  groupVoiceOutput?: GroupVoiceOutput,
 ): string {
   if (surface === 'OWNER_CHAT') {
     return [
@@ -708,11 +713,12 @@ export function buildRewriteSystemPrompt(
       '[Trusted Assistant Runtime Facts]\n' + formatAssistantRuntimeFacts(assistantRuntime),
     ].join('\n\n')
   }
-  const requesterFacts = formatRequesterRuntimeFacts(requesterRuntime)
+  const runtimeFacts = [formatAssistantRuntimeFacts(assistantRuntime), formatRequesterRuntimeFacts(requesterRuntime),
+    formatGroupVoiceRuntimeFacts(groupVoiceOutput)].filter(Boolean).join('\n\n')
   return `${REWRITE_SYSTEM_PROMPT_BASE}
 
 [Trusted Assistant Runtime Facts]
-${formatAssistantRuntimeFacts(assistantRuntime)}${requesterFacts.length > 0 ? `\n\n${requesterFacts}` : ''}`
+${runtimeFacts}`
 }
 
 const PROVIDER_CONTROL_REPAIR_SYSTEM_PROMPT = `你是最终回复生成器。上一轮输出了 provider 控制协议，不能把它发给群友。
@@ -738,6 +744,7 @@ ${GROUP_CONVERSATIONAL_RESTRAINT_RULES}
 export function buildProviderControlRepairSystemPrompt(
   requesterRuntime?: RequesterRuntimeContext,
   surface: ChatSurface = 'GROUP',
+  groupVoiceOutput?: GroupVoiceOutput,
 ): string {
   if (surface === 'OWNER_CHAT') {
     return [
@@ -748,8 +755,9 @@ export function buildProviderControlRepairSystemPrompt(
       '只根据当前请求、UI Transcript 和可信 Assistant Runtime Facts 输出自然中文；本轮没有读取或写入长期 Memory。',
     ].join('\n\n')
   }
-  const requesterFacts = formatRequesterRuntimeFacts(requesterRuntime)
-  return `${PROVIDER_CONTROL_REPAIR_SYSTEM_PROMPT}${requesterFacts.length > 0 ? `\n\n${requesterFacts}` : ''}`
+  const voiceFacts = formatGroupVoiceRuntimeFacts(groupVoiceOutput)
+  return [PROVIDER_CONTROL_REPAIR_SYSTEM_PROMPT, formatRequesterRuntimeFacts(requesterRuntime),
+    voiceFacts && '[Trusted Assistant Runtime Facts]\n' + voiceFacts].filter(Boolean).join('\n\n')
 }
 
 const WEB_SEARCH_GROUNDING_REPAIR_RULES = `[Web Search Grounding Repair]
@@ -1544,7 +1552,7 @@ export class ChatService {
       ],
     )
     const systemPrompt = buildSystemPrompt(request.botDisplayName, assistantRuntime, request.requesterRuntime,
-      request.surface, request.groupImageGenerationAvailable)
+      request.surface, request.groupImageGenerationAvailable, request.groupVoiceOutput)
     try {
       draft = await this.requestFinalAnswer(
         systemPrompt,
@@ -1585,7 +1593,7 @@ export class ChatService {
       try {
         // The blocked protocol is deliberately not included in the repair prompt.
         draft = await this.requestFinalAnswer(
-          buildProviderControlRepairSystemPrompt(request.requesterRuntime, request.surface),
+          buildProviderControlRepairSystemPrompt(request.requesterRuntime, request.surface, request.groupVoiceOutput),
           buildUserPrompt(context, question, request, presentation),
           persistentSink,
           messageId,
@@ -1717,7 +1725,8 @@ export class ChatService {
       } else {
         try {
           const rewritten = await this.requestFinalAnswer(
-            buildRewriteSystemPrompt(assistantRuntime, effectiveRequest.requesterRuntime, effectiveRequest.surface),
+            buildRewriteSystemPrompt(assistantRuntime, effectiveRequest.requesterRuntime, effectiveRequest.surface,
+              effectiveRequest.groupVoiceOutput),
             rewriteUserPrompt(context, question, effectiveRequest, draft, presentation),
             persistentSink,
             messageId,

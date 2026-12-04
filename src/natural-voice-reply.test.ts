@@ -14,6 +14,10 @@ for (let index = 0; index < pcm.length / 2; index++) {
 }
 const intro = '你好，我是椰椰，平时在群里陪大家聊天，也能帮忙查资料。'
 const news = '云帆实验室今天公开了潮汐模型的评测报告。'
+const oldVoiceClaim = '我不会发语音，只能用文字回答。'
+const voiceCapabilityQuestion = '你现在会发语音了吗？'
+const voiceHistoryQuestion = '你以前不是说不会吗？'
+const voiceInputQuestion = '你能听懂我发的语音吗？'
 const noRecentNews = '当前没有查到足够近期信息，无法可靠确认最新情况。'
 const explicit = new Set([
   '用语音回答我。', '用语音介绍一下你自己', '语音告诉我今天有什么新闻。',
@@ -25,6 +29,7 @@ let messageId = 1000
 const events: string[] = []
 const spoken: string[] = []
 let draft: string | undefined
+let finalPrompt: { system: string; user: string } | undefined
 let shortening: 'SELECT' | 'INVALID' = 'SELECT'
 let ttsError = false
 let newsFixture: 'TODAY' | 'NO_DATES_AFTER_RETRY' | 'TODAY_AFTER_RETRY' | 'TODAY_ARTICLE_OLD_EVENT' = 'TODAY'
@@ -66,11 +71,22 @@ globalThis.fetch = async (url, init) => {
         : 'DECISION=ANSWERABLE\nREASON=EVIDENCE_SUFFICIENT\nMISSING_EVIDENCE=\nRETRY_QUERY=\nRETRY_ALT_QUERY=\nSEARCH_MODE=GENERAL\nRECENCY_WINDOW=NONE'
     }
   } else {
+    const currentTurn = user.split('[CURRENT_REQUEST]\n').at(-1)?.split('\n')[0] ?? ''
+    finalPrompt = { system, user }
     events.push(user.includes('[本轮输出方式]') ? 'FINAL_VOICE' : 'FINAL_TEXT')
     assert.match(system, /椰椰/u)
     if (user.includes('潮汐模型的评测报告')) {
       assert.match(user, /\[S1\]/u)
       answer = `**${news}** [S1] https://example.com/news`
+    } else if (currentTurn.includes(voiceInputQuestion)) {
+      answer = system.includes('VOICE_INPUT_ASR=UNSUPPORTED') ? '我还不能听懂收到的语音消息。' : intro
+    } else if (currentTurn.includes(voiceHistoryQuestion)) {
+      answer = system.includes('GROUP_VOICE_OUTPUT=AUTHORIZED_THIS_TURN') && user.includes(oldVoiceClaim)
+        ? '之前我是这么说过，现在可以用微信语音回复啦。' : intro
+    } else if (currentTurn.includes(voiceCapabilityQuestion)) {
+      answer = system.includes('GROUP_VOICE_OUTPUT=AUTHORIZED_THIS_TURN') ? '现在可以用微信语音回复啦。'
+        : system.includes('GROUP_VOICE_OUTPUT=CONFIGURED') ? '支持微信群语音回复，这一轮可以用文字回答。'
+          : '现在暂时不能发语音。'
     } else {
       answer = draft ?? intro
     }
@@ -106,7 +122,9 @@ const agent = new ProductionChatAgent(chat, {
   },
 })
 
-async function turn(question: string, options: Partial<RawHookMessage> = {}): Promise<OutboundCommand | null> {
+async function turn(
+  question: string, options: Partial<RawHookMessage> = {}, receiver = agent,
+): Promise<OutboundCommand | null> {
   const group = '123456@chatroom'
   const content = `@椰椰 ${question}`
   const inbound: RawHookMessage = {
@@ -118,7 +136,8 @@ async function turn(question: string, options: Partial<RawHookMessage> = {}): Pr
     groupVoiceAuthorized: true, ...options,
   }
   events.length = 0
-  const result = await runRawAgentPipeline(inbound, agent)
+  finalPrompt = undefined
+  const result = await runRawAgentPipeline(inbound, receiver)
   return result.status === 'AGENT_RESULT' ? result.outboundCommand : null
 }
 
@@ -182,6 +201,48 @@ try {
     assert(answer?.text && !answer.voiceSilk)
     assert(events.includes('FINAL_TEXT') && !events.includes('TTS'))
   }
+  const enabled = await turn(voiceCapabilityQuestion)
+  assert(enabled?.text.includes('现在可以用微信语音回复') && !enabled.voiceSilk)
+  assert.deepEqual(events, ['INTENT', 'PLANNER', 'FINAL_TEXT'])
+  assert.match(finalPrompt?.system ?? '', /\[Trusted Assistant Runtime Facts\][\s\S]*GROUP_VOICE_OUTPUT=AUTHORIZED_THIS_TURN/u)
+  assert.match(finalPrompt?.system ?? '', /\/语音 朗读指定文字.*本轮用语音回答.*先搜索和整理答案再朗读/u)
+  assert.match(finalPrompt?.system ?? '', /默认用文字.*只对当前请求有效/u)
+  assert.match(finalPrompt?.system ?? '', /不能据此声称微信原生发送实时就绪、已发送或对方已收到/u)
+  assert.doesNotMatch(finalPrompt?.user ?? '', /\[本轮输出方式\]/u)
+
+  const input = await turn(voiceInputQuestion)
+  assert(input?.text.includes('不能听懂收到的语音消息') && !input.voiceSilk)
+  assert.match(finalPrompt?.system ?? '', /VOICE_INPUT_ASR=UNSUPPORTED/u)
+  assert(!events.includes('TTS'))
+
+  draft = oldVoiceClaim
+  const historical = await turn('说说你以前的回复方式。')
+  assert(historical && historical.text.includes(oldVoiceClaim))
+  assert.equal(agent.observeOutboundDelivery({ ...historical, status: 'SENT', errorCode: '' }).accepted, true)
+  draft = undefined
+  const followup = await turn(voiceHistoryQuestion)
+  assert(followup?.text.includes('之前我是这么说过，现在可以用微信语音回复') && !followup.voiceSilk)
+  assert.match(finalPrompt?.user ?? '', /我不会发语音，只能用文字回答。/u)
+  assert.match(finalPrompt?.system ?? '', /旧自述可以用于续聊，但不能覆盖当前能力事实/u)
+  assert(!events.includes('TTS'))
+
+  const otherMember = await turn(voiceCapabilityQuestion, {
+    wxid: 'other-member', senderId: 'other-member', signature: 'other-member', requesterId: 'other-member',
+    groupVoiceAuthorized: false,
+  })
+  assert(otherMember?.text.includes('这一轮可以用文字回答') && !otherMember.voiceSilk)
+  assert.match(finalPrompt?.system ?? '', /GROUP_VOICE_OUTPUT=CONFIGURED/u)
+  assert.deepEqual(events, ['PLANNER', 'FINAL_TEXT'])
+  const otherGroup = await turn(voiceCapabilityQuestion, { from: '654321@chatroom', conversationId: '654321@chatroom' })
+  assert(otherGroup?.text.includes('现在可以用微信语音回复') && !otherGroup.voiceSilk)
+  assert.doesNotMatch(finalPrompt?.user ?? '', /我不会发语音，只能用文字回答。/u)
+  assert(!events.includes('TTS'))
+
+  const disabled = await turn(voiceCapabilityQuestion, {}, new ProductionChatAgent(chat))
+  assert(disabled?.text.includes('现在暂时不能发语音') && !disabled.voiceSilk)
+  assert.match(finalPrompt?.system ?? '', /GROUP_VOICE_OUTPUT=UNAVAILABLE/u)
+  assert(!events.includes('INTENT') && !events.includes('TTS'))
+
   const anotherGroup = await turn('你好', { from: '654321@chatroom', conversationId: '654321@chatroom' })
   assert.equal(anotherGroup?.conversationId, '654321@chatroom')
   assert(anotherGroup?.text && !anotherGroup.voiceSilk)
