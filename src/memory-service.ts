@@ -252,11 +252,13 @@ const MEMORY_DELETE_OBJECT = [
 const MEMORY_DELETE_OBJECT_PATTERN = `(?:${MEMORY_DELETE_OBJECT})`
 const MEMORY_DELETE_OBJECT_BOUNDARY = '(?=$|[，,。！!\\s])'
 
+const EXPLICIT_MEMORY_ADD = new RegExp(`^${POLITE_PREFIX}?(?:记住|记一下|记下来|记着)${NOT_STATEMENT_OR_QUESTION}`, 'u')
+const MEMORY_DELETE_VERB = `^${POLITE_PREFIX}?(?:忘记|忘掉|删掉|删除)\\s*`
+const EXPLICIT_MEMORY_DELETE = new RegExp(`${MEMORY_DELETE_VERB}${MEMORY_DELETE_OBJECT_PATTERN}${MEMORY_DELETE_OBJECT_BOUNDARY}`, 'u')
+
 const EXPLICIT_MEMORY_COMMAND_PATTERNS: readonly RegExp[] = [
-  // ADD: the imperative verb opens the sentence.
-  new RegExp(`^${POLITE_PREFIX}?(?:记住|记一下|记下来|记着)${NOT_STATEMENT_OR_QUESTION}`, 'u'),
-  // DELETE / FORGET: the verb must be followed by a closed memory object.
-  new RegExp(`^${POLITE_PREFIX}?(?:忘记|忘掉|删掉|删除)\\s*${MEMORY_DELETE_OBJECT_PATTERN}${MEMORY_DELETE_OBJECT_BOUNDARY}`, 'u'),
+  EXPLICIT_MEMORY_ADD,
+  EXPLICIT_MEMORY_DELETE,
   // UPDATE of the memory itself.
   new RegExp(`^${POLITE_PREFIX}?(?:修改|更新|改一下)(?:一下)?记忆`, 'u'),
   // UPDATE of a first-person attribute, in the 把-construction.
@@ -1094,10 +1096,15 @@ export class MemoryService {
     }
     this.emitAdmission(request, 'ADMITTED', 'EXPLICIT_COMMAND')
 
-    const candidates = this.filterRequesterScopedRecords(
-      this.readableRecords(this.store.retrieve(this.explicitCandidateRules(request), MEMORY_FINAL_LIMIT)),
-      request,
-    )
+    const question = request.question.trim()
+    const operation = EXPLICIT_MEMORY_ADD.test(question) ? 'ADD' : EXPLICIT_MEMORY_DELETE.test(question) ? 'DELETE' : 'UPDATE'
+    const candidateLimit = operation === 'ADD' ? MEMORY_FINAL_LIMIT : this.store.recordCount
+    const authorized = this.explicitCandidates(request, candidateLimit)
+    const candidates = operation === 'ADD' ? authorized : findExplicitMutationTargets(question, operation, authorized)
+    if (operation !== 'ADD' && candidates.length > 1) {
+      this.emit('MEMORY_TRIGGER', { trigger: 'EXPLICIT_REMEMBER', role: request.requesterRole, result: 'FAIL', reason: 'TARGET_AMBIGUOUS' })
+      return { handled: true, reply: '匹配到不止一条记忆，请说得更具体一点。' }
+    }
     let parsedMutation: MemoryMutationParseDiagnostics
     try {
       request.requestDeadline?.throwIfExpired()
@@ -1144,6 +1151,11 @@ export class MemoryService {
     }
 
     const now = this.now()
+    if (mutation.operation !== operation) {
+      this.emit('MEMORY_TRIGGER', { trigger: 'EXPLICIT_REMEMBER', role: request.requesterRole, result: 'FAIL', reason: 'OPERATION_MISMATCH' })
+      return { handled: true, reply: MEMORY_WRITE_FAILURE_REPLY }
+    }
+
     if (mutation.operation === 'ADD') {
       // Scope is derived from trusted role and explicit wording. A requester
       // subject stays personal even when the fact describes this group.
@@ -1211,7 +1223,10 @@ export class MemoryService {
     }
 
     const candidate = resolveMutationTarget(mutation.target, candidates)
-    if (candidate === null) {
+    // The parser awaited I/O; recheck that the same record still uniquely
+    // matches and that a concurrent mutation did not replace its snapshot.
+    const current = findExplicitMutationTargets(question, mutation.operation, this.explicitCandidates(request, this.store.recordCount))
+    if (candidate === null || current.length !== 1 || current[0] !== candidate) {
       this.emit('MEMORY_TRIGGER', { trigger: 'EXPLICIT_REMEMBER', role: request.requesterRole, result: 'FAIL', reason: 'TARGET_NOT_FOUND' })
       return { handled: true, reply: '没找到你说的那条记忆。' }
     }
@@ -1607,11 +1622,12 @@ export class MemoryService {
     })
   }
 
-  private explicitCandidateRules(request: ExplicitMemoryRequest): MemoryAccessRule[] {
-    return [
+  private explicitCandidates(request: ExplicitMemoryRequest, limit: number): MemoryRecord[] {
+    const rules: MemoryAccessRule[] = [
       ...this.personalScopeRules(request),
       { scopeType: MEMORY_SCOPE_GROUP, scopeId: request.conversationId, visibility: 'SHARED' },
     ]
+    return this.filterRequesterScopedRecords(this.readableRecords(this.store.retrieve(rules, limit)), request)
   }
 
   private personalScope(role: RequesterRole): typeof MEMORY_SCOPE_OWNER | typeof MEMORY_SCOPE_MEMBER {
@@ -1909,12 +1925,57 @@ function unwrapMutationDocument(document: Record<string, unknown>): Record<strin
     : null
 }
 
+const MUTATION_ATTRIBUTE_VALUE = new RegExp(`^(?:我|咱)的?(${MEMORY_ATTRIBUTE_OBJECT})(?:是|叫|为)(.+)$`, 'u')
+const MUTATION_ATTRIBUTE_UPDATE = new RegExp(`^(?:把)?(?:我|咱)的?(${MEMORY_ATTRIBUTE_OBJECT})$`, 'u')
+const MUTATION_PRIOR_ATTRIBUTE = new RegExp(`^我(?:之前|上次|以前)说的(${MEMORY_ATTRIBUTE_OBJECT})$`, 'u')
+const MUTATION_DELETE_PREFIX = new RegExp(MEMORY_DELETE_VERB, 'u')
+const MUTATION_UPDATE_PREFIX = new RegExp(`^${POLITE_PREFIX}?(?:修改|更新|改一下)(?:一下)?记忆[\\s：:，,]*`, 'u')
+const MUTATION_UPDATE_VERB = new RegExp(UPDATE_VERB, 'u')
+const SIMPLE_SELF_NAME = /^我叫\s*(.+)$/u
+const MUTATION_PRIOR_TARGET = /^(?:把)?(?:我)?(?:之前|上次|原来|以前|刚刚|刚才)(?:让你记住|说过要记住|记住|保存|记|说|存|提)(?:的|过)(.+)$/u
+const MUTATION_DEICTIC_TARGET = /^(?:把)?(?:(?:这条|那条)?记忆|(?:我)?(?:之前|刚才|上次|以前)(?:让你)?(?:记住|记|保存)的(?:这条|那条|内容|记忆))?$/u
+
+function normalizeMutationTarget(text: string): string {
+  return MemoryText.normalize(text).replace(/[。！!]+$/u, '').trim()
+}
+
+function findExplicitMutationTargets(
+  question: string,
+  operation: 'DELETE' | 'UPDATE',
+  authorized: readonly MemoryRecord[],
+): MemoryRecord[] {
+  const target = normalizeMutationTarget(operation === 'DELETE'
+    ? question.replace(MUTATION_DELETE_PREFIX, '')
+    : question.replace(MUTATION_UPDATE_PREFIX, '').split(MUTATION_UPDATE_VERB, 1)[0]!)
+  const specified = MUTATION_ATTRIBUTE_VALUE.exec(target)
+  const attribute = specified?.[1] ?? (operation === 'UPDATE' ? MUTATION_ATTRIBUTE_UPDATE : MUTATION_PRIOR_ATTRIBUTE).exec(target)?.[1]
+  if (attribute !== undefined) {
+    return authorized.filter((record) => {
+      if (record.scopeType !== MEMORY_SCOPE_OWNER || (record.subject !== undefined && record.subject !== 'CURRENT_REQUESTER')) return false
+      const content = normalizeMutationTarget(record.content)
+      const stored = MUTATION_ATTRIBUTE_VALUE.exec(content)
+      const selfName = stored === null ? SIMPLE_SELF_NAME.exec(content) : null
+      const matchesAttribute = stored?.[1] === attribute || (selfName !== null && attribute === '名字')
+      const value = stored?.[2] ?? selfName?.[1]
+      return matchesAttribute && (specified === null || value?.trim() === specified[2]?.trim())
+    })
+  }
+
+  if (MUTATION_DEICTIC_TARGET.test(target)) return [...authorized]
+  const namedTarget = MUTATION_PRIOR_TARGET.exec(target)?.[1]?.trim()
+  return authorized.filter((record) => {
+    const content = normalizeMutationTarget(record.content)
+    return content.length > 0 && (target === content ||
+      (namedTarget !== undefined && namedTarget.length >= 2 && content.includes(namedTarget)))
+  })
+}
+
 /** Historical `TryResolveCandidate`: only `M<n>` referring to a loaded candidate. */
 export function resolveMutationTarget(
   target: string | null,
   candidates: readonly MemoryRecord[],
 ): MemoryRecord | null {
-  if (!target || !target.startsWith('M')) {
+  if (!target || !/^M[1-9]\d*$/u.test(target)) {
     return null
   }
   const index = Number.parseInt(target.slice(1), 10)

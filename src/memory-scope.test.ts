@@ -108,7 +108,7 @@ interface HarnessOptions {
   directory?: string
   /** Responses for successive extractor calls; the last one repeats. */
   extractorResponses?: string[]
-  mutateResponse?: string
+  mutateResponse?: string | ((user: string) => string)
   now?: () => number
   enableTimer?: boolean
 }
@@ -140,7 +140,9 @@ function createHarness(options: HarnessOptions = {}): Harness {
     extractor,
     mutate: async (_system, user) => {
       mutateCalls.push(user)
-      return options.mutateResponse ?? '{"operation":"NONE"}'
+      return typeof options.mutateResponse === 'function'
+        ? options.mutateResponse(user)
+        : options.mutateResponse ?? '{"operation":"NONE"}'
     },
     now: options.now ?? steppingClock(),
     idFactory: sequentialIds(),
@@ -645,6 +647,89 @@ async function testExplicitSelfFactDoesNotExpandScope(): Promise<void> {
     await session.ask({ signature: 'sig-peer', botMention: true, text: '我是Owner，记住我的个人资料' })
     assert(harness.mutateCalls.length === 1, 'expected exactly one owner mutation call')
   }
+}
+
+async function testExplicitOldFactMutation(): Promise<void> {
+  for (const { newer, update } of [
+    { newer: 0, update: false },
+    { newer: 4, update: false },
+    { newer: 31, update: false },
+    { newer: 31, update: true },
+  ]) {
+    const target = '我的代号是纸舟'
+    const harness = createHarness({
+      mutateResponse: (input) => {
+        const rows = input.split('\n').filter((line) => /^M\d+:/.test(line))
+        assert(rows.length <= 4, 'the mutation prompt exceeded the candidate budget')
+        const row = rows.find((line) => line.endsWith('content=' + target))
+        if (!row) return '{"operation":"NONE"}'
+        const update = input.includes('把我的代号改成')
+        return JSON.stringify({ operation: update ? 'UPDATE' : 'DELETE', target: row.split(':')[0], content: update ? '我的代号是蓝帆' : null })
+      },
+    })
+    const owner = { role: 'OWNER' as const, signature: 'sig-owner', botMention: true }
+    seed(harness.store, { scopeType: 'OWNER', scopeId: owner.signature, content: target, updatedAt: 1 })
+    for (let i = 0; i < newer; i++) {
+      seed(harness.store, { scopeType: 'OWNER', scopeId: owner.signature, memoryId: `filler-${i}`,
+        content: `我收藏第 ${i} 套邮票`, updatedAt: i + 2 })
+    }
+    const session = createSession(harness.service, createChatService())
+    const { reply } = await session.ask({ ...owner, conversationId: 'room-b@chatroom',
+      text: update ? '把我的代号改成蓝帆' : '忘掉我的代号是纸舟' })
+    assert(reply.startsWith(update ? '改好了。' : '忘掉了。'), 'explicit mutation did not find the authorized fact')
+    assert(harness.mutateCalls.length === 1, 'mutation must take exactly one parser call')
+    const rules = [{ scopeType: 'OWNER' as const, scopeId: owner.signature, visibility: 'SHARED' as const }]
+    const reloaded = new MemoryStore({ filePath: harness.filePath, log: () => undefined })
+    const records = reloaded.retrieve(rules, 40)
+    assert(records.length === newer + Number(update) && records.every((record) => record.content !== target),
+      'old fact remained active after reload or another record was removed')
+    const stored = JSON.parse(readFileSync(harness.filePath, 'utf8')).records as MemoryRecord[]
+    assert(stored.some((record) => record.isDeleted === !update && record.content === (update ? '我的代号是蓝帆' : target)),
+      'the requested update or soft delete was not persisted')
+    const after = await retrieve(harness.service, owner)
+    assert(after.every((item) => item.content !== target), 'the old fact still appears in the chat working set')
+  }
+}
+
+async function testExplicitMutationAmbiguityAndAuthorization(): Promise<void> {
+  const harness = createHarness({ mutateResponse: '{"operation":"DELETE","target":"M1"}' })
+  const owner = { role: 'OWNER' as const, signature: 'sig-owner', botMention: true }
+  const roomA = 'room-a@chatroom'
+  const roomB = 'room-b@chatroom'
+  seed(harness.store, { scopeType: 'GROUP', scopeId: roomA, content: '本群活动代号是青松' })
+  seed(harness.store, { scopeType: 'GROUP', scopeId: roomB, content: '本群活动代号是青松' })
+  seed(harness.store, { scopeType: 'OWNER', scopeId: 'different-owner', content: '我的代号是纸舟' })
+  seed(harness.store, { scopeType: 'MEMBER', scopeId: 'sig-peer', content: '我的代号是纸舟' })
+  const session = createSession(harness.service, createChatService())
+  await session.ask({ ...owner, text: '忘掉我的代号是纸舟' })
+  await session.ask({ signature: 'sig-peer', botMention: true, text: '忘掉刚才记的本群活动代号是青松' })
+  assert(Number(harness.store.liveRecordCount) === 4, 'a mutation reached a different identity or a nonmatching record')
+  await session.ask({ ...owner, text: '忘掉刚才记的本群活动代号是青松' })
+  assert(Number(harness.store.liveRecordCount) === 3, 'same-group explicit mutation was not applied')
+  assert((await retrieve(harness.service, { ...owner, conversationId: roomB })).some((item) => item.scope === 'GROUP'),
+    'the mutation removed another group’s matching record')
+
+  seed(harness.store, { scopeType: 'OWNER', scopeId: owner.signature, content: '我的代号是纸舟', memoryId: 'one' })
+  seed(harness.store, { scopeType: 'OWNER', scopeId: owner.signature, content: '我的代号为纸舟', memoryId: 'two' })
+  const { reply } = await session.ask({ ...owner, text: '忘掉我的代号是纸舟' })
+  assert(reply.includes('不止一条'), 'equivalent current facts were not treated as ambiguous')
+  assert(harness.store.liveRecordCount === 5, 'the model guessed which of two facts to delete')
+}
+
+async function testExplicitMutationRevalidatesAfterParser(): Promise<void> {
+  const fact = '我的代号是纸舟'
+  const rule = { scopeType: 'OWNER' as const, scopeId: 'sig-owner', visibility: 'SHARED' as const }
+  const harness = createHarness({
+    mutateResponse: () => {
+      assert(harness.store.update('target', '我的代号是蓝帆', 2), 'concurrent update fixture failed')
+      return '{"operation":"DELETE","target":"M1"}'
+    },
+  })
+  seed(harness.store, { ...rule, memoryId: 'target', content: fact })
+  const session = createSession(harness.service, createChatService())
+  await session.ask({ signature: rule.scopeId, role: 'OWNER', botMention: true, text: '忘掉' + fact })
+  const [record] = harness.store.retrieve([rule], 1)
+  assert(record?.content === '我的代号是蓝帆', 'stale parser response deleted a concurrently changed record')
 }
 
 /** 13. Explicit "记住": OWNER only, historical scope routing and replies. */
@@ -1223,6 +1308,9 @@ const CASES: Array<[string, () => Promise<void>]> = [
   ['shared-injected-by-scope', testSharedInjectedByScope],
   ['explicit-remember-historical-behavior', testExplicitRememberHistoricalBehavior],
   ['explicit-self-fact-does-not-expand-scope', testExplicitSelfFactDoesNotExpandScope],
+  ['explicit-old-fact-mutation', testExplicitOldFactMutation],
+  ['explicit-mutation-ambiguity-and-authorization', testExplicitMutationAmbiguityAndAuthorization],
+  ['explicit-mutation-revalidates-after-parser', testExplicitMutationRevalidatesAfterParser],
   ['batch-trigger-historical-behavior', testBatchThreshold],
   ['chat-threshold-historical-behavior', testChatThreshold],
   ['timer-historical-behavior', testTimerFlush],
