@@ -14,19 +14,14 @@
  *    no save/load path, and disappears on restart. Losing unadmitted evidence
  *    across a restart is accepted design. memory.json and MemoryRecord stay
  *    untouched.
- *  - NO raw text. Entries hold a deterministic candidate key, counts, the
- *    latest batch-local reference labels and timestamps — never the memory
- *    content and never a raw identity outside the internal scope key.
+ *  - NO raw message IDs. Entries hold a deterministic candidate key, source
+ *    message digests and timestamps; only counts and times reach durable memory.
  *  - REPEATED_BEHAVIOR only. Any other evidence class is rejected; inference
  *    stays non-durable (phase-1 rule).
- *  - Runtime-owned counts. The accumulated count is the sum of per-batch
- *    DISTINCT references counted HERE, never a provider-supplied number. An
- *    entry's `evidenceRefs` carries the latest contribution's batch-local
- *    labels — they have no cross-batch meaning and are never persisted.
- *  - Sliding TTL with an opportunistic sweep. Every contribution refreshes
- *    `lastSeenAt` and sweeps all entries idle beyond the TTL, so the pool
- *    stays bounded; the current key's own staleness is decided BEFORE the
- *    sweep so the EXPIRED outcome survives it.
+ *  - Runtime-owned counts. Each source message contributes at most once to
+ *    a candidate within its lifetime in the pool.
+ *  - Sliding TTL with an opportunistic sweep. New evidence refreshes
+ *    `lastSeenAt`; replays do not. Expiry discards the source digests.
  */
 import { MemoryText } from './memory-models.js'
 import type { MemoryEvidenceType } from './memory-evidence.js'
@@ -64,7 +59,7 @@ export interface EvidenceAccumulatorEntry {
   candidateKey: string
   evidenceType: MemoryEvidenceType
   evidenceCount: number
-  evidenceRefs: string[]
+  sourceMessageKeys: ReadonlySet<string>
   firstSeenAt: number
   lastSeenAt: number
   scopeId: string
@@ -73,15 +68,15 @@ export interface EvidenceAccumulatorEntry {
 export interface EvidenceAccumulatorContribution {
   candidateKey: string
   evidenceType: MemoryEvidenceType
-  evidenceRefs: readonly string[]
+  sourceMessageKeys: readonly string[]
   scopeId: string
 }
 
 export type AddEvidenceResult =
-  | { outcome: 'ACCEPTED'; expiredPrior: boolean; entry: EvidenceAccumulatorEntry }
+  | { outcome: 'ACCEPTED'; expiredPrior: boolean; newMessageCount: number; entry: EvidenceAccumulatorEntry }
   | { outcome: 'REJECTED'; reason: 'EVIDENCE_TYPE_NOT_ALLOWED' | 'EVIDENCE_REFS_INVALID' }
 
-const EVIDENCE_REF_PATTERN = /^M[1-9][0-9]*$/u
+const SOURCE_MESSAGE_KEY_PATTERN = /^[A-F0-9]{64}$/u
 
 export interface MemoryEvidenceAccumulatorOptions {
   now?: () => number
@@ -106,25 +101,16 @@ export class MemoryEvidenceAccumulator {
   }
 
   /**
-   * Adds one batch's validated, distinct references to the pool and returns the
-   * accumulated entry. The contribution refs must already have passed the
-   * admission gate; the format/distinct re-check here is defense-in-depth, so
-   * a contract failure is a REJECTED result — never a silently inflated count.
+   * Adds runtime-resolved source identities to the candidate's evidence pool.
+   * The admission gate validates provider reference labels before resolution.
    */
   public addEvidence(contribution: EvidenceAccumulatorContribution): AddEvidenceResult {
     if (contribution.evidenceType !== 'REPEATED_BEHAVIOR') {
       return { outcome: 'REJECTED', reason: 'EVIDENCE_TYPE_NOT_ALLOWED' }
     }
-    const refs = contribution.evidenceRefs
-    if (!Array.isArray(refs) || refs.length === 0) {
+    const keys = contribution.sourceMessageKeys
+    if (keys.length === 0 || keys.some((key) => !SOURCE_MESSAGE_KEY_PATTERN.test(key))) {
       return { outcome: 'REJECTED', reason: 'EVIDENCE_REFS_INVALID' }
-    }
-    const distinct: string[] = []
-    for (const ref of refs) {
-      if (typeof ref !== 'string' || !EVIDENCE_REF_PATTERN.test(ref) || distinct.includes(ref)) {
-        return { outcome: 'REJECTED', reason: 'EVIDENCE_REFS_INVALID' }
-      }
-      distinct.push(ref)
     }
 
     const now = this.now()
@@ -139,24 +125,23 @@ export class MemoryEvidenceAccumulator {
       }
     }
     const previous = expiredPrior ? undefined : prior
-    const entry: EvidenceAccumulatorEntry = previous
-      ? {
-        ...previous,
-        evidenceCount: previous.evidenceCount + distinct.length,
-        evidenceRefs: [...distinct],
-        lastSeenAt: now,
-      }
-      : {
-        candidateKey: contribution.candidateKey,
-        evidenceType: 'REPEATED_BEHAVIOR',
-        evidenceCount: distinct.length,
-        evidenceRefs: [...distinct],
-        firstSeenAt: now,
-        lastSeenAt: now,
-        scopeId: contribution.scopeId,
-      }
+    const sourceMessageKeys = new Set(previous?.sourceMessageKeys)
+    for (const key of keys) sourceMessageKeys.add(key)
+    const newMessageCount = sourceMessageKeys.size - (previous?.evidenceCount ?? 0)
+    if (previous && newMessageCount === 0) {
+      return { outcome: 'ACCEPTED', expiredPrior, newMessageCount, entry: previous }
+    }
+    const entry: EvidenceAccumulatorEntry = {
+      candidateKey: contribution.candidateKey,
+      evidenceType: 'REPEATED_BEHAVIOR',
+      evidenceCount: sourceMessageKeys.size,
+      sourceMessageKeys,
+      firstSeenAt: previous?.firstSeenAt ?? now,
+      lastSeenAt: now,
+      scopeId: contribution.scopeId,
+    }
     this.entries.set(contribution.candidateKey, entry)
-    return { outcome: 'ACCEPTED', expiredPrior, entry }
+    return { outcome: 'ACCEPTED', expiredPrior, newMessageCount, entry }
   }
 
   /** Read-only view of one candidate's accumulated entry (undefined when absent). */

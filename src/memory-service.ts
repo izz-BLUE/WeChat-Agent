@@ -1516,11 +1516,15 @@ export class MemoryService {
     // pool, and the accumulated count — never any provider claim — decides
     // admission. The candidate key is deterministic (scope identity + subject +
     // kind + normalized content); no raw content enters the pool.
-    const candidateKey = `${scopeType}:${scopeId}:${subject}:${kind}:${normalizeEvidenceKeyContent(content)}`
+    const candidateKey = JSON.stringify([scopeType, scopeId, subject, kind, normalizeEvidenceKeyContent(content)])
+    const sourceMessageKeys = gate.validRefs.map((reference) => {
+      const { messageId } = batch[Number(reference.slice(1)) - 1]!
+      return MemoryText.hash(JSON.stringify([slot.conversationId, slot.requesterId, messageId]))
+    })
     const added = this.accumulator.addEvidence({
       candidateKey,
       evidenceType: 'REPEATED_BEHAVIOR',
-      evidenceRefs: gate.validRefs,
+      sourceMessageKeys,
       scopeId,
     })
     if (added.outcome === 'ACCEPTED') {
@@ -1540,7 +1544,8 @@ export class MemoryService {
       })
     }
 
-    if (added.outcome === 'ACCEPTED' && added.entry.evidenceCount >= REPEATED_EVIDENCE_ADMISSION_THRESHOLD) {
+    if (added.outcome === 'ACCEPTED' && added.newMessageCount > 0 &&
+        added.entry.evidenceCount >= REPEATED_EVIDENCE_ADMISSION_THRESHOLD) {
       return {
         record: buildRecord(accumulatedRepeatedEvidenceMetadata({
           evidenceCount: added.entry.evidenceCount,
@@ -1549,16 +1554,10 @@ export class MemoryService {
         })),
       }
     }
-    if (gate.outcome === 'ADMIT') {
-      // Defensive fallback: the batch evidence was already gate-admitted, so a
-      // below-threshold or rejected accumulation must never regress the
-      // phase-1 batch decision.
-      return { record: buildRecord(gate.metadata) }
-    }
     this.emitMemoryEvidence({
       origin: 'AUTOMATIC',
-      evidenceType: gate.declaredEvidenceType,
-      evidenceCount: gate.validReferenceCount,
+      evidenceType: 'REPEATED_BEHAVIOR',
+      evidenceCount: added.outcome === 'ACCEPTED' ? added.entry.evidenceCount : 0,
       confidenceBand: 'LEGACY',
       result: 'SKIPPED',
       reason: 'INSUFFICIENT_EVIDENCE',

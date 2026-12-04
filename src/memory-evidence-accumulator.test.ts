@@ -9,7 +9,7 @@
  *   E. entries idle beyond the sliding TTL expire (EXPIRED) and the pool
  *      restarts from zero.
  *   F. forged references (M999 / M0 / duplicate M1) are rejected by the gate
- *      before the pool and by the pool's own defense-in-depth validation.
+ *      before the pool resolves them to source messages.
  *   G. the pool is never persisted: a restarted service starts from zero and
  *      memory.json carries no accumulator fields.
  *
@@ -26,7 +26,8 @@ import {
 } from './memory-evidence-accumulator.js'
 import { REPEATED_EVIDENCE_ADMISSION_THRESHOLD } from './memory-evidence.js'
 import { MemoryExtractor } from './memory-extractor.js'
-import { MemoryService, memberScopeId } from './memory-service.js'
+import { MEMORY_SEEN_MESSAGE_LIMIT, MemoryService, memberScopeId } from './memory-service.js'
+import { MemoryText } from './memory-models.js'
 import { MemoryStore, memoryFileIn } from './memory-store.js'
 
 const ROOM = 'room-acc@chatroom'
@@ -70,7 +71,7 @@ function sequentialIds(): () => string {
 
 /** Reconstructs the deterministic pool key the service builds (contract pin). */
 function expectedKey(scopeType: string, scopeId: string, content: string): string {
-  return `${scopeType}:${scopeId}:CURRENT_REQUESTER:SOFT_STYLE_PREFERENCE:${normalizeEvidenceKeyContent(content)}`
+  return JSON.stringify([scopeType, scopeId, 'CURRENT_REQUESTER', 'SOFT_STYLE_PREFERENCE', normalizeEvidenceKeyContent(content)])
 }
 
 interface Harness {
@@ -120,6 +121,8 @@ interface FeedOptions {
   requesterId?: string
   role?: 'OWNER' | 'MEMBER'
   text?: string
+  firstMessageId?: string
+  conversationId?: string
 }
 
 /** Feeds one 3-message GROUP batch that triggers a chat-threshold flush. */
@@ -127,9 +130,9 @@ async function feed(service: MemoryService, options: FeedOptions = {}): Promise<
   feedRun += 1
   for (let index = 0; index < 3; index += 1) {
     service.observeHumanMessage({
-      messageId: `acc-feed-${feedRun}-${index}`,
+      messageId: index === 0 && options.firstMessageId ? options.firstMessageId : `acc-feed-${feedRun}-${index}`,
       conversationType: 'GROUP',
-      conversationId: ROOM,
+      conversationId: options.conversationId ?? ROOM,
       requesterId: options.requesterId ?? REQUESTER,
       requesterRole: options.role ?? 'MEMBER',
       speakerLabel: 'MEMBER_1',
@@ -172,18 +175,17 @@ function testAccumulatorUnitRules(): void {
   const wrongType = accumulator.addEvidence({
     candidateKey: 'k',
     evidenceType: 'EXPLICIT_PREFERENCE',
-    evidenceRefs: ['M1'],
+    sourceMessageKeys: [MemoryText.hash('message-1')],
     scopeId: 's',
   })
   assert.equal(wrongType.outcome, 'REJECTED')
   assert.equal(wrongType.outcome === 'REJECTED' ? wrongType.reason : '', 'EVIDENCE_TYPE_NOT_ALLOWED')
 
-  // Defense-in-depth reference validation: empty, malformed, duplicate.
   for (const refs of [[], ['M0'], ['M1', 'M1'], ['x'], ['M1', 1]]) {
     const rejected = accumulator.addEvidence({
       candidateKey: 'k',
       evidenceType: 'REPEATED_BEHAVIOR',
-      evidenceRefs: refs as readonly unknown[] as readonly string[],
+      sourceMessageKeys: refs as readonly unknown[] as readonly string[],
       scopeId: 's',
     })
     assert.equal(rejected.outcome, 'REJECTED', `refs ${JSON.stringify(refs)} must be rejected`)
@@ -191,28 +193,27 @@ function testAccumulatorUnitRules(): void {
   }
   assert.equal(accumulator.size, 0, 'a rejected contribution must not create a pool entry')
 
-  // Range validation is the gate's job: the pool checks format/distinct only.
   const rangeAccepted = accumulator.addEvidence({
     candidateKey: 'k',
     evidenceType: 'REPEATED_BEHAVIOR',
-    evidenceRefs: ['M999'],
+    sourceMessageKeys: [MemoryText.hash('message-1')],
     scopeId: 's',
   })
   assert.equal(rangeAccepted.outcome, 'ACCEPTED')
 
-  // Count accumulates across contributions; refs carry the latest batch only.
+  // A repeated source does not count again when new sources arrive.
   const first = accumulator.getAccumulatedEvidence({ candidateKey: 'k' })!
   assert.equal(first.evidenceCount, 1)
   const second = accumulator.addEvidence({
     candidateKey: 'k',
     evidenceType: 'REPEATED_BEHAVIOR',
-    evidenceRefs: ['M2', 'M5'],
+    sourceMessageKeys: ['message-1', 'message-2', 'message-5'].map(MemoryText.hash),
     scopeId: 's',
   })
   assert.equal(second.outcome, 'ACCEPTED')
   const entry = accumulator.getAccumulatedEvidence({ candidateKey: 'k' })!
-  assert.equal(entry.evidenceCount, 3, 'the pool must sum per-batch distinct references')
-  assert.deepEqual(entry.evidenceRefs, ['M2', 'M5'], 'entry refs carry the latest batch, not the union')
+  assert.equal(entry.evidenceCount, 3, 'the pool counts the distinct source messages across contributions')
+  assert.equal(second.outcome === 'ACCEPTED' ? second.newMessageCount : 0, 2)
   assert.ok(entry.firstSeenAt <= entry.lastSeenAt)
   assert.equal(entry.evidenceType, 'REPEATED_BEHAVIOR')
 }
@@ -226,7 +227,7 @@ function testAccumulatorTtlUnit(): void {
   accumulator.addEvidence({
     candidateKey: 'k',
     evidenceType: 'REPEATED_BEHAVIOR',
-    evidenceRefs: ['M1'],
+    sourceMessageKeys: [MemoryText.hash('message-1')],
     scopeId: 's',
   })
   now += REPEATED_EVIDENCE_TTL_MS - 1
@@ -242,7 +243,7 @@ function testAccumulatorTtlUnit(): void {
   const afterExpiry = accumulator.addEvidence({
     candidateKey: 'k',
     evidenceType: 'REPEATED_BEHAVIOR',
-    evidenceRefs: ['M1'],
+    sourceMessageKeys: [MemoryText.hash('message-1')],
     scopeId: 's',
   })
   assert.equal(afterExpiry.outcome, 'ACCEPTED')
@@ -259,7 +260,7 @@ function testAccumulatorExpiryRefresh(): void {
   const first = accumulator.addEvidence({
     candidateKey: 'k',
     evidenceType: 'REPEATED_BEHAVIOR',
-    evidenceRefs: ['M1'],
+    sourceMessageKeys: [MemoryText.hash('message-1')],
     scopeId: 's',
   })
   assert.equal(first.outcome, 'ACCEPTED')
@@ -268,7 +269,7 @@ function testAccumulatorExpiryRefresh(): void {
   accumulator.addEvidence({
     candidateKey: 'k',
     evidenceType: 'REPEATED_BEHAVIOR',
-    evidenceRefs: ['M2'],
+    sourceMessageKeys: [MemoryText.hash('message-2')],
     scopeId: 's',
   })
   const entry = accumulator.getAccumulatedEvidence({ candidateKey: 'k' })!
@@ -279,7 +280,7 @@ function testAccumulatorExpiryRefresh(): void {
   const stale = accumulator.addEvidence({
     candidateKey: 'k',
     evidenceType: 'REPEATED_BEHAVIOR',
-    evidenceRefs: ['M1'],
+    sourceMessageKeys: [MemoryText.hash('message-1')],
     scopeId: 's',
   })
   assert.equal(stale.outcome, 'ACCEPTED')
@@ -326,6 +327,41 @@ async function testFirstWaitsSecondWrites(): Promise<void> {
     harness.logs.some((line) => line.startsWith('[MEMORY_EVIDENCE]') && line.includes('result=ADMITTED')),
     'the accumulated write did not emit the evidence ADMITTED line',
   )
+}
+
+async function testDuplicateCandidateUsesOneMessage(): Promise<void> {
+  const original = JSON.parse(REPEATED_FIXTURE)[0]
+  const duplicate = { ...original, content: '我挺喜欢猫的' }
+  const harness = createHarness({ extractorResponses: [JSON.stringify([original, original, duplicate])] })
+  await feed(harness.service)
+  assert.equal(harness.service.recordCount, 0)
+  const key = expectedKey('MEMBER', memberScopeId(ROOM, REQUESTER), CAT_PREFERENCE)
+  assert.equal(harness.accumulator.getAccumulatedEvidence({ candidateKey: key })?.evidenceCount, 1)
+}
+
+async function testReplayAfterSeenWindowDoesNotAddEvidence(): Promise<void> {
+  const harness = createHarness({ extractorResponses: [REPEATED_FIXTURE] })
+  await feed(harness.service, { firstMessageId: 'original-message' })
+  for (let i = 0; i < MEMORY_SEEN_MESSAGE_LIMIT; i++) {
+    harness.service.observeHumanMessage({
+      messageId: `other-message-${i}`, conversationType: 'GROUP', conversationId: ROOM,
+      requesterId: `other-${i}`, requesterRole: 'MEMBER', text: '聊天',
+      speakerLabel: 'MEMBER_2', timestamp: i, chatTriggered: false,
+    })
+  }
+  await feed(harness.service, { firstMessageId: 'original-message' })
+  assert.equal(accumulatorLines(harness.logs).length, 2, 'replay did not reach the evidence accumulator')
+  assert.equal(harness.service.recordCount, 0, 'the replay was counted as a second message')
+  await feed(harness.service)
+  assert.equal(harness.service.recordCount, 1, 'a new message must still reach the admission threshold')
+}
+
+async function testMemberEvidenceStaysInItsGroup(): Promise<void> {
+  const harness = createHarness({ extractorResponses: [REPEATED_FIXTURE] })
+  await feed(harness.service)
+  await feed(harness.service, { conversationId: 'other-room@chatroom' })
+  assert.equal(harness.accumulator.size, 2)
+  assert.equal(harness.service.recordCount, 0)
 }
 
 /** C. Different requesters never merge, even with identical content. */
@@ -476,6 +512,9 @@ async function main(): Promise<void> {
     ['accumulator-expiry-refresh', testAccumulatorExpiryRefresh],
     ['threshold-contract', testThresholdContract],
     ['first-waits-second-writes', testFirstWaitsSecondWrites],
+    ['duplicate-candidate-uses-one-message', testDuplicateCandidateUsesOneMessage],
+    ['replayed-message-does-not-add-evidence', testReplayAfterSeenWindowDoesNotAddEvidence],
+    ['member-evidence-stays-in-its-group', testMemberEvidenceStaysInItsGroup],
     ['requester-isolation', testRequesterIsolation],
     ['scope-isolation', testScopeIsolation],
     ['ttl-expiry-integration', testTtlExpiryIntegration],
