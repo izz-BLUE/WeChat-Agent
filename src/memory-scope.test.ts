@@ -759,6 +759,76 @@ async function testExplicitMutationRevalidatesAfterParser(): Promise<void> {
   assert(record?.content === '我的代号是蓝帆', 'stale parser response deleted a concurrently changed record')
 }
 
+async function testExplicitNameAliasesOnOldFacts(): Promise<void> {
+  const owner = { role: 'OWNER' as const, signature: 'sig-owner', botMention: true }
+  const rule = { scopeType: 'OWNER' as const, scopeId: owner.signature, visibility: 'SHARED' as const }
+  for (const { attribute, content, newer } of [
+    { attribute: '名字', content: '我叫纸舟', newer: 0 },
+    { attribute: '姓名', content: '我叫纸舟', newer: 31 },
+    { attribute: '名字', content: '我的姓名是纸舟', newer: 0 },
+    { attribute: '姓名', content: '我的名字是纸舟', newer: 0 },
+  ]) {
+    const harness = createHarness({
+      mutateResponse: (input) => {
+        assert(input.includes('M1:') && input.includes('content=' + content), 'the parser did not receive the authorized name')
+        return '{"operation":"UPDATE","target":"M1","content":"我叫蓝帆"}'
+      },
+    })
+    seed(harness.store, { ...rule, memoryId: 'name', content, updatedAt: 1 })
+    for (let i = 0; i < newer; i++) {
+      seed(harness.store, { ...rule, memoryId: `filler-${i}`, content: `我收藏第 ${i} 套邮票`, updatedAt: i + 2 })
+    }
+    const session = createSession(harness.service, createChatService())
+    const { reply } = await session.ask({ ...owner, text: `把我的${attribute}改成蓝帆` })
+    assert(reply.startsWith('改好了。') && harness.mutateCalls.length === 1, 'name update did not succeed in one parser call')
+    const reloaded = new MemoryStore({ filePath: harness.filePath, log: () => undefined })
+    assert(reloaded.retrieve([rule], newer + 1).find((record) => record.memoryId === 'name')?.content === '我叫蓝帆',
+      'the name update did not survive a reload')
+  }
+}
+
+async function testExplicitNameAliasesRespectAuthorizationAndAmbiguity(): Promise<void> {
+  const harness = createHarness({ mutateResponse: '{"operation":"UPDATE","target":"M1","content":"我叫蓝帆"}' })
+  const owner = { role: 'OWNER' as const, signature: 'sig-owner', botMention: true }
+  const session = createSession(harness.service, createChatService())
+  const otherMember = { scopeType: 'MEMBER' as const, scopeId: memberScopeId('room-a@chatroom', 'sig-peer'), visibility: 'SHARED' as const }
+  const otherGroup = { scopeType: 'GROUP' as const, scopeId: 'room-b@chatroom', visibility: 'SHARED' as const }
+  seed(harness.store, { ...otherMember, content: '我叫纸舟' })
+  seed(harness.store, { ...otherGroup, content: '异群姓名登记为纸舟' })
+  for (const text of ['把我的姓名改成蓝帆', '把之前记的异群姓名登记为纸舟改成蓝帆']) {
+    const { reply } = await session.ask({ ...owner, text })
+    assert(reply.includes('没找到'), 'an unauthorized target was offered for mutation')
+  }
+  await session.ask({ signature: 'sig-peer', botMention: true, text: '把我的姓名改成蓝帆' })
+  assert(harness.mutateCalls.length === 2, 'a member reached the owner mutation parser')
+  assert(harness.store.retrieve([otherMember], 1)[0]?.content === '我叫纸舟', 'the member record was overwritten')
+  assert(harness.store.retrieve([otherGroup], 1)[0]?.content === '异群姓名登记为纸舟', 'the other group record was overwritten')
+
+  const rule = { scopeType: 'OWNER' as const, scopeId: owner.signature, visibility: 'SHARED' as const }
+  seed(harness.store, { ...rule, content: '我叫纸舟', memoryId: 'short' })
+  seed(harness.store, { ...rule, content: '我的名字是纸舟', memoryId: 'long' })
+  const { reply } = await session.ask({ ...owner, text: '把我的姓名改成蓝帆' })
+  assert(reply.includes('不止一条') && harness.mutateCalls.length === 2, 'two recognized name forms were not treated as ambiguous')
+  assert(harness.store.retrieve([rule], 2).every((record) => record.content.includes('纸舟')), 'an ambiguous name was overwritten')
+}
+
+async function testExplicitNameAliasRevalidatesAfterParser(): Promise<void> {
+  const owner = { role: 'OWNER' as const, signature: 'sig-owner', botMention: true }
+  const rule = { scopeType: 'OWNER' as const, scopeId: owner.signature, visibility: 'SHARED' as const }
+  const harness = createHarness({
+    mutateResponse: (input) => {
+      assert(input.includes('content=我叫纸舟'), 'concurrent update fixture did not offer the original name')
+      assert(harness.store.update('name', '我叫青帆', 2), 'concurrent update fixture failed')
+      return '{"operation":"UPDATE","target":"M1","content":"我叫蓝帆"}'
+    },
+  })
+  seed(harness.store, { ...rule, memoryId: 'name', content: '我叫纸舟' })
+  const session = createSession(harness.service, createChatService())
+  const { reply } = await session.ask({ ...owner, text: '把我的姓名改成蓝帆' })
+  assert(reply.includes('没找到') && harness.store.retrieve([rule], 1)[0]?.content === '我叫青帆',
+    'the stale parser result overwrote a concurrent name update')
+}
+
 /** 13. Explicit "记住": OWNER only, historical scope routing and replies. */
 async function testExplicitRememberHistoricalBehavior(): Promise<void> {
   const harness = createHarness({
@@ -1339,6 +1409,9 @@ const CASES: Array<[string, () => Promise<void>]> = [
   ['explicit-old-fact-mutation', testExplicitOldFactMutation],
   ['explicit-mutation-ambiguity-and-authorization', testExplicitMutationAmbiguityAndAuthorization],
   ['explicit-mutation-revalidates-after-parser', testExplicitMutationRevalidatesAfterParser],
+  ['explicit-name-aliases-on-old-facts', testExplicitNameAliasesOnOldFacts],
+  ['explicit-name-aliases-authorization-and-ambiguity', testExplicitNameAliasesRespectAuthorizationAndAmbiguity],
+  ['explicit-name-alias-revalidates-after-parser', testExplicitNameAliasRevalidatesAfterParser],
   ['batch-trigger-historical-behavior', testBatchThreshold],
   ['chat-threshold-historical-behavior', testChatThreshold],
   ['timer-historical-behavior', testTimerFlush],

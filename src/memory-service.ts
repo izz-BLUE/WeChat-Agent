@@ -235,7 +235,8 @@ const NOT_STATEMENT_OR_QUESTION = '(?!了|吗|没|不|吧|呢|？|\\?|$)'
  * what keeps `把我的代号改成…` (a memory update) apart from `把我的头像改成…`
  * (a client-side edit) without any sentence parsing.
  */
-const MEMORY_ATTRIBUTE_OBJECT = '(?:记忆|代号|名字|称呼|昵称|姓名|资料)'
+const MEMORY_NAME_ATTRIBUTE = '(?:名字|姓名)'
+const MEMORY_ATTRIBUTE_OBJECT = `(?:记忆|代号|${MEMORY_NAME_ATTRIBUTE}|称呼|昵称|资料)`
 const UPDATE_VERB = '(?:改成|改为|换成|更新成|更新为)'
 /**
  * Closed DELETE / FORGET object grammar. A free target is allowed only after a
@@ -1938,6 +1939,7 @@ const MUTATION_DELETE_PREFIX = new RegExp(MEMORY_DELETE_VERB, 'u')
 const MUTATION_UPDATE_PREFIX = new RegExp(`^${POLITE_PREFIX}?(?:修改|更新|改一下)(?:一下)?记忆[\\s：:，,]*`, 'u')
 const MUTATION_UPDATE_VERB = new RegExp(UPDATE_VERB, 'u')
 const SIMPLE_SELF_NAME = /^我叫\s*(.+)$/u
+const MUTATION_NAME_ATTRIBUTE = new RegExp(`^${MEMORY_NAME_ATTRIBUTE}$`, 'u')
 const MUTATION_PRIOR_TARGET = /^(?:把)?(?:我)?(?:之前|上次|原来|以前|刚刚|刚才)(?:让你记住|说过要记住|记住|保存|记|说|存|提)(?:的|过)(.+)$/u
 const MUTATION_DEICTIC_TARGET = /^(?:把)?(?:(?:这条|那条)?记忆|(?:我)?(?:之前|刚才|上次|以前)(?:让你)?(?:记住|记|保存)的(?:这条|那条|内容|记忆))?$/u
 
@@ -1956,12 +1958,14 @@ function findExplicitMutationTargets(
   const specified = MUTATION_ATTRIBUTE_VALUE.exec(target)
   const attribute = specified?.[1] ?? (operation === 'UPDATE' ? MUTATION_ATTRIBUTE_UPDATE : MUTATION_PRIOR_ATTRIBUTE).exec(target)?.[1]
   if (attribute !== undefined) {
+    const targetsName = MUTATION_NAME_ATTRIBUTE.test(attribute)
     return authorized.filter((record) => {
       if (record.scopeType !== MEMORY_SCOPE_OWNER || (record.subject !== undefined && record.subject !== 'CURRENT_REQUESTER')) return false
       const content = normalizeMutationTarget(record.content)
       const stored = MUTATION_ATTRIBUTE_VALUE.exec(content)
       const selfName = stored === null ? SIMPLE_SELF_NAME.exec(content) : null
-      const matchesAttribute = stored?.[1] === attribute || (selfName !== null && attribute === '名字')
+      const matchesAttribute = stored?.[1] === attribute ||
+        (targetsName && (selfName !== null || MUTATION_NAME_ATTRIBUTE.test(stored?.[1] ?? '')))
       const value = stored?.[2] ?? selfName?.[1]
       return matchesAttribute && (specified === null || value?.trim() === specified[2]?.trim())
     })
