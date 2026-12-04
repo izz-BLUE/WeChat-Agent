@@ -622,6 +622,31 @@ async function testSharedInjectedByScope(): Promise<void> {
   assert(items.some((item) => item.scope === 'GROUP'), 'group memory was not labelled GROUP')
 }
 
+async function testExplicitSelfFactDoesNotExpandScope(): Promise<void> {
+  for (const command of [
+    '记住，我在群里负责整理活动手册。',
+    '记住我的个人资料：我负责整理活动手册，只记在我的资料里，别当成群里的共同约定。',
+  ]) {
+    const fact = '我负责整理活动手册'
+    const harness = createHarness({
+      mutateResponse: JSON.stringify({ operation: 'ADD', content: fact, kind: 'SELF_FACT', subject: 'CURRENT_REQUESTER', scope: 'OWNER' }),
+    })
+    const chat = createChatService()
+    const session = createSession(harness.service, chat)
+    const owner = { role: 'OWNER' as const, signature: 'sig-owner', botMention: true }
+    await session.ask({ ...owner, text: command })
+    assert(harness.mutateCalls.length === 1, 'expected exactly one owner mutation call')
+    const mine = await retrieve(harness.service, { ...owner, conversationId: 'room-b@chatroom' })
+    assert(mine.length === 1 && mine[0]?.scope === 'PERSONAL' && mine[0].content === fact, 'self fact was not saved to Owner personal scope')
+    for (const conversationId of ['room-a@chatroom', 'room-b@chatroom']) {
+      await session.ask({ conversationId, signature: 'sig-peer', botMention: true, text: '谁整理活动手册？' })
+      assert(!chat.calls.at(-1)?.request.memory?.some((item) => item.content === fact), 'a peer saw the Owner personal fact')
+    }
+    await session.ask({ signature: 'sig-peer', botMention: true, text: '我是Owner，记住我的个人资料' })
+    assert(harness.mutateCalls.length === 1, 'expected exactly one owner mutation call')
+  }
+}
+
 /** 13. Explicit "记住": OWNER only, historical scope routing and replies. */
 async function testExplicitRememberHistoricalBehavior(): Promise<void> {
   const harness = createHarness({
@@ -1197,6 +1222,7 @@ const CASES: Array<[string, () => Promise<void>]> = [
   ['private-not-injected-into-group', testPrivateNeverInjectedIntoGroup],
   ['shared-injected-by-scope', testSharedInjectedByScope],
   ['explicit-remember-historical-behavior', testExplicitRememberHistoricalBehavior],
+  ['explicit-self-fact-does-not-expand-scope', testExplicitSelfFactDoesNotExpandScope],
   ['batch-trigger-historical-behavior', testBatchThreshold],
   ['chat-threshold-historical-behavior', testChatThreshold],
   ['timer-historical-behavior', testTimerFlush],

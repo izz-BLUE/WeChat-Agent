@@ -285,6 +285,12 @@ export function isExplicitMemoryCommand(text: string): boolean {
 /** Historical GROUP keywords that route an explicit add to the group scope. */
 export const GROUP_SCOPE_KEYWORDS = ['这个群', '本群', '群里', '以后这个群'] as const
 
+const EXPLICIT_GROUP_ADD = new RegExp(
+  `^${POLITE_PREFIX}?(?:记住|记一下|记下来|记着)[\\s，,:：]*(?:以后)?(?:本群|这个群|群里)`,
+  'u',
+)
+const PERSONAL_ONLY_ADD = /(?:只|仅)(?:记|记录|保存|存)(?:在|到|入)?我的(?:个人)?(?:资料|档案|记忆)(?:里|中)?/u
+
 const REQUESTER_LOCAL_PREFERENCE_KINDS: readonly MemoryKind[] = [
   'ADDRESS_PREFERENCE',
   'CONTENT_PREFERENCE',
@@ -1139,21 +1145,19 @@ export class MemoryService {
 
     const now = this.now()
     if (mutation.operation === 'ADD') {
-      // Historical scope routing: the group keywords decide GROUP, everything
-      // else is the requester's own personal scope. The model's `scope` field is
-      // informational only, exactly as in v02.
-      const groupScoped = GROUP_SCOPE_KEYWORDS.some((keyword) => request.question.includes(keyword))
-      const requestedScopeType: MemoryScopeType = groupScoped ? MEMORY_SCOPE_GROUP : this.personalScope(request.requesterRole)
-      const requestedContent = normalizeContentForWrite(mutation.content ?? '', requestedScopeType, request.requesterId)
-      const kind = classifyMemoryKind(requestedContent, mutation.kind)
-      const subject = classifyMemorySubject(requestedScopeType, kind, mutation.subject)
-      const scopeType = isRequesterLocalPreference(subject, kind)
-        ? this.personalScope(request.requesterRole)
-        : requestedScopeType
+      // Scope is derived from trusted role and explicit wording. A requester
+      // subject stays personal even when the fact describes this group.
+      const personalScope = this.personalScope(request.requesterRole)
+      const groupScoped = EXPLICIT_GROUP_ADD.test(request.question.trim()) &&
+        !PERSONAL_ONLY_ADD.test(request.question) &&
+        mutation.subject !== 'CURRENT_REQUESTER'
+      const scopeType = groupScoped ? MEMORY_SCOPE_GROUP : personalScope
+      const content = normalizeContentForWrite(mutation.content ?? '', scopeType, request.requesterId)
+      const kind = classifyMemoryKind(content, mutation.kind)
+      const subject = classifyMemorySubject(scopeType, kind, mutation.subject === 'GROUP' && !groupScoped ? null : mutation.subject)
       const scopeId = scopeType === MEMORY_SCOPE_GROUP
         ? request.conversationId
         : this.personalScopeId(request)
-      const content = normalizeContentForWrite(mutation.content ?? '', scopeType, request.requesterId)
       const policyRejection = memoryKindWriteRejection(kind, subject)
       if (policyRejection !== null) {
         this.emitCandidatePolicy(subject, kind, policyRejection)
@@ -1743,7 +1747,7 @@ export function mutationSystemPrompt(): string {
     + '此时输出示例为 {"operation":"ADD","target":null,"content":"我叫某个名字","scope":"OWNER"}；'
     + 'content 只写无身份标识的自然事实，例如“我叫某个名字”，不要写 wxid、Signature、requesterId、senderId、conversationId 或其他内部 ID。'
     + '“叫我妈妈”只能是 subject=CURRENT_REQUESTER、kind=ADDRESS_PREFERENCE；任何关于 Assistant 是谁、叫什么、是谁的亲属/主人/宠物的断言都必须标为 subject=ASSISTANT 的对应 ASSISTANT_* 类型，运行时会拒绝保存。'
-    + '当前请求者自己的称呼、内容或回答风格偏好必须 subject=CURRENT_REQUESTER；“这个群/本群”的整体偏好必须 subject=GROUP。scope 字段仅供解析，运行时会按请求文本和可信 requester role 决定实际范围。'
+    + '当前请求者自己的称呼、内容或回答风格偏好必须 subject=CURRENT_REQUESTER；“这个群/本群”的整体偏好必须 subject=GROUP。scope 字段仅供解析，运行时会按共享意图、主体和可信 requester role 决定实际范围。'
     + '没有候选记忆不会阻止 ADD。只有无法确定是何种记忆变更时才输出 operation=NONE。'
   )
 }
