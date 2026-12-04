@@ -1,0 +1,371 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+export const entry = 'dist/production-agent-receiver.js'
+const scripts = ['Start-Yeye.ps1', 'Start-YeyeAgent.ps1', 'Start-ReleaseAgent.ps1', 'Start-ReleaseRuntime.ps1']
+const shaPattern = /^[0-9a-f]{40}$/u
+const hashPattern = /^[0-9A-F]{64}$/u
+const checksumName = 'payload.sha256'
+const normalized = p => p.split(path.sep).join('/')
+const order = (a, b) => a < b ? -1 : a > b ? 1 : 0
+
+export function options(args, allowed, switches = []) {
+  const result = Object.create(null)
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    assert(arg.startsWith('--'), 'Expected named argument: ' + arg)
+    const key = arg.slice(2)
+    assert(!Object.hasOwn(result, key), 'Duplicate option: ' + key)
+    if (switches.includes(key)) result[key] = true
+    else {
+      assert(allowed.includes(key) && args[i + 1] && !args[i + 1].startsWith('--'), 'Invalid option: ' + key)
+      result[key] = args[++i]
+    }
+  }
+  return result
+}
+export function required(args, key) {
+  assert(args[key], 'Missing --' + key)
+  return args[key]
+}
+export const sha256 = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex').toUpperCase()
+export const json = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/u, ''))
+export const save = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' })
+export const git = (repo, ...args) => execFileSync('git', ['-C', repo, ...args], {
+  encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+})
+export function inside(child, parent) {
+  const rel = path.relative(parent, child)
+  return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep))
+}
+function disjoint(a, b) {
+  assert(!inside(a, b) && !inside(b, a), 'Overlapping release paths: ' + a + ' / ' + b)
+}
+function regular(root, rel) {
+  const file = resolveFile(root, rel)
+  assert(fs.lstatSync(file).isFile() && inside(fs.realpathSync(file), root), 'Not a regular file in the input: ' + rel)
+  return file
+}
+function resolveFile(root, rel) {
+  assert(typeof rel === 'string' && !rel.includes('\\') && !rel.includes(':') &&
+    !/[\u0000-\u001f]/u.test(rel) && rel.split('/').every(part => part && part !== '..' && part !== '.'),
+  'Unsafe relative path: ' + rel)
+  return path.join(root, rel)
+}
+function freshDirectory(input) {
+  assert(path.isAbsolute(input), 'Destination must be absolute')
+  const resolved = path.resolve(input)
+  assert(resolved !== path.parse(resolved).root, 'Destination is a volume root')
+  const parent = fs.realpathSync(path.dirname(resolved))
+  assert.equal(parent, path.dirname(resolved), 'Destination parent is not canonical')
+  assert(!fs.existsSync(resolved), 'Destination already exists: ' + resolved)
+  return resolved
+}
+export function files(root) {
+  assert(fs.lstatSync(root).isDirectory(), 'Expected a real directory: ' + root)
+  const list = fs.readdirSync(root, { recursive: true, withFileTypes: true }).map(item => {
+    assert(item.isDirectory() || item.isFile(), 'Unsupported file type: ' + item.name)
+    return item.isFile() ? normalized(path.relative(root, path.join(item.parentPath, item.name))) : null
+  }).filter(Boolean).sort(order)
+  assert.equal(new Set(list.map(p => p.toLowerCase())).size, list.length, 'Case-colliding paths')
+  for (const rel of list) resolveFile(root, rel)
+  return list
+}
+
+function digestRows(rows) {
+  return createHash('sha256').update(rows.join('\n')).digest('hex').toUpperCase()
+}
+export function buildFingerprint(source) {
+  return digestRows(['package.json', 'package-lock.json', 'LICENSE', ...['dist', 'node_modules'].flatMap(dir =>
+    files(path.join(source, dir)).map(rel => dir + '/' + rel))]
+    .map(rel => sha256(regular(source, rel)) + '  ' + rel))
+}
+export function checkSource(repo, source, commit, installed = false) {
+  assert(shaPattern.test(commit), 'Expected a full Git commit SHA')
+  assert.equal(git(repo, 'rev-parse', commit + '^{commit}').trim(), commit)
+  const expected = new Set()
+  for (const item of git(repo, 'ls-tree', '-rz', commit).split('\0').filter(Boolean)) {
+    const [, , kind, hash, name] = /^(100644|100755) (\S+) ([0-9a-f]{40})\t(.+)$/su.exec(item) ?? []
+    assert.equal(kind, 'blob', 'Unsupported Git input: ' + item)
+    const bytes = fs.readFileSync(regular(source, name))
+    const actual = createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex')
+    assert.equal(actual, hash, 'Git source bytes differ: ' + name)
+    expected.add(name)
+  }
+  for (const dirent of fs.readdirSync(source, { withFileTypes: true })) {
+    if (installed && ['dist', 'node_modules'].includes(dirent.name) && dirent.isDirectory()) continue
+    if (dirent.isFile()) assert(expected.has(dirent.name), 'Untracked build input: ' + dirent.name)
+    else {
+      assert(dirent.isDirectory(), 'Unsupported build input: ' + dirent.name)
+      for (const rel of files(path.join(source, dirent.name))) {
+        assert(expected.has(dirent.name + '/' + rel), 'Untracked build input: ' + dirent.name + '/' + rel)
+      }
+    }
+  }
+}
+
+function payload(root) {
+  const lines = fs.readFileSync(regular(root, checksumName), 'utf8').trimEnd().split(/\r?\n/u)
+  const rows = new Map()
+  for (const line of lines) {
+    const [, hash, rel] = /^([0-9A-F]{64})  (.+)$/u.exec(line) ?? []
+    assert(hash && rel !== checksumName && !rows.has(rel), 'Invalid or duplicate payload row: ' + line)
+    assert.equal(sha256(regular(root, rel)), hash, 'Payload mismatch: ' + rel)
+    rows.set(rel, hash)
+  }
+  assert.deepEqual([...rows.keys()].sort(order), files(root).filter(file => file !== checksumName), 'Payload path set differs')
+  return rows
+}
+
+function parseFields(text) {
+  return Object.fromEntries(text.trim().split(/\r?\n/u).filter(line => line.includes('=')).map(line => {
+    const index = line.indexOf('=')
+    return [line.slice(0, index), line.slice(index + 1)]
+  }))
+}
+function runtimeIdentity(root, manifest) {
+  const runtime = path.join(root, 'runtime')
+  assert.equal(manifest.RuntimeRoot, runtime)
+  const manifestPath = regular(runtime, manifest.RuntimeManifestFile)
+  const freezePath = regular(runtime, manifest.RuntimeFreezeFile)
+  const text = fs.readFileSync(manifestPath, 'utf8')
+  const [header, ...artifacts] = text.trim().split(/\r?\n\r?\n|\r?\n\s*\r?\n/u)
+  const descriptor = parseFields(header)
+  const freeze = parseFields(fs.readFileSync(freezePath, 'utf8'))
+  const hash = sha256(manifestPath)
+  assert.equal(hash, manifest.RuntimeManifestSha256)
+  assert.equal(sha256(freezePath), manifest.RuntimeFreezeSha256)
+  assert.equal(descriptor.CandidateType, 'ACCEPTANCE_CANDIDATE')
+  assert(shaPattern.test(descriptor.CreatedFromCommit))
+  assert.equal(descriptor.CreatedFromCommit, manifest.RuntimeMainSha)
+  assert.equal(freeze.CreatedFromCommit, descriptor.CreatedFromCommit)
+  assert.equal(freeze.CandidateId, descriptor.CandidateId)
+  assert.equal(freeze.ManifestSha256, hash)
+  assert(hashPattern.test(descriptor.CandidateContentSHA256))
+  assert.equal(freeze.CandidateContentSHA256, descriptor.CandidateContentSHA256)
+  assert(artifacts.length >= 16)
+  assert.equal(artifacts.length, Number(descriptor.ArtifactCount))
+  const seen = new Set()
+  for (const block of artifacts) {
+    const item = parseFields(block)
+    assert(!seen.has(item.ArtifactPath), 'Duplicate Runtime entry')
+    seen.add(item.ArtifactPath)
+    const file = regular(runtime, item.ArtifactPath)
+    assert.equal(fs.statSync(file).size, Number(item.Size), item.ArtifactPath)
+    assert.equal(sha256(file), item.SHA256, item.ArtifactPath)
+  }
+  return descriptor.CreatedFromCommit
+}
+function checkPair(root, data, expectedAgent, expectedRuntime) {
+  assert.equal(data.SchemaVersion, 1)
+  assert.equal(data.PipeName, 'WeChat-Agent-Production')
+  assert.equal(data.PairId, path.basename(root))
+  assert.equal(data.ReleaseId, data.PairId)
+  const agent = path.join(root, 'agent')
+  assert.equal(data.AgentRoot, agent)
+  assert.equal(data.AgentEntry, path.join(agent, entry))
+  assert.equal(data.BuildSourceCommit, data.AgentMainSha)
+  assert(shaPattern.test(data.AgentMainSha))
+  if (expectedAgent) assert.equal(data.AgentMainSha, expectedAgent)
+  if (expectedRuntime) assert.equal(data.RuntimeMainSha, expectedRuntime)
+  assert.equal(runtimeIdentity(root, data), data.RuntimeMainSha)
+
+  const agentFile = regular(root, 'agent-artifacts.json')
+  assert.equal(sha256(agentFile), data.AgentManifestSha256)
+  const manifest = json(agentFile)
+  assert.equal(manifest.SchemaVersion, 1)
+  assert.equal(manifest.Component, 'Agent')
+  assert.equal(manifest.PairId, data.PairId)
+  assert.equal(manifest.Protocol, data.Protocol)
+  assert.equal(manifest.Commit, data.AgentMainSha)
+  assert.equal(manifest.PairedCommit, data.RuntimeMainSha)
+  assert.equal(manifest.Entry, entry)
+  assert.equal(manifest.PackageJsonSha256, sha256(regular(agent, 'package.json')))
+  assert.equal(manifest.PackageLockSha256, sha256(regular(agent, 'package-lock.json')))
+  const dist = files(path.join(agent, 'dist')).map(rel => 'dist/' + rel)
+  assert.deepEqual(manifest.Artifacts.map(item => item.Name).sort(order), dist)
+  assert(dist.includes(entry))
+  for (const item of manifest.Artifacts) {
+    const file = regular(agent, item.Name)
+    assert.equal(fs.statSync(file).size, item.Size, item.Name)
+    assert.equal(sha256(file), item.Sha256, item.Name)
+  }
+  for (const key of ['Node', 'PowerShell', 'AgentWorkingDirectory', 'AgentDotenv', 'BaseProfile', 'ImageOverrides']) {
+    assert(path.isAbsolute(data[key]) && fs.existsSync(data[key]), 'Invalid machine configuration reference: ' + key)
+  }
+}
+function approved(root) {
+  const data = json(regular(root, 'release.json'))
+  assert(data.ReleaseKind === 'FINAL_DISK_RELEASE' && !data.IsolatedCandidate, 'Expected an approved formal pair: ' + root)
+  checkPair(root, data)
+  return { data, hashes: payload(root) }
+}
+const runtimeRows = hashes => [...hashes].filter(([rel]) => rel.startsWith('runtime/')).sort(([a], [b]) => order(a, b))
+
+export function verifyRelease(root, runtimeSource, previous, expectedAgent, expectedRuntime) {
+  const data = json(regular(root, 'release.json'))
+  assert((data.ReleaseKind === 'FINAL_DISK_RELEASE' && !data.IsolatedCandidate) ||
+    (data.ReleaseKind === 'ISOLATED_CANDIDATE' && data.IsolatedCandidate === true))
+  checkPair(root, data, expectedAgent, expectedRuntime)
+  regular(root, 'agent/LICENSE')
+  assert.equal(data.ArtifactChecksumFile, checksumName)
+  const hashes = payload(root)
+  const source = approved(runtimeSource)
+  const rollbackSource = previous === runtimeSource ? source : approved(previous)
+  assert(data.PairId !== source.data.PairId && data.PairId !== rollbackSource.data.PairId, 'Reused release ID')
+  assert.equal(data.RuntimeMainSha, source.data.RuntimeMainSha)
+  assert.equal(data.Protocol, source.data.Protocol)
+  assert.equal(data.Protocol, rollbackSource.data.Protocol)
+  assert.deepEqual(runtimeRows(hashes), runtimeRows(source.hashes))
+  const rollback = data.Rollback
+  assert.equal(rollback.ReleaseManifest, path.join(previous, 'release.json'))
+  assert.equal(rollback.ReleaseManifestSha256, sha256(rollback.ReleaseManifest))
+  assert.equal(rollback.PairId, rollbackSource.data.PairId)
+  assert.equal(rollback.AgentMainSha, rollbackSource.data.AgentMainSha)
+  assert.equal(rollback.RuntimeMainSha, rollbackSource.data.RuntimeMainSha)
+  for (const script of scripts) assert.equal(hashes.get(script), rollbackSource.hashes.get(script), script)
+  return {
+    pairId: data.PairId, agentSha: data.AgentMainSha, runtimeSha: data.RuntimeMainSha, previous, runtimeSource,
+    releaseDir: root, releaseManifestSha256: sha256(path.join(root, 'release.json')),
+    payloadSha256: sha256(path.join(root, checksumName)), rollbackSha256: rollback.ReleaseManifestSha256,
+    files: hashes.size + 1, bytes: [...hashes.keys(), checksumName].reduce((n, file) => n + fs.statSync(path.join(root, file)).size, 0),
+  }
+}
+
+function inputDirectory(args, key) {
+  return fs.realpathSync(required(args, key))
+}
+
+function verify(args) {
+  const root = inputDirectory(args, 'release')
+  const evidence = inputDirectory(args, 'evidence')
+  disjoint(root, evidence)
+  const runtimeSource = inputDirectory(args, 'runtime-source')
+  const previous = inputDirectory(args, 'previous-release')
+  disjoint(evidence, runtimeSource)
+  disjoint(evidence, previous)
+  const receipt = verifyRelease(root, runtimeSource, previous, required(args, 'expected-agent-sha'), required(args, 'expected-runtime-sha'))
+  save(path.join(evidence, 'release-verify.json'), receipt)
+  console.log(JSON.stringify(receipt))
+}
+
+function build(args) {
+  const repo = inputDirectory(args, 'repo')
+  const source = inputDirectory(args, 'source')
+  const evidence = inputDirectory(args, 'evidence')
+  const runtimeSource = inputDirectory(args, 'runtime-source')
+  const previous = inputDirectory(args, 'previous-release')
+  const target = freshDirectory(required(args, 'dest'))
+  for (const input of [repo, source, previous, runtimeSource]) {
+    disjoint(target, input)
+    disjoint(evidence, input)
+  }
+  disjoint(target, evidence)
+  const commit = required(args, 'agent-sha')
+  assert(shaPattern.test(commit))
+  const pairId = args['pair-id'] ?? path.basename(target)
+  const prefix = args.isolated ? 'yeye-slim-test-' : 'yeye-slim-final-release-'
+  assert(pairId.startsWith(prefix) && /^[a-z0-9][a-z0-9-]{10,95}$/u.test(pairId) &&
+    pairId.endsWith(commit.slice(0, 12)) && pairId === path.basename(target), 'Invalid independent pair ID')
+  const formalParent = path.dirname(previous)
+  if (args.isolated) assert(!inside(target, formalParent), 'Isolated build must be outside formal release root')
+  else {
+    assert.equal(path.dirname(target), formalParent, 'Formal build must be a new sibling of previous pair')
+    for (const ref of ['refs/heads/main', 'refs/remotes/origin/main']) assert.equal(git(repo, 'rev-parse', ref).trim(), commit)
+    assert.equal(git(repo, 'ls-remote', '--exit-code', 'origin', 'refs/heads/main').trim().split(/\s/u)[0], commit)
+  }
+  checkSource(repo, source, commit, true)
+  const tested = json(regular(evidence, 'source-test.json'))
+  assert.equal(tested.result, 'PASS')
+  assert.equal(tested.agentSha, commit)
+  assert.equal(tested.source, source)
+  assert.equal(tested.buildFingerprint, buildFingerprint(source))
+
+  const runtime = approved(runtimeSource)
+  const prior = runtimeSource === previous ? runtime : approved(previous)
+  assert.equal(runtime.data.RuntimeMainSha, required(args, 'runtime-sha'), 'Requested Runtime differs from binary provenance')
+  assert.equal(runtime.data.Protocol, prior.data.Protocol)
+  const selection = path.join(evidence, 'selection')
+  fs.mkdirSync(selection)
+  execFileSync(process.execPath, ['--experimental-import-meta-resolve',
+    fileURLToPath(new URL('./filter-dry-run.mjs', import.meta.url)), '--agent-root', source, '--out', selection], { stdio: 'inherit' })
+  const plan = json(path.join(selection, 'plan.json'))
+  assert(plan.mode === 'formal-agent-plan' && plan.selfChecksPass && plan.dependencyClosure.ok, 'Filter did not pass')
+  const rows = json(path.join(selection, 'keep-list.json'))
+  const hashLines = fs.readFileSync(path.join(selection, 'keep-sha256.txt'), 'utf8').trimEnd().split(/\r?\n/u)
+  assert.deepEqual(rows.map(item => {
+    assert(/^agent\/(?:dist\/|node_modules\/|package(?:-lock)?\.json$)/u.test(item.path))
+    const from = regular(source, item.path.slice(6))
+    assert.equal(fs.statSync(from).size, item.bytes)
+    return sha256(from) + '  ' + item.path
+  }), hashLines)
+  assert.equal(new Set(rows.map(item => item.path.toLowerCase())).size, rows.length)
+  assert(!rows.some(item => item.path === 'agent/dist/main.js' ||
+    /^agent\/dist\/.*\.test(?:-fixture)?\.js$/u.test(item.path) ||
+    /^agent\/node_modules\/(?:@wechaty\/|wechaty(?:[-/]|$))/u.test(item.path)), 'Unexpected legacy or test file')
+  assert(rows.some(item => item.path === 'agent/' + entry))
+  assert(pairId !== prior.data.PairId && pairId !== runtime.data.PairId)
+
+  // No files outside the exclusively created destination are ever replaced.
+  fs.mkdirSync(target)
+  const copy = (from, rel, expected = sha256(from)) => {
+    const to = resolveFile(target, rel)
+    fs.mkdirSync(path.dirname(to), { recursive: true })
+    fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL)
+    assert.equal(sha256(to), expected, rel)
+  }
+  for (const [index, item] of rows.entries()) copy(regular(source, item.path.slice(6)), item.path, hashLines[index].slice(0, 64))
+  copy(regular(source, 'LICENSE'), 'agent/LICENSE')
+  for (const [rel, hash] of runtimeRows(runtime.hashes)) copy(regular(runtimeSource, rel), rel, hash)
+  for (const script of scripts) copy(regular(previous, script), script, prior.hashes.get(script))
+  const agent = path.join(target, 'agent')
+  const agentManifest = path.join(target, 'agent-artifacts.json')
+  save(agentManifest, {
+    SchemaVersion: 1, PairId: pairId, Protocol: runtime.data.Protocol, Component: 'Agent',
+    Commit: commit, PairedCommit: runtime.data.RuntimeMainSha, Entry: entry,
+    PackageJsonSha256: sha256(path.join(agent, 'package.json')),
+    PackageLockSha256: sha256(path.join(agent, 'package-lock.json')),
+    Artifacts: files(path.join(agent, 'dist')).map(rel => {
+      const Name = 'dist/' + rel
+      const file = path.join(agent, Name)
+      return { Name, Size: fs.statSync(file).size, Sha256: sha256(file) }
+    }),
+  })
+  const config = prior.data
+  save(path.join(target, 'release.json'), {
+    SchemaVersion: 1, PairId: pairId, ReleaseId: pairId, Protocol: runtime.data.Protocol,
+    ReleaseKind: args.isolated ? 'ISOLATED_CANDIDATE' : 'FINAL_DISK_RELEASE',
+    ...(args.isolated ? { IsolatedCandidate: true } : {}),
+    AgentMainSha: commit, BuildSourceCommit: commit, AgentBaseSha: config.AgentMainSha,
+    RuntimeMainSha: runtime.data.RuntimeMainSha, AgentManifestSha256: sha256(agentManifest),
+    RuntimeComponentUnchanged: runtime.data.PairId, RuntimeNativeOrigin: runtime.data.RuntimeNativeOrigin,
+    RuntimeManifestFile: runtime.data.RuntimeManifestFile, RuntimeManifestSha256: runtime.data.RuntimeManifestSha256,
+    RuntimeFreezeFile: runtime.data.RuntimeFreezeFile, RuntimeFreezeSha256: runtime.data.RuntimeFreezeSha256,
+    AgentRoot: agent, AgentEntry: path.join(agent, entry), RuntimeRoot: path.join(target, 'runtime'),
+    Node: config.Node, PowerShell: config.PowerShell, AgentWorkingDirectory: config.AgentWorkingDirectory,
+    AgentDotenv: config.AgentDotenv, BaseProfile: config.BaseProfile, ImageOverrides: config.ImageOverrides,
+    PipeName: config.PipeName, Scope: config.Scope, StartupEntrypoint: 'Start-Yeye.ps1',
+    AgentDpapiEntrypoint: 'Start-YeyeAgent.ps1', ArtifactChecksumFile: checksumName,
+    ReleaseEntryScope: 'PRODUCTION_ENTRY_ONLY', LIVE_WECHAT_TEST: 'NOT_ATTEMPTED',
+    Rollback: { PairId: config.PairId, AgentMainSha: config.AgentMainSha, RuntimeMainSha: config.RuntimeMainSha,
+      ReleaseManifest: path.join(previous, 'release.json'), ReleaseManifestSha256: prior.hashes.get('release.json') },
+  })
+  fs.writeFileSync(path.join(target, 'RELEASE-NOTES.md'),
+    '# ' + pairId + '\n\nAgent ' + commit + '\n\nRuntime ' + runtime.data.RuntimeMainSha +
+    '\n\nProduction entry: agent/' + entry + '\n\nPrevious pair: ' + config.PairId + '\n', { flag: 'wx' })
+  fs.writeFileSync(path.join(target, checksumName), files(target).map(file =>
+    sha256(regular(target, file)) + '  ' + file).join('\n') + '\n', { flag: 'wx' })
+  console.log(JSON.stringify(verifyRelease(target, runtimeSource, previous, commit, runtime.data.RuntimeMainSha)))
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const [mode, ...args] = process.argv.slice(2)
+  if (mode === 'build') build(options(args, ['repo', 'source', 'agent-sha', 'runtime-sha', 'runtime-source', 'previous-release', 'pair-id', 'dest', 'evidence'], ['isolated']))
+  else if (mode === 'verify') verify(options(args, ['release', 'runtime-source', 'previous-release', 'expected-agent-sha', 'expected-runtime-sha', 'evidence']))
+  else throw new Error('Expected build or verify')
+}

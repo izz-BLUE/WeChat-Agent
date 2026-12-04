@@ -133,3 +133,71 @@ foreach ($component in 'agent', 'hook-ui') {
         ForEach-Object { '{0}:{1} {2}' -f $_.Filename, $_.LineNumber, ($_.Matches.Value -join ', ') }
 }
 ```
+
+
+## 精简配对发布
+
+正式发布从与 GitHub 一致的 Agent `main` 取完整提交 SHA。发版工具与待发布源码一起归档。`Start-Yeye.ps1` 和配对的组件启动器仍从上一验收正式包逐件复制。生产启动入口为 `agent/dist/production-agent-receiver.js`。开发入口 `dist/main.js` 与 Wechaty 依赖只供源码仓库使用，发布目录无需安装 npm 依赖。
+
+以下命令只构建和验证磁盘配对。成功后逐项核对证据，再决定是否更新桌面入口。当前配置采用 Windows x64、Node 24 和 PowerShell 7。用现有正式包清单提供机器本地 Node 和 PowerShell 路径。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$repo = 'G:\跳槽计划\项目\WeChat-Agent'
+$previous = 'E:\wxhook-artifacts\yeye-memory-p1-final-release-20261204'
+$runtimeSource = $previous
+$trusted = Get-Content -Raw -LiteralPath (Join-Path $previous 'release.json') | ConvertFrom-Json
+$node = $trusted.Node
+$pwsh = $trusted.PowerShell
+
+function Invoke-Checked([string]$program, [string[]]$arguments) {
+    & $program @arguments
+    if ($LASTEXITCODE -ne 0) { throw "COMMAND_FAILED: $program ($LASTEXITCODE)" }
+}
+
+Invoke-Checked 'git' @('-C', $repo, 'fetch', '--no-tags', 'origin')
+$sha = (git -C $repo rev-parse --verify refs/heads/main).Trim()
+if ($sha -notmatch '^[0-9a-f]{40}$') { throw 'AGENT_SHA_UNRESOLVED' }
+# Enter the SHA of the accepted Runtime binaries. If Runtime main advanced,
+# this value still comes from the chosen, verified Runtime release manifest.
+$runtimeSha = (Get-Content -Raw -LiteralPath (Join-Path $runtimeSource 'release.json') | ConvertFrom-Json).RuntimeMainSha
+$stamp = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::UtcNow, 'China Standard Time').ToString('yyyyMMdd-HHmmss')
+$pair = "yeye-slim-final-release-$stamp-$($sha.Substring(0, 12))"
+$target = Join-Path (Split-Path -Parent $previous) $pair
+$scratch = Join-Path ([IO.Path]::GetTempPath()) $pair
+$source = Join-Path $scratch 'source'
+$evidence = Join-Path $scratch 'evidence'
+$zip = Join-Path $scratch 'source.zip'
+if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $scratch)) { throw 'PAIR_EXISTS' }
+New-Item -ItemType Directory -Path $scratch,$evidence | Out-Null
+Invoke-Checked 'git' @('-C', $repo, '-c', 'core.autocrlf=false', 'archive', '--format=zip', "--output=$zip", $sha)
+Expand-Archive -LiteralPath $zip -DestinationPath $source
+
+$pack = Join-Path $source 'scripts\release\build-slim-release.mjs'
+$test = Join-Path $source 'scripts\release\test-slim-release.mjs'
+Invoke-Checked $node @($test, 'snapshot-production', '--phase', 'before', '--powershell', $pwsh, '--evidence', $evidence)
+Invoke-Checked $node @($test, 'source-test', '--repo', $repo, '--source', $source, '--agent-sha', $sha, '--evidence', $evidence)
+Invoke-Checked $node @($pack, 'build', '--repo', $repo, '--source', $source, '--agent-sha', $sha,
+    '--runtime-sha', $runtimeSha, '--runtime-source', $runtimeSource, '--previous-release', $previous,
+    '--dest', $target, '--pair-id', $pair, '--evidence', $evidence)
+Invoke-Checked $node @($pack, 'verify', '--release', $target, '--runtime-source', $runtimeSource,
+    '--previous-release', $previous, '--expected-agent-sha', $sha, '--expected-runtime-sha', $runtimeSha, '--evidence', $evidence)
+Invoke-Checked $node @($test, 'package', '--release', $target, '--runtime-source', $runtimeSource,
+    '--previous-release', $previous, '--evidence', $evidence)
+```
+
+`source-test` 在归档内执行锁定安装和完整 `npm test`。依赖安装禁用 lifecycle 脚本。测试在隔离环境中执行，使用本机测试端点和合成数据。`build` 复核 Git 源码字节及构建指纹后，按当次闭包计划复制 Agent；`verify` 独立校验全量路径集合和哈希；`package` 执行终包依赖和功能冒烟、新配对及上一正式配对的 CheckOnly。验收回执留在包外，正式包只在不存在的目标路径创建。失败包保留诊断，重试使用新的 PairId、输出目录和证据目录。
+
+要验证仍未集成的工具代码，用独立 worktree 中的脚本，将 Agent 源码仍固定为真实的测试提交。`build` 加 `--isolated`，使用 scratch 下的 `yeye-slim-test-…-<Agent SHA 前 12 位>` 目录。候选标记为 `ISOLATED_CANDIDATE`，不能用于真实桌面切换。只想分析已存在的发布包时，可直接运行 `filter-dry-run.mjs --source <releaseDir> --out <newEvidenceDir>`。
+
+### 下次启动入口与回滚
+
+正式包和验收回执确认通过、并得到切换授权后，执行下面命令。切换脚本复核回执、包清单、旧入口和发布前的进程快照。它只替换本地 Agent 包装脚本的发行路径，保留 DPAPI 和用户音色配置；同时更新 Agent 和 Hook 快捷方式，成功后回读，失败则恢复备份。备份位于 `%LOCALAPPDATA%\WeChatAgent\startup\backups\<PairId>`。真实生产进程完全由用户人工控制。
+
+```powershell
+$updater = Join-Path $source 'scripts\release\Update-YeyeDesktopEntries.ps1'
+Invoke-Checked $pwsh @('-NoProfile', '-File', $updater, '-ReleaseDir', $target,
+    '-PreviousReleaseDir', $previous, '-EvidenceDir', $evidence, '-Node', $node)
+```
+
+新包的 `Rollback` 指向上一已验收正式配对及其清单哈希；两个组件的只读回滚预检由 `package` 执行。若只需检查回滚目标，执行 `Start-Yeye.ps1 -Component Agent -Rollback -CheckOnly` 或对应的 `Runtime` 命令。实际切换和真实微信验收由用户人工完成。
