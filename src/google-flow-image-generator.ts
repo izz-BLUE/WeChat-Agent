@@ -22,7 +22,7 @@ export type FlowGenerationError =
   | 'RATE_LIMITED' | 'INSUFFICIENT_CREDITS'
 
 export type FlowCliCharged = 'no' | 'maybe' | 'yes'
-export type FlowCliNextAction = 'retry' | 'reconcile' | 'fix_input' | 'reauth' | 'retry_after' | 'none'
+export type FlowCliNextAction = 'retry' | 'reconcile' | 'fix_input' | 'reauth' | 'retry_after' | 'wait' | 'none'
 
 export interface FlowCliFailureDiagnostics {
   exitCode?: number
@@ -220,7 +220,7 @@ const CLI_ROUTES = new Set(['batchexecute:ogiZ0b', 'batchexecute:maseQ', 'batchG
 const UPLOAD_ROUTES = new Set(['batchexecute:maseQ', 'uploadImage'])
 const GENERATION_ROUTES = new Set(['batchexecute:ogiZ0b', 'batchGenerateImages'])
 const CLI_CHARGED_VALUES = new Set<FlowCliCharged>(['no', 'maybe', 'yes'])
-const CLI_NEXT_ACTIONS = new Set<FlowCliNextAction>(['retry', 'reconcile', 'fix_input', 'reauth', 'retry_after', 'none'])
+const CLI_NEXT_ACTIONS = new Set<FlowCliNextAction>(['retry', 'reconcile', 'fix_input', 'reauth', 'retry_after', 'wait', 'none'])
 const CLI_OPERATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu
 const CLI_INCIDENT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:-[0-9a-f]{10})?$/u
 const CLI_PROBLEM_TYPE = /^(?:unexpected|about:blank|https:\/\/gflow-cli\.dev\/errors\/[a-z][a-z0-9-]{0,63})$/u
@@ -352,16 +352,16 @@ function cliError(
     }
     case 3: case 8: return 'AUTH_REQUIRED'
     case 4: case 40:
-      return errorClass === undefined || errorClass === 'RateLimitError' ? 'RATE_LIMITED' : 'CLI_FAILED'
+      return errorClass === 'RateLimitError' ? 'RATE_LIMITED' : 'CLI_FAILED'
     case 5: case 41: {
-      if (errorClass !== undefined && errorClass !== 'ContentPolicyError') return 'CLI_FAILED'
+      if (errorClass !== 'ContentPolicyError') return 'CLI_FAILED'
       if (route !== undefined && UPLOAD_ROUTES.has(route)) return 'CLI_FAILED'
       return 'CONTENT_POLICY_REJECTED'
     }
     case 6: case 42: return 'NETWORK_ERROR'
     case 7: case 43: {
       if (errorClass !== 'WireFormatError' && errorClass !== 'RpcResponseUnavailableError') return 'CLI_FAILED'
-      if (route !== undefined && UPLOAD_ROUTES.has(route)) return 'CLI_FAILED'
+      if (route === undefined || !GENERATION_ROUTES.has(route)) return 'CLI_FAILED'
       if (charged === 'no') return 'CLI_FAILED'
       if (charged === 'maybe' || nextAction === 'reconcile') return 'GENERATION_RESULT_UNKNOWN'
       return 'CLI_FAILED'
@@ -369,13 +369,13 @@ function cliError(
     case 9: case 44: return 'TIMEOUT'
     case 17: return 'MODEL_UNAVAILABLE'
     case 27: {
-      if (errorClass !== undefined && errorClass !== 'MediaUploadRejectedError') return 'CLI_FAILED'
-      if (route !== undefined && GENERATION_ROUTES.has(route)) return 'CLI_FAILED'
+      if (!edit || errorClass !== 'MediaUploadRejectedError') return 'CLI_FAILED'
+      if (route === undefined || !UPLOAD_ROUTES.has(route)) return 'CLI_FAILED'
       return 'REFERENCE_UPLOAD_FAILED'
     }
     case 28: case 36: return edit ? 'EDIT_UNSUPPORTED' : 'CLI_FAILED'
     case 37:
-      return errorClass === undefined || errorClass === 'InsufficientCreditsError' ? 'INSUFFICIENT_CREDITS' : 'CLI_FAILED'
+      return errorClass === 'InsufficientCreditsError' ? 'INSUFFICIENT_CREDITS' : 'CLI_FAILED'
     default: return 'CLI_FAILED'
   }
 }

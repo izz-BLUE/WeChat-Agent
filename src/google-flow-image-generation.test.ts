@@ -659,12 +659,15 @@ async function writeTimeoutIncident(home: string, command = 't2i') {
 async function testFailureDiagnostics(directory: string): Promise<void> {
   const { generator, logPath } = fixture(directory)
   const home = join(directory, 'gflow-home')
+  const reference = join(directory, 'reference.png')
+  await writeFile(reference, PNG)
   const previousHome = process.env.GFLOW_CLI_HOME
   process.env.GFLOW_CLI_HOME = home
-  const fail = async (id: string, exitCode: number, fields: Record<string, unknown>) => {
+  const fail = async (id: string, exitCode: number, fields: Record<string, unknown>, referencePath?: string) => {
     await fakeCliFailure(logPath, exitCode, fields)
     const attempt = await generator.start(
       ROOM_A, id, DIAGNOSTIC_PROMPT, outputFile(directory, ROOM_A, id), new AbortController().signal,
+      referencePath === undefined ? undefined : { referencePath },
     )
     assert.equal(attempt.status, 'GENERATING')
     const failure = await attempt.completion
@@ -743,15 +746,53 @@ async function testFailureDiagnostics(directory: string): Promise<void> {
     assert.equal(wireUploadRoute.error, 'CLI_FAILED')
     assert.equal(wireUploadRoute.diagnostics?.route, 'batchexecute:maseQ')
 
+    // F-01: only positive GENERATION_ROUTES qualify for GENERATION_RESULT_UNKNOWN.
+    const wireBatchGen = await fail('wire-batch-gen', 7, {
+      class: 'WireFormatError', route: 'batchGenerateImages', charged: 'maybe', next_action: 'reconcile',
+    })
+    assert.equal(wireBatchGen.error, 'GENERATION_RESULT_UNKNOWN')
+    assert.equal(wireBatchGen.diagnostics?.route, 'batchGenerateImages')
+
+    for (const [id, fields] of [
+      ['wire-create-project', { class: 'WireFormatError', route: 'batchexecute:jHPbke', charged: 'maybe', next_action: 'reconcile' }],
+      ['wire-rename-project', { class: 'RpcResponseUnavailableError', route: 'batchexecute:o8DA4', charged: 'maybe', next_action: 'reconcile' }],
+      ['wire-missing-route', { class: 'WireFormatError', charged: 'maybe', next_action: 'reconcile' }],
+      ['wire-unknown-route', { class: 'WireFormatError', route: 'batchexecute:unknown', charged: 'maybe', next_action: 'reconcile' }],
+    ] as [string, Record<string, unknown>][]) {
+      const nonGen = await fail(id, 7, fields)
+      assert.equal(nonGen.error, 'CLI_FAILED', id)
+      assert.equal(nonGen.diagnostics?.errorClass, fields.class, id)
+      assert.equal(nonGen.diagnostics?.route, undefined, id)
+      assert.equal(nonGen.diagnostics?.charged, 'maybe', id)
+      assert.equal(nonGen.diagnostics?.nextAction, 'reconcile', id)
+    }
+
+    // F-04: REFERENCE_UPLOAD_FAILED requires edit=true, exact MediaUploadRejectedError, and positive UPLOAD_ROUTES.
     const uploadRejected = await fail('upload-rejected', 27, {
       class: 'MediaUploadRejectedError', type: 'https://gflow-cli.dev/errors/media-upload-rejected',
       route: 'batchexecute:maseQ', charged: 'no', next_action: 'fix_input',
-    })
+    }, reference)
     assert.equal(uploadRejected.error, 'REFERENCE_UPLOAD_FAILED')
     assert.equal(uploadRejected.diagnostics?.errorClass, 'MediaUploadRejectedError')
     assert.equal(uploadRejected.diagnostics?.route, 'batchexecute:maseQ')
     assert.equal(uploadRejected.diagnostics?.charged, 'no')
     assert.equal(uploadRejected.diagnostics?.nextAction, 'fix_input')
+
+    const uploadOnT2i = await fail('upload-on-t2i', 27, {
+      class: 'MediaUploadRejectedError', route: 'batchexecute:maseQ', charged: 'no', next_action: 'fix_input',
+    })
+    assert.equal(uploadOnT2i.error, 'CLI_FAILED')
+    assert.equal(uploadOnT2i.diagnostics?.errorClass, 'MediaUploadRejectedError')
+    assert.equal(uploadOnT2i.diagnostics?.route, 'batchexecute:maseQ')
+
+    for (const [id, fields] of [
+      ['upload-unknown-route', { class: 'MediaUploadRejectedError', route: 'batchexecute:jHPbke' }],
+      ['upload-missing-route', { class: 'MediaUploadRejectedError' }],
+      ['upload-missing-class', { route: 'batchexecute:maseQ' }],
+    ] as [string, Record<string, unknown>][]) {
+      const rejected = await fail(id, 27, fields, reference)
+      assert.equal(rejected.error, 'CLI_FAILED', id)
+    }
 
     const contentPolicy = await fail('content-policy', 5, {
       class: 'ContentPolicyError', type: 'https://gflow-cli.dev/errors/content-policy',
@@ -769,24 +810,45 @@ async function testFailureDiagnostics(directory: string): Promise<void> {
     assert.equal(rateLimited.diagnostics?.charged, 'no')
     assert.equal(rateLimited.diagnostics?.nextAction, 'retry_after')
 
+    // F-03: next_action='wait' is a valid gflow-cli 0.114.0 NextAction (InsufficientCreditsError default).
     const insufficientCredits = await fail('insufficient-credits', 37, {
       class: 'InsufficientCreditsError', type: 'https://gflow-cli.dev/errors/insufficient-credits',
-      charged: 'no', next_action: 'none',
+      charged: 'no', next_action: 'wait',
     })
     assert.equal(insufficientCredits.error, 'INSUFFICIENT_CREDITS')
     assert.equal(insufficientCredits.diagnostics?.charged, 'no')
-    assert.equal(insufficientCredits.diagnostics?.nextAction, 'none')
+    assert.equal(insufficientCredits.diagnostics?.nextAction, 'wait')
+
+    const creditsInvalidNext = await fail('credits-invalid-next', 37, {
+      class: 'InsufficientCreditsError', charged: 'no', next_action: 'wait ',
+    })
+    assert.equal(creditsInvalidNext.error, 'INSUFFICIENT_CREDITS')
+    assert.equal(creditsInvalidNext.diagnostics?.nextAction, undefined)
+
+    // F-02: missing/unknown errorClass or exit_code conflict must fall back to CLI_FAILED.
+    for (const [id, exitCode, fields] of [
+      ['policy-missing-class', 5, { route: 'batchexecute:ogiZ0b' }],
+      ['policy-unknown-class', 5, { class: 'FutureUnknownPolicyError', route: 'batchexecute:ogiZ0b' }],
+      ['policy-exit-conflict', 5, { class: 'ContentPolicyError', exit_code: 7, route: 'batchexecute:ogiZ0b' }],
+      ['policy-wire-exit-conflict', 5, { class: 'WireFormatError', exit_code: 7, route: 'batchexecute:ogiZ0b' }],
+      ['rate-missing-class', 4, {}],
+      ['credits-missing-class', 37, {}],
+    ] as [string, number, Record<string, unknown>][]) {
+      const fallback = await fail(id, exitCode, fields)
+      assert.equal(fallback.error, 'CLI_FAILED', id)
+      assert.equal(fallback.diagnostics?.errorClass, undefined, id)
+    }
 
     // Error class / exit code / route mismatches must keep raw diagnostics and fall back safely.
-    for (const [id, exitCode, fields] of [
-      ['mismatch-wire-class', 7, { class: 'ContentPolicyError', route: 'batchexecute:ogiZ0b', charged: 'maybe', next_action: 'reconcile' }],
-      ['mismatch-policy-class', 5, { class: 'WireFormatError', route: 'batchexecute:ogiZ0b' }],
-      ['mismatch-upload-class', 27, { class: 'WireFormatError', route: 'batchexecute:maseQ' }],
-      ['mismatch-upload-route', 27, { class: 'MediaUploadRejectedError', route: 'batchexecute:ogiZ0b' }],
-      ['mismatch-rate-class', 4, { class: 'WireFormatError' }],
-      ['mismatch-credits-class', 37, { class: 'RateLimitError' }],
-    ] as [string, number, Record<string, unknown>][]) {
-      const mismatch = await fail(id, exitCode, fields)
+    for (const [id, exitCode, fields, refPath] of [
+      ['mismatch-wire-class', 7, { class: 'ContentPolicyError', route: 'batchexecute:ogiZ0b', charged: 'maybe', next_action: 'reconcile' }, undefined],
+      ['mismatch-policy-class', 5, { class: 'WireFormatError', route: 'batchexecute:ogiZ0b' }, undefined],
+      ['mismatch-upload-class', 27, { class: 'WireFormatError', route: 'batchexecute:maseQ' }, reference],
+      ['mismatch-upload-route', 27, { class: 'MediaUploadRejectedError', route: 'batchexecute:ogiZ0b' }, reference],
+      ['mismatch-rate-class', 4, { class: 'WireFormatError' }, undefined],
+      ['mismatch-credits-class', 37, { class: 'RateLimitError' }, undefined],
+    ] as [string, number, Record<string, unknown>, string | undefined][]) {
+      const mismatch = await fail(id, exitCode, fields, refPath)
       assert.equal(mismatch.error, 'CLI_FAILED', id)
       assert.equal(mismatch.diagnostics?.errorClass, fields.class, id)
     }
@@ -997,10 +1059,16 @@ async function testAgentFailureDiagnostics(directory: string, incidentHome: stri
       reconciliationStatus: 'NONE', cliCharged: 'no', cliNextAction: 'retry_after',
       cliErrorClass: 'RateLimitError',
     })
+    await run('wire-create-project-i2i', true, 7, {
+      class: 'WireFormatError', route: 'batchexecute:jHPbke', charged: 'maybe', next_action: 'reconcile',
+    }, 'CLI_FAILED', /改图失败.*Google Flow 返回了错误/u, {
+      reconciliationStatus: 'PENDING_RECONCILIATION', cliCharged: 'maybe', cliNextAction: 'reconcile',
+      cliErrorClass: 'WireFormatError', cliRoute: 'unavailable',
+    })
     await run('credits-t2i', false, 37, {
-      class: 'InsufficientCreditsError', charged: 'no', next_action: 'none',
+      class: 'InsufficientCreditsError', charged: 'no', next_action: 'wait',
     }, 'INSUFFICIENT_CREDITS', /^Google Flow 返回可用积分不足，暂时无法继续生图。/u, {
-      reconciliationStatus: 'NONE', cliCharged: 'no', cliNextAction: 'none',
+      reconciliationStatus: 'NONE', cliCharged: 'no', cliNextAction: 'wait',
       cliErrorClass: 'InsufficientCreditsError',
     })
     await run('credits-i2i', true, 37, {
@@ -1015,7 +1083,7 @@ async function testAgentFailureDiagnostics(directory: string, incidentHome: stri
         cliErrorClass: 'UnexpectedError', cliOperationId: 'unavailable', cliIncidentId: 'unavailable',
       })
     assert.deepEqual((await calls(logPath)).map((args) => args[1]), [
-      't2i', 'i2i', 'i2i', 't2i', 'i2i', 'i2i', 't2i', 't2i', 'i2i', 't2i', 'i2i', 't2i',
+      't2i', 'i2i', 'i2i', 't2i', 'i2i', 'i2i', 't2i', 't2i', 'i2i', 'i2i', 't2i', 'i2i', 't2i',
     ], 'one CLI process per message')
     assert.equal(queue.size, 0)
     assert.deepEqual((await images.recentInGroup(ROOM_A)).map((image) => image.messageId), ['reference'])
