@@ -687,6 +687,109 @@ async function testFailureDiagnostics(directory: string): Promise<void> {
     assert.equal(wire.error, 'CLI_FAILED')
     assert.equal(wire.diagnostics?.errorClass, 'WireFormatError')
     assert.equal(wire.diagnostics?.route, 'batchexecute:ogiZ0b')
+    assert.equal(wire.diagnostics?.charged, undefined)
+    assert.equal(wire.diagnostics?.nextAction, undefined)
+
+    const wireReconcile = await fail('wire-reconcile', 7, {
+      class: 'WireFormatError', type: 'https://gflow-cli.dev/errors/wire-format',
+      route: 'batchexecute:ogiZ0b', charged: 'maybe', next_action: 'reconcile',
+    })
+    assert.equal(wireReconcile.error, 'GENERATION_RESULT_UNKNOWN')
+    assert.equal(wireReconcile.diagnostics?.errorClass, 'WireFormatError')
+    assert.equal(wireReconcile.diagnostics?.route, 'batchexecute:ogiZ0b')
+    assert.equal(wireReconcile.diagnostics?.charged, 'maybe')
+    assert.equal(wireReconcile.diagnostics?.nextAction, 'reconcile')
+    const wireReconcileCalls = (await calls(logPath)).length
+    assert.deepEqual(
+      await fixture(directory).generator.start(
+        ROOM_A, 'wire-reconcile', DIAGNOSTIC_PROMPT, outputFile(directory, ROOM_A, 'wire-reconcile'), new AbortController().signal,
+      ),
+      { status: 'DUPLICATE' },
+      'result-unknown task directory stays reserved across restarts',
+    )
+    assert.equal((await calls(logPath)).length, wireReconcileCalls)
+
+    const wireInvalidNext = await fail('wire-invalid-next', 7, {
+      class: 'WireFormatError', route: 'batchexecute:ogiZ0b', charged: 'maybe', next_action: 'resubmit',
+    })
+    assert.equal(wireInvalidNext.error, 'GENERATION_RESULT_UNKNOWN')
+    assert.equal(wireInvalidNext.diagnostics?.charged, 'maybe')
+    assert.equal(wireInvalidNext.diagnostics?.nextAction, undefined)
+
+    const wireInvalidCharged = await fail('wire-invalid-charged', 7, {
+      class: 'WireFormatError', route: 'batchexecute:ogiZ0b', charged: 'maybe ', next_action: 'reconcile',
+    })
+    assert.equal(wireInvalidCharged.error, 'GENERATION_RESULT_UNKNOWN')
+    assert.equal(wireInvalidCharged.diagnostics?.charged, undefined)
+    assert.equal(wireInvalidCharged.diagnostics?.nextAction, 'reconcile')
+
+    const wireNotCharged = await fail('wire-not-charged', 7, {
+      class: 'WireFormatError', route: 'batchexecute:ogiZ0b', charged: 'no', next_action: 'retry',
+    })
+    assert.equal(wireNotCharged.error, 'CLI_FAILED')
+    assert.equal(wireNotCharged.diagnostics?.charged, 'no')
+    assert.equal(wireNotCharged.diagnostics?.nextAction, 'retry')
+
+    const wireContradictoryCharged = await fail('wire-contradictory-charged', 7, {
+      class: 'WireFormatError', route: 'batchexecute:ogiZ0b', charged: 'no', next_action: 'reconcile',
+    })
+    assert.equal(wireContradictoryCharged.error, 'CLI_FAILED')
+    assert.equal(wireContradictoryCharged.diagnostics?.charged, 'no')
+    assert.equal(wireContradictoryCharged.diagnostics?.nextAction, 'reconcile')
+
+    const wireUploadRoute = await fail('wire-upload-route', 7, {
+      class: 'WireFormatError', route: 'batchexecute:maseQ', charged: 'maybe', next_action: 'reconcile',
+    })
+    assert.equal(wireUploadRoute.error, 'CLI_FAILED')
+    assert.equal(wireUploadRoute.diagnostics?.route, 'batchexecute:maseQ')
+
+    const uploadRejected = await fail('upload-rejected', 27, {
+      class: 'MediaUploadRejectedError', type: 'https://gflow-cli.dev/errors/media-upload-rejected',
+      route: 'batchexecute:maseQ', charged: 'no', next_action: 'fix_input',
+    })
+    assert.equal(uploadRejected.error, 'REFERENCE_UPLOAD_FAILED')
+    assert.equal(uploadRejected.diagnostics?.errorClass, 'MediaUploadRejectedError')
+    assert.equal(uploadRejected.diagnostics?.route, 'batchexecute:maseQ')
+    assert.equal(uploadRejected.diagnostics?.charged, 'no')
+    assert.equal(uploadRejected.diagnostics?.nextAction, 'fix_input')
+
+    const contentPolicy = await fail('content-policy', 5, {
+      class: 'ContentPolicyError', type: 'https://gflow-cli.dev/errors/content-policy',
+      route: 'batchexecute:ogiZ0b', charged: 'maybe', next_action: 'fix_input',
+    })
+    assert.equal(contentPolicy.error, 'CONTENT_POLICY_REJECTED')
+    assert.equal(contentPolicy.diagnostics?.charged, 'maybe')
+    assert.equal(contentPolicy.diagnostics?.nextAction, 'fix_input')
+
+    const rateLimited = await fail('rate-limited', 4, {
+      class: 'RateLimitError', type: 'https://gflow-cli.dev/errors/rate-limit',
+      charged: 'no', next_action: 'retry_after',
+    })
+    assert.equal(rateLimited.error, 'RATE_LIMITED')
+    assert.equal(rateLimited.diagnostics?.charged, 'no')
+    assert.equal(rateLimited.diagnostics?.nextAction, 'retry_after')
+
+    const insufficientCredits = await fail('insufficient-credits', 37, {
+      class: 'InsufficientCreditsError', type: 'https://gflow-cli.dev/errors/insufficient-credits',
+      charged: 'no', next_action: 'none',
+    })
+    assert.equal(insufficientCredits.error, 'INSUFFICIENT_CREDITS')
+    assert.equal(insufficientCredits.diagnostics?.charged, 'no')
+    assert.equal(insufficientCredits.diagnostics?.nextAction, 'none')
+
+    // Error class / exit code / route mismatches must keep raw diagnostics and fall back safely.
+    for (const [id, exitCode, fields] of [
+      ['mismatch-wire-class', 7, { class: 'ContentPolicyError', route: 'batchexecute:ogiZ0b', charged: 'maybe', next_action: 'reconcile' }],
+      ['mismatch-policy-class', 5, { class: 'WireFormatError', route: 'batchexecute:ogiZ0b' }],
+      ['mismatch-upload-class', 27, { class: 'WireFormatError', route: 'batchexecute:maseQ' }],
+      ['mismatch-upload-route', 27, { class: 'MediaUploadRejectedError', route: 'batchexecute:ogiZ0b' }],
+      ['mismatch-rate-class', 4, { class: 'WireFormatError' }],
+      ['mismatch-credits-class', 37, { class: 'RateLimitError' }],
+    ] as [string, number, Record<string, unknown>][]) {
+      const mismatch = await fail(id, exitCode, fields)
+      assert.equal(mismatch.error, 'CLI_FAILED', id)
+      assert.equal(mismatch.diagnostics?.errorClass, fields.class, id)
+    }
 
     const incident = await writeTimeoutIncident(home)
     const recovered = await fail('with-manifest', 1, { class: 'UnexpectedError', incident })
@@ -709,6 +812,7 @@ async function testFailureDiagnostics(directory: string): Promise<void> {
     const privateFields = await fail('private-fields', 1, {
       class: PRIVATE_STDOUT, type: 'https://browser.invalid/' + PRIVATE_STDOUT,
       phase: PRIVATE_STDOUT, transport: PRIVATE_STDOUT, route: PRIVATE_STDOUT,
+      charged: PRIVATE_STDOUT, next_action: PRIVATE_STDOUT,
       operation_id: randomUUID() + '\n', incident: { id: PRIVATE_STDOUT, path: outside.path },
     })
     assert.equal(privateFields.error, 'CLI_FAILED')
@@ -784,7 +888,9 @@ async function testAgentFailureDiagnostics(directory: string, incidentHome: stri
   const send = (envelope: unknown) => exchange(socket, envelope)
   const poll = () => send({ kind: 'PROACTIVE_OUTBOUND_POLL', pollId: randomUUID(), supportsImages: true })
   const run = async (id: string, edit: boolean, exitCode: number, fields: Record<string, unknown>,
-    reason: string, reply: RegExp, expected: Record<string, string>) => {
+    reason: string, reply: RegExp, expected: Record<string, string>,
+    expectedStatus: 'GENERATION_FAILED' | 'GENERATION_RESULT_UNKNOWN' = 'GENERATION_FAILED') => {
+    const beforeCalls = (await calls(logPath)).length
     await fakeCliFailure(logPath, exitCode, { ...fields, detail: PRIVATE_STDOUT, traceback: PRIVATE_STDOUT })
     const authorization = (edit ? editGrant : grant)(directory, ROOM_A, id, DIAGNOSTIC_PROMPT)
     const envelope = inbound(ROOM_A, id, (edit ? '/改图 ' : '/生图 ') + DIAGNOSTIC_PROMPT, 'MEMBER', authorization)
@@ -793,11 +899,14 @@ async function testAgentFailureDiagnostics(directory: string, incidentHome: stri
       const result = await poll()
       return result.kind === 'PROACTIVE_OUTBOUND_COMMAND' ? result : false
     })
-    assert.match(String(feedback.text), reply)
+    const feedbackText = String(feedback.text)
+    assert.match(feedbackText, reply)
+    assert.doesNotMatch(feedbackText, /WireFormatError|MediaUploadRejectedError|ContentPolicyError|RateLimitError|InsufficientCreditsError|batchexecute|exitCode|traceback/u)
     assert.equal(feedback.imagePath, undefined)
     assert.equal(feedback.groupImageGrantId, authorization.grantId)
     assert.equal((await send(envelope)).kind, 'NO_REPLY', 'a repeated message cannot resubmit the CLI')
     assert.equal((await poll()).kind, 'NO_PROACTIVE_OUTBOUND')
+    assert.equal((await calls(logPath)).length, beforeCalls + 1, 'no retry or duplicate CLI launch')
 
     const prefix = sha256Utf8(ROOM_A + '\n' + id).slice(0, 12)
     const durableLog = await readFile(persistentLog.filePath, 'utf8')
@@ -805,12 +914,12 @@ async function testAgentFailureDiagnostics(directory: string, incidentHome: stri
       const matches = lines.filter((line) => line.includes('GROUP_IMAGE_GENERATION') && line.includes('taskKeyPrefix=' + prefix))
       assert.equal(matches.length, 2, lines === consoleLines ? 'stdout' : 'persistent log')
       assert.match(matches[0]!, /status=GENERATING/u)
-      assert.match(matches[1]!, /status=GENERATION_FAILED/u)
+      assert.ok(matches[1]!.includes('status=' + expectedStatus), id + ': expected status ' + expectedStatus)
       const message = /msgIdToken=([0-9A-F]+)/u.exec(matches[0]!)?.[1]
       assert.ok(message)
       assert.equal(/msgIdToken=([0-9A-F]+)/u.exec(matches[1]!)?.[1], message)
       for (const [key, value] of Object.entries({ reason, cliExitCode: String(exitCode), ...expected })) {
-        assert.ok(matches[1]!.includes(key + '=' + value), key)
+        assert.ok(matches[1]!.includes(key + '=' + value), `${id}: expected ${key}=${value} in ${matches[1]}`)
       }
       assert.ok(!lines.some((line) => [DIAGNOSTIC_PROMPT, PRIVATE_STDOUT, PRIVATE_STDERR, incidentHome]
         .some((secret) => line.includes(secret))), 'private CLI data and incident paths must stay out of both logs')
@@ -822,6 +931,7 @@ async function testAgentFailureDiagnostics(directory: string, incidentHome: stri
     const operationId = randomUUID()
     await run('timeout-t2i', false, 1, { class: 'UnexpectedError', operation_id: operationId, incident },
       'TIMEOUT', /Flow 是否已生成尚未确认/u, {
+        reconciliationStatus: 'NONE', cliCharged: 'unavailable', cliNextAction: 'unavailable',
         cliOperationId: operationId, cliIncidentId: incident.id, cliErrorClass: 'TimeoutError',
         cliProblemType: 'unexpected', cliPhase: 'image_generation', cliTransport: 'direct_http', cliRoute: 'unavailable',
       })
@@ -831,14 +941,82 @@ async function testAgentFailureDiagnostics(directory: string, incidentHome: stri
       class: 'WireFormatError', operation_id: editOperation, incident: { id: editIncident },
       route: 'batchexecute:ogiZ0b', type: 'https://gflow-cli.dev/errors/wire-format',
     }, 'CLI_FAILED', /改图失败.*Google Flow 返回了错误/u, {
+      reconciliationStatus: 'NONE', cliCharged: 'unavailable', cliNextAction: 'unavailable',
       cliOperationId: editOperation, cliIncidentId: editIncident, cliErrorClass: 'WireFormatError',
       cliRoute: 'batchexecute:ogiZ0b', cliProblemType: 'https://gflow-cli.dev/errors/wire-format',
     })
-    await run('missing-t2i', false, 1, { class: 'UnexpectedError' },
+    // Real production incident (2026-12-06): exit 7 + WireFormatError + ogiZ0b + charged=maybe + reconcile.
+    const realIncident = randomUUID() + '-17134f43ce'
+    await run('wire-reconcile-i2i', true, 7, {
+      class: 'WireFormatError', incident: { id: realIncident }, phase: 'image_generation',
+      transport: 'direct_http', route: 'batchexecute:ogiZ0b', type: 'https://gflow-cli.dev/errors/wire-format',
+      charged: 'maybe', next_action: 'reconcile',
+    }, 'GENERATION_RESULT_UNKNOWN',
+    /^这次改图请求已提交给 Google Flow，但返回了异常响应，目前无法确认最终生成结果。暂时不会自动重新提交，以免重复生成或产生额外计费。/u, {
+      reconciliationStatus: 'PENDING_RECONCILIATION', cliCharged: 'maybe', cliNextAction: 'reconcile',
+      cliOperationId: 'unavailable', cliIncidentId: realIncident, cliErrorClass: 'WireFormatError',
+      cliPhase: 'image_generation', cliTransport: 'direct_http', cliRoute: 'batchexecute:ogiZ0b',
+      cliProblemType: 'https://gflow-cli.dev/errors/wire-format',
+    }, 'GENERATION_RESULT_UNKNOWN')
+    await run('wire-reconcile-t2i', false, 7, {
+      class: 'WireFormatError', route: 'batchexecute:ogiZ0b', charged: 'maybe', next_action: 'reconcile',
+    }, 'GENERATION_RESULT_UNKNOWN',
+    /^这次生图请求已提交给 Google Flow，但返回了异常响应，目前无法确认最终生成结果。暂时不会自动重新提交，以免重复生成或产生额外计费。/u, {
+      reconciliationStatus: 'PENDING_RECONCILIATION', cliCharged: 'maybe', cliNextAction: 'reconcile',
+      cliErrorClass: 'WireFormatError', cliRoute: 'batchexecute:ogiZ0b',
+    }, 'GENERATION_RESULT_UNKNOWN')
+    await run('upload-rejected-i2i', true, 27, {
+      class: 'MediaUploadRejectedError', route: 'batchexecute:maseQ',
+      type: 'https://gflow-cli.dev/errors/media-upload-rejected', charged: 'no', next_action: 'fix_input',
+    }, 'REFERENCE_UPLOAD_FAILED', /^参考图片上传到 Google Flow 失败，本次生成尚未开始。/u, {
+      reconciliationStatus: 'NONE', cliCharged: 'no', cliNextAction: 'fix_input',
+      cliErrorClass: 'MediaUploadRejectedError', cliRoute: 'batchexecute:maseQ',
+    })
+    await run('content-policy-i2i', true, 5, {
+      class: 'ContentPolicyError', route: 'batchexecute:ogiZ0b',
+      type: 'https://gflow-cli.dev/errors/content-policy', charged: 'maybe', next_action: 'fix_input',
+    }, 'CONTENT_POLICY_REJECTED', /^Google Flow 明确拒绝了这次改图请求，请检查请求内容是否符合生成规则。/u, {
+      reconciliationStatus: 'PENDING_RECONCILIATION', cliCharged: 'maybe', cliNextAction: 'fix_input',
+      cliErrorClass: 'ContentPolicyError', cliRoute: 'batchexecute:ogiZ0b',
+    })
+    await run('content-policy-t2i', false, 5, {
+      class: 'ContentPolicyError', route: 'batchexecute:ogiZ0b', charged: 'no', next_action: 'fix_input',
+    }, 'CONTENT_POLICY_REJECTED', /^Google Flow 明确拒绝了这次生图请求，请检查请求内容是否符合生成规则。/u, {
+      reconciliationStatus: 'NONE', cliCharged: 'no', cliNextAction: 'fix_input',
+      cliErrorClass: 'ContentPolicyError', cliRoute: 'batchexecute:ogiZ0b',
+    })
+    await run('rate-limit-t2i', false, 4, {
+      class: 'RateLimitError', charged: 'no', next_action: 'retry_after',
+    }, 'RATE_LIMITED', /^Google Flow 当前限制生图请求频率，请稍后再试。/u, {
+      reconciliationStatus: 'NONE', cliCharged: 'no', cliNextAction: 'retry_after',
+      cliErrorClass: 'RateLimitError',
+    })
+    await run('rate-limit-i2i', true, 4, {
+      class: 'RateLimitError', charged: 'no', next_action: 'retry_after',
+    }, 'RATE_LIMITED', /^Google Flow 当前限制改图请求频率，请稍后再试。/u, {
+      reconciliationStatus: 'NONE', cliCharged: 'no', cliNextAction: 'retry_after',
+      cliErrorClass: 'RateLimitError',
+    })
+    await run('credits-t2i', false, 37, {
+      class: 'InsufficientCreditsError', charged: 'no', next_action: 'none',
+    }, 'INSUFFICIENT_CREDITS', /^Google Flow 返回可用积分不足，暂时无法继续生图。/u, {
+      reconciliationStatus: 'NONE', cliCharged: 'no', cliNextAction: 'none',
+      cliErrorClass: 'InsufficientCreditsError',
+    })
+    await run('credits-i2i', true, 37, {
+      class: 'InsufficientCreditsError', charged: 'no', next_action: 'none',
+    }, 'INSUFFICIENT_CREDITS', /^Google Flow 返回可用积分不足，暂时无法继续改图。/u, {
+      reconciliationStatus: 'NONE', cliCharged: 'no', cliNextAction: 'none',
+      cliErrorClass: 'InsufficientCreditsError',
+    })
+    await run('missing-t2i', false, 1, { class: 'UnexpectedError', charged: 'bogus', next_action: 'invalid' },
       'CLI_FAILED', /生图失败.*Google Flow 返回了错误/u, {
+        reconciliationStatus: 'NONE', cliCharged: 'unavailable', cliNextAction: 'unavailable',
         cliErrorClass: 'UnexpectedError', cliOperationId: 'unavailable', cliIncidentId: 'unavailable',
       })
-    assert.deepEqual((await calls(logPath)).map((args) => args[1]), ['t2i', 'i2i', 't2i'], 'one CLI process per message')
+    assert.deepEqual((await calls(logPath)).map((args) => args[1]), [
+      't2i', 'i2i', 'i2i', 't2i', 'i2i', 'i2i', 't2i', 't2i', 'i2i', 't2i', 'i2i', 't2i',
+    ], 'one CLI process per message')
     assert.equal(queue.size, 0)
     assert.deepEqual((await images.recentInGroup(ROOM_A)).map((image) => image.messageId), ['reference'])
   } finally {

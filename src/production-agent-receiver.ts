@@ -186,6 +186,12 @@ function flowFailureReply(error: FlowGenerationError, edit: boolean): string {
     case 'MODEL_UNAVAILABLE': return `${action}失败，Google Flow 当前无法使用 Nano Banana Pro。`
     case 'NETWORK_ERROR': return `${action}失败，连接 Google Flow 时出现网络错误。`
     case 'TIMEOUT': return `${action}超时，Flow 是否已生成尚未确认。`
+    case 'GENERATION_RESULT_UNKNOWN':
+      return `这次${action}请求已提交给 Google Flow，但返回了异常响应，目前无法确认最终生成结果。暂时不会自动重新提交，以免重复生成或产生额外计费。`
+    case 'REFERENCE_UPLOAD_FAILED': return '参考图片上传到 Google Flow 失败，本次生成尚未开始。'
+    case 'CONTENT_POLICY_REJECTED': return `Google Flow 明确拒绝了这次${action}请求，请检查请求内容是否符合生成规则。`
+    case 'RATE_LIMITED': return `Google Flow 当前限制${action}请求频率，请稍后再试。`
+    case 'INSUFFICIENT_CREDITS': return `Google Flow 返回可用积分不足，暂时无法继续${action}。`
     case 'INVALID_IMAGE': return `${action}失败，Google Flow 没有返回可发送的本地图片。`
     case 'CLI_UNAVAILABLE': return `${action}失败，无法启动本地 gflow。`
     case 'STORAGE_ERROR': return `${action}失败，无法写入本地图片目录。`
@@ -1828,7 +1834,10 @@ export class ProductionChatAgent implements AgentExecutor {
     // Only the detached task waits for Flow and the existing poll/ACK lifecycle.
     void started.completion.then(async (generated) => {
       if (!generated.success) {
-        this.logGroupImageGeneration(msgIdToken, 'GENERATION_FAILED', generated.error, taskKeyPrefix, generated.diagnostics)
+        const failureStatus = generated.error === 'GENERATION_RESULT_UNKNOWN'
+          ? 'GENERATION_RESULT_UNKNOWN'
+          : 'GENERATION_FAILED'
+        this.logGroupImageGeneration(msgIdToken, failureStatus, generated.error, taskKeyPrefix, generated.diagnostics)
         feedback(flowFailureReply(generated.error, edit))
         return
       }
@@ -1921,18 +1930,23 @@ export class ProductionChatAgent implements AgentExecutor {
 
   private logGroupImageGeneration(
     msgIdToken: string,
-    status: 'GENERATING' | 'GENERATION_FAILED' | 'IMAGE_READY' | 'DISPATCHED' | 'FAILED' | 'DISPATCH_UNKNOWN',
+    status: 'GENERATING' | 'GENERATION_FAILED' | 'GENERATION_RESULT_UNKNOWN' | 'IMAGE_READY' | 'DISPATCHED' | 'FAILED' | 'DISPATCH_UNKNOWN',
     reason?: string,
     taskKeyPrefix?: string,
     diagnostics?: FlowCliFailureDiagnostics,
   ): void {
     const unavailable = 'unavailable'
+    const isFailureOutcome = status === 'GENERATION_FAILED' || status === 'GENERATION_RESULT_UNKNOWN'
+    const reconciliationRequired = diagnostics?.charged === 'maybe' ||
+      diagnostics?.nextAction === 'reconcile' ||
+      status === 'GENERATION_RESULT_UNKNOWN'
     try {
       emitDiagnostic(console.log, this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
         'GROUP_IMAGE_GENERATION', {
           msgIdToken, status, ...(reason === undefined ? {} : { reason }),
           ...(taskKeyPrefix === undefined ? {} : { taskKeyPrefix }),
-          ...(status === 'GENERATION_FAILED' ? {
+          ...(isFailureOutcome ? {
+            reconciliationStatus: reconciliationRequired ? 'PENDING_RECONCILIATION' : 'NONE',
             cliExitCode: diagnostics?.exitCode ?? unavailable,
             cliProcessErrorCode: diagnostics?.processErrorCode ?? unavailable,
             cliSignal: diagnostics?.signal ?? unavailable,
@@ -1942,6 +1956,8 @@ export class ProductionChatAgent implements AgentExecutor {
             cliPhase: diagnostics?.phase ?? unavailable,
             cliTransport: diagnostics?.transport ?? unavailable,
             cliRoute: diagnostics?.route ?? unavailable,
+            cliCharged: diagnostics?.charged ?? unavailable,
+            cliNextAction: diagnostics?.nextAction ?? unavailable,
             cliOperationId: diagnostics?.operationId ?? unavailable,
             cliIncidentId: diagnostics?.incidentId ?? unavailable,
           } : {}),

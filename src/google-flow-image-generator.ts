@@ -18,6 +18,11 @@ const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex')
 export type FlowGenerationError =
   | 'CLI_UNAVAILABLE' | 'STORAGE_ERROR' | 'PROFILE_BUSY' | 'AUTH_REQUIRED'
   | 'MODEL_UNAVAILABLE' | 'NETWORK_ERROR' | 'TIMEOUT' | 'CLI_FAILED' | 'INVALID_IMAGE' | 'EDIT_UNSUPPORTED'
+  | 'GENERATION_RESULT_UNKNOWN' | 'REFERENCE_UPLOAD_FAILED' | 'CONTENT_POLICY_REJECTED'
+  | 'RATE_LIMITED' | 'INSUFFICIENT_CREDITS'
+
+export type FlowCliCharged = 'no' | 'maybe' | 'yes'
+export type FlowCliNextAction = 'retry' | 'reconcile' | 'fix_input' | 'reauth' | 'retry_after' | 'none'
 
 export interface FlowCliFailureDiagnostics {
   exitCode?: number
@@ -29,6 +34,8 @@ export interface FlowCliFailureDiagnostics {
   phase?: string
   transport?: string
   route?: string
+  charged?: FlowCliCharged
+  nextAction?: FlowCliNextAction
   operationId?: string
   incidentId?: string
 }
@@ -159,7 +166,7 @@ export class GoogleFlowImageGenerator {
       const diagnostics = await cliFailureDiagnostics(failure, payload)
       return {
         success: false,
-        error: cliError(failure, record(payload?.error), diagnostics.errorClass, referencePath !== undefined),
+        error: cliError(failure, record(payload?.error), diagnostics, referencePath !== undefined),
         diagnostics,
       }
     }
@@ -210,6 +217,10 @@ const CLI_ERROR_CLASSES = new Set([
 const CLI_PHASES = new Set(['image_generation', 'image_batch', 'image_upscale'])
 const CLI_TRANSPORTS = new Set(['direct_http', 'ui_automation', 'bearer', 'evaluate_fetch', 'sapisidhash'])
 const CLI_ROUTES = new Set(['batchexecute:ogiZ0b', 'batchexecute:maseQ', 'batchGenerateImages', 'uploadImage'])
+const UPLOAD_ROUTES = new Set(['batchexecute:maseQ', 'uploadImage'])
+const GENERATION_ROUTES = new Set(['batchexecute:ogiZ0b', 'batchGenerateImages'])
+const CLI_CHARGED_VALUES = new Set<FlowCliCharged>(['no', 'maybe', 'yes'])
+const CLI_NEXT_ACTIONS = new Set<FlowCliNextAction>(['retry', 'reconcile', 'fix_input', 'reauth', 'retry_after', 'none'])
 const CLI_OPERATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu
 const CLI_INCIDENT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:-[0-9a-f]{10})?$/u
 const CLI_PROBLEM_TYPE = /^(?:unexpected|about:blank|https:\/\/gflow-cli\.dev\/errors\/[a-z][a-z0-9-]{0,63})$/u
@@ -230,6 +241,11 @@ function parseCliFailure(text?: string): Record<string, unknown> | undefined {
 function diagnosticValue(value: unknown, allowed: RegExp | ReadonlySet<string>): string | undefined {
   if (typeof value !== 'string' || value.trim() !== value) return undefined
   return (allowed instanceof RegExp ? allowed.test(value) : allowed.has(value)) ? value : undefined
+}
+
+function diagnosticEnum<T extends string>(value: unknown, allowed: ReadonlySet<T>): T | undefined {
+  if (typeof value !== 'string' || value.trim() !== value) return undefined
+  return allowed.has(value as T) ? value as T : undefined
 }
 
 async function readIncidentManifest(
@@ -305,17 +321,25 @@ async function cliFailureDiagnostics(
     transport: diagnosticValue(structured.transport, CLI_TRANSPORTS) ??
       (effectiveManifest ? diagnosticValue(manifest?.transport, CLI_TRANSPORTS) : undefined),
     route: diagnosticValue(structured.route, CLI_ROUTES) ?? diagnosticValue(effectiveManifest?.route, CLI_ROUTES),
+    charged: diagnosticEnum(structured.charged, CLI_CHARGED_VALUES) ??
+      diagnosticEnum(effectiveManifest?.charged, CLI_CHARGED_VALUES),
+    nextAction: diagnosticEnum(structured.next_action, CLI_NEXT_ACTIONS) ??
+      diagnosticEnum(effectiveManifest?.next_action, CLI_NEXT_ACTIONS),
     operationId: diagnosticValue(structured.operation_id, CLI_OPERATION_ID) ??
       diagnosticValue(payload.operation_id, CLI_OPERATION_ID),
   }
 }
 
 function cliError(
-  error: CliError, structured: Record<string, unknown> | undefined, errorClass: string | undefined, edit: boolean,
+  error: CliError,
+  structured: Record<string, unknown> | undefined,
+  diagnostics: FlowCliFailureDiagnostics,
+  edit: boolean,
 ): FlowGenerationError {
   if (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'EINVAL') return 'CLI_UNAVAILABLE'
   if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'CLI_FAILED'
   if (error.killed) return 'TIMEOUT'
+  const { errorClass, route, charged, nextAction } = diagnostics
   switch (Number(error.code)) {
     case 1: return errorClass === 'TimeoutError' ? 'TIMEOUT' : 'CLI_FAILED'
     case 2: case 11: {
@@ -327,10 +351,31 @@ function cliError(
       return 'CLI_FAILED'
     }
     case 3: case 8: return 'AUTH_REQUIRED'
-    case 17: return 'MODEL_UNAVAILABLE'
+    case 4: case 40:
+      return errorClass === undefined || errorClass === 'RateLimitError' ? 'RATE_LIMITED' : 'CLI_FAILED'
+    case 5: case 41: {
+      if (errorClass !== undefined && errorClass !== 'ContentPolicyError') return 'CLI_FAILED'
+      if (route !== undefined && UPLOAD_ROUTES.has(route)) return 'CLI_FAILED'
+      return 'CONTENT_POLICY_REJECTED'
+    }
     case 6: case 42: return 'NETWORK_ERROR'
+    case 7: case 43: {
+      if (errorClass !== 'WireFormatError' && errorClass !== 'RpcResponseUnavailableError') return 'CLI_FAILED'
+      if (route !== undefined && UPLOAD_ROUTES.has(route)) return 'CLI_FAILED'
+      if (charged === 'no') return 'CLI_FAILED'
+      if (charged === 'maybe' || nextAction === 'reconcile') return 'GENERATION_RESULT_UNKNOWN'
+      return 'CLI_FAILED'
+    }
     case 9: case 44: return 'TIMEOUT'
+    case 17: return 'MODEL_UNAVAILABLE'
+    case 27: {
+      if (errorClass !== undefined && errorClass !== 'MediaUploadRejectedError') return 'CLI_FAILED'
+      if (route !== undefined && GENERATION_ROUTES.has(route)) return 'CLI_FAILED'
+      return 'REFERENCE_UPLOAD_FAILED'
+    }
     case 28: case 36: return edit ? 'EDIT_UNSUPPORTED' : 'CLI_FAILED'
+    case 37:
+      return errorClass === undefined || errorClass === 'InsufficientCreditsError' ? 'INSUFFICIENT_CREDITS' : 'CLI_FAILED'
     default: return 'CLI_FAILED'
   }
 }
