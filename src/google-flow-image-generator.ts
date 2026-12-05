@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, open, stat, type FileHandle } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, resolve } from 'node:path'
+import { access, lstat, mkdir, open, realpath, stat, type FileHandle } from 'node:fs/promises'
+import { constants as osConstants, homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { ContextualImagePromptFailure, ContextualImagePromptResolution } from './group-image-creation.js'
 import { sha256Utf8 } from './outbound-delivery.js'
@@ -18,9 +19,23 @@ export type FlowGenerationError =
   | 'CLI_UNAVAILABLE' | 'STORAGE_ERROR' | 'PROFILE_BUSY' | 'AUTH_REQUIRED'
   | 'MODEL_UNAVAILABLE' | 'NETWORK_ERROR' | 'TIMEOUT' | 'CLI_FAILED' | 'INVALID_IMAGE' | 'EDIT_UNSUPPORTED'
 
+export interface FlowCliFailureDiagnostics {
+  exitCode?: number
+  processErrorCode?: string
+  signal?: string
+  killed?: boolean
+  errorClass?: string
+  problemType?: string
+  phase?: string
+  transport?: string
+  route?: string
+  operationId?: string
+  incidentId?: string
+}
+
 type FlowGenerationResult =
   | { success: true; imagePath: string; prompt: string }
-  | { success: false; error: FlowGenerationError }
+  | { success: false; error: FlowGenerationError; diagnostics?: FlowCliFailureDiagnostics }
 
 export type FlowGenerationStart =
   | { status: 'DUPLICATE' }
@@ -139,9 +154,14 @@ export class GoogleFlowImageGenerator {
       })
       stdout = result.stdout
     } catch (error) {
-      // gflow provides stable exit codes. Its stdout/stderr can contain prompt
-      // text, account details or URLs, so neither is sent to chat or logs.
-      return { success: false, error: cliError(error as CliError, referencePath !== undefined) }
+      const failure = error as CliError
+      const payload = parseCliFailure(failure.stdout)
+      const diagnostics = await cliFailureDiagnostics(failure, payload)
+      return {
+        success: false,
+        error: cliError(failure, record(payload?.error), diagnostics.errorClass, referencePath !== undefined),
+        diagnostics,
+      }
     }
 
     try {
@@ -169,21 +189,138 @@ export class GoogleFlowImageGenerator {
   }
 }
 
-type CliError = NodeJS.ErrnoException & { killed?: boolean; stdout?: string; stderr?: string }
+type CliError = Omit<NodeJS.ErrnoException, 'code'> & {
+  code?: string | number
+  signal?: string | null
+  killed?: boolean
+  stdout?: string
+  stderr?: string
+}
 
-function cliError(error: CliError, edit: boolean): FlowGenerationError {
+const CLI_ERROR_CLASSES = new Set([
+  'UnexpectedError', 'TimeoutError', 'TransportTimeoutError', 'WireFormatError', 'RpcResponseUnavailableError',
+  'FlowApiError', 'FlowAppError', 'FlowAccessUnavailableError', 'FlowHostMigratedError', 'UiModeUnavailableError',
+  'NetworkError', 'MediaDownloadError', 'ContentPolicyError', 'RateLimitError', 'InsufficientCreditsError',
+  'AuthExpiredError', 'AuthMissingError', 'AisandboxAuthError', 'FlowAccountChooserError', 'ProfileLockedError',
+  'ConfigurationError', 'ProfileAccessError', 'ProfileEngineDowngradeError', 'BrowserEngineUnavailableError',
+  'UiSelectorDriftError', 'BrowserSessionClosedError', 'RecaptchaError', 'WafRejectionError', 'MediaUploadRejectedError',
+  'MediaAttributionError', 'ReferenceNotFoundError', 'ModelModeIncompatibilityError', 'MentionIndexUnavailableError',
+  'CreditCapExceededError', 'DataStoreError', 'SecurityError',
+])
+const CLI_PHASES = new Set(['image_generation', 'image_batch', 'image_upscale'])
+const CLI_TRANSPORTS = new Set(['direct_http', 'ui_automation', 'bearer', 'evaluate_fetch', 'sapisidhash'])
+const CLI_ROUTES = new Set(['batchexecute:ogiZ0b', 'batchexecute:maseQ', 'batchGenerateImages', 'uploadImage'])
+const CLI_OPERATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu
+const CLI_INCIDENT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:-[0-9a-f]{10})?$/u
+const CLI_PROBLEM_TYPE = /^(?:unexpected|about:blank|https:\/\/gflow-cli\.dev\/errors\/[a-z][a-z0-9-]{0,63})$/u
+const MAX_INCIDENT_MANIFEST_BYTES = 16 * 1024
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+function parseCliFailure(text?: string): Record<string, unknown> | undefined {
+  try {
+    return text ? record(JSON.parse(text)) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function diagnosticValue(value: unknown, allowed: RegExp | ReadonlySet<string>): string | undefined {
+  if (typeof value !== 'string' || value.trim() !== value) return undefined
+  return (allowed instanceof RegExp ? allowed.test(value) : allowed.has(value)) ? value : undefined
+}
+
+async function readIncidentManifest(
+  reference: unknown, incidentId: string, exitCode: number,
+): Promise<Record<string, unknown> | undefined> {
+  if (typeof reference !== 'string' || !isAbsolute(reference) || resolve(reference) !== reference) return undefined
+  const home = process.env.GFLOW_CLI_HOME?.trim() || (
+    process.platform === 'win32' ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'ffroliva', 'gflow-cli')
+      : process.platform === 'darwin' ? join(homedir(), 'Library', 'Application Support', 'gflow-cli')
+        : join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'gflow-cli')
+  )
+  if (process.platform === 'win32' && (!/^[a-z]:[\\/]/iu.test(home) || !/^[a-z]:[\\/]/iu.test(reference))) return undefined
+  const [day, bundle, extra] = relative(join(home, 'incidents'), reference).split(sep)
+  if (!day || !bundle || extra !== undefined || !/^\d{4}-\d{2}-\d{2}$/u.test(day) ||
+      !new RegExp('^' + day.replaceAll('-', '') + 'T\\d{6}Z-' + incidentId + '-[0-9a-f]{6}$', 'u').test(bundle)) {
+    return undefined
+  }
+  try {
+    // Validate the actual destination, including symlinks/junctions in the incident tree.
+    const localHome = await realpath(home)
+    if (process.platform === 'win32' && !/^[a-z]:\\/iu.test(localHome)) return undefined
+    const manifestPath = await realpath(join(reference, 'manifest.json'))
+    if (relative(join(localHome, 'incidents', day, bundle, 'manifest.json'), manifestPath) !== '' ||
+        !(await lstat(manifestPath)).isFile()) return undefined
+    const file = await open(manifestPath, 'r')
+    try {
+      const info = await file.stat()
+      if (!info.isFile() || info.size > MAX_INCIDENT_MANIFEST_BYTES) return undefined
+      const buffer = Buffer.alloc(MAX_INCIDENT_MANIFEST_BYTES + 1)
+      const { bytesRead } = await file.read(buffer)
+      if (bytesRead > MAX_INCIDENT_MANIFEST_BYTES) return undefined
+      const manifest = parseCliFailure(buffer.toString('utf8', 0, bytesRead))
+      if (manifest?.schema === 'gflow-incident-v1' && manifest.incident_id === incidentId &&
+          record(manifest.error)?.exit_code === exitCode) return manifest
+    } finally {
+      await file.close()
+    }
+  } catch {
+    // A missing, invalid, or inaccessible bundle leaves the stdout diagnostics intact.
+  }
+  return undefined
+}
+
+async function cliFailureDiagnostics(
+  error: CliError, payload: Record<string, unknown> | undefined,
+): Promise<FlowCliFailureDiagnostics> {
+  const exitCode = typeof error.code === 'number' && Number.isSafeInteger(error.code) ? error.code : undefined
+  const diagnostics: FlowCliFailureDiagnostics = {
+    exitCode,
+    processErrorCode: diagnosticValue(error.code, /^[A-Z][A-Z0-9_]{1,63}$/u),
+    signal: typeof error.signal === 'string' && Object.hasOwn(osConstants.signals, error.signal) ? error.signal : undefined,
+    killed: typeof error.killed === 'boolean' ? error.killed : undefined,
+  }
+  const structured = record(payload?.error)
+  if (exitCode === undefined || payload?.status !== 'fail' || !structured ||
+      (structured.exit_code !== undefined && structured.exit_code !== exitCode)) return diagnostics
+
+  const incident = record(structured.incident)
+  const incidentId = diagnosticValue(incident?.id, CLI_INCIDENT_ID)
+  const manifest = incidentId === undefined ? undefined : await readIncidentManifest(incident?.path, incidentId, exitCode)
+  const stdoutClass = diagnosticValue(structured.class, CLI_ERROR_CLASSES)
+  const manifestError = record(manifest?.error)
+  const manifestClass = diagnosticValue(manifestError?.class, CLI_ERROR_CLASSES)
+  // The unexpected-error JSON envelope intentionally omits the underlying class.
+  const effectiveManifest = stdoutClass === undefined || stdoutClass === 'UnexpectedError' || stdoutClass === manifestClass
+    ? manifestError : undefined
+  return {
+    ...diagnostics, incidentId,
+    errorClass: diagnosticValue(effectiveManifest?.class, CLI_ERROR_CLASSES) ?? stdoutClass,
+    problemType: diagnosticValue(effectiveManifest?.problem_type, CLI_PROBLEM_TYPE) ??
+      diagnosticValue(structured.type, CLI_PROBLEM_TYPE),
+    phase: diagnosticValue(structured.phase, CLI_PHASES) ?? diagnosticValue(effectiveManifest?.phase, CLI_PHASES),
+    transport: diagnosticValue(structured.transport, CLI_TRANSPORTS) ??
+      (effectiveManifest ? diagnosticValue(manifest?.transport, CLI_TRANSPORTS) : undefined),
+    route: diagnosticValue(structured.route, CLI_ROUTES) ?? diagnosticValue(effectiveManifest?.route, CLI_ROUTES),
+    operationId: diagnosticValue(structured.operation_id, CLI_OPERATION_ID) ??
+      diagnosticValue(payload.operation_id, CLI_OPERATION_ID),
+  }
+}
+
+function cliError(
+  error: CliError, structured: Record<string, unknown> | undefined, errorClass: string | undefined, edit: boolean,
+): FlowGenerationError {
   if (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'EINVAL') return 'CLI_UNAVAILABLE'
   if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'CLI_FAILED'
   if (error.killed) return 'TIMEOUT'
   switch (Number(error.code)) {
+    case 1: return errorClass === 'TimeoutError' ? 'TIMEOUT' : 'CLI_FAILED'
     case 2: case 11: {
-      try {
-        const payload = JSON.parse(error.stdout ?? '') as { error?: { class?: unknown; type?: string } }
-        if (payload.error?.class === 'ProfileLockedError') return 'PROFILE_BUSY'
-        if (payload.error?.type?.endsWith('/no-profile')) return 'AUTH_REQUIRED'
-      } catch {
-        // Usage and launch failures may only have human-readable stderr.
-      }
+      if (structured?.class === 'ProfileLockedError') return 'PROFILE_BUSY'
+      if (typeof structured?.type === 'string' && structured.type.endsWith('/no-profile')) return 'AUTH_REQUIRED'
       if (edit && Number(error.code) === 2 && /No such (?:command|option)/iu.test(error.stderr ?? '')) {
         return 'EDIT_UNSUPPORTED'
       }
