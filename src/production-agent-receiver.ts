@@ -7,7 +7,7 @@ import {
 } from './chat.js'
 import { OwnerChatHandler } from './owner-chat-handler.js'
 import { OwnerDispatchDeliveryTracker } from './owner-dispatch-delivery.js'
-import { GoogleFlowImageGenerator, type FlowGenerationError } from './google-flow-image-generator.js'
+import { GoogleFlowImageGenerator, type FlowCliFailureDiagnostics, type FlowGenerationError } from './google-flow-image-generator.js'
 import {
   GeneratedGroupImageStore, generatedGroupImageReferencePath, readGeneratedGroupImage, type GeneratedGroupImageInput,
 } from './generated-group-images.js'
@@ -1814,7 +1814,8 @@ export class ProductionChatAgent implements AgentExecutor {
     }
 
     if (needsContext) logResolution('SUCCESS', true)
-    this.logGroupImageGeneration(msgIdToken, started.status, undefined, started.taskKey.slice(0, 12))
+    const taskKeyPrefix = started.taskKey.slice(0, 12)
+    this.logGroupImageGeneration(msgIdToken, started.status, undefined, taskKeyPrefix)
     const target = {
       conversationType: 'GROUP' as const, conversationId,
       intent: GROUP_IMAGE_GENERATION, groupImageGrantId: grant.grantId,
@@ -1827,7 +1828,7 @@ export class ProductionChatAgent implements AgentExecutor {
     // Only the detached task waits for Flow and the existing poll/ACK lifecycle.
     void started.completion.then(async (generated) => {
       if (!generated.success) {
-        this.logGroupImageGeneration(msgIdToken, 'GENERATION_FAILED', generated.error)
+        this.logGroupImageGeneration(msgIdToken, 'GENERATION_FAILED', generated.error, taskKeyPrefix, generated.diagnostics)
         feedback(flowFailureReply(generated.error, edit))
         return
       }
@@ -1923,12 +1924,31 @@ export class ProductionChatAgent implements AgentExecutor {
     status: 'GENERATING' | 'GENERATION_FAILED' | 'IMAGE_READY' | 'DISPATCHED' | 'FAILED' | 'DISPATCH_UNKNOWN',
     reason?: string,
     taskKeyPrefix?: string,
+    diagnostics?: FlowCliFailureDiagnostics,
   ): void {
-    emitDiagnostic(console.log, this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
-      'GROUP_IMAGE_GENERATION', {
-        msgIdToken, status, ...(reason === undefined ? {} : { reason }),
-        ...(taskKeyPrefix === undefined ? {} : { taskKeyPrefix }),
-      })
+    const unavailable = 'unavailable'
+    try {
+      emitDiagnostic(console.log, this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+        'GROUP_IMAGE_GENERATION', {
+          msgIdToken, status, ...(reason === undefined ? {} : { reason }),
+          ...(taskKeyPrefix === undefined ? {} : { taskKeyPrefix }),
+          ...(status === 'GENERATION_FAILED' ? {
+            cliExitCode: diagnostics?.exitCode ?? unavailable,
+            cliProcessErrorCode: diagnostics?.processErrorCode ?? unavailable,
+            cliSignal: diagnostics?.signal ?? unavailable,
+            cliKilled: diagnostics?.killed ?? unavailable,
+            cliErrorClass: diagnostics?.errorClass ?? unavailable,
+            cliProblemType: diagnostics?.problemType ?? unavailable,
+            cliPhase: diagnostics?.phase ?? unavailable,
+            cliTransport: diagnostics?.transport ?? unavailable,
+            cliRoute: diagnostics?.route ?? unavailable,
+            cliOperationId: diagnostics?.operationId ?? unavailable,
+            cliIncidentId: diagnostics?.incidentId ?? unavailable,
+          } : {}),
+        })
+    } catch {
+      // Diagnostics must not interrupt the response or enqueueing the failure feedback.
+    }
   }
 
   private async tryOwnerDispatch(

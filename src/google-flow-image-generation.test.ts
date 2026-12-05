@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access, appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createConnection, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -22,6 +22,7 @@ import {
 } from './group-image-creation.js'
 import { GROUP_IMAGE_INTENT_SYSTEM_PROMPT } from './image-intent-planner.js'
 import { sha256Utf8 } from './outbound-delivery.js'
+import { PersistentRuntimeLog } from './persistent-runtime-log.js'
 import { ProductionChatAgent } from './production-agent-receiver.js'
 import { ProductionAgentTransportServer } from './production-agent-transport.js'
 import { ProactiveGroupQueue } from './proactive-group-queue.js'
@@ -470,6 +471,10 @@ async function makeLargePng(): Promise<Buffer> {
   return bytes
 }
 
+const DIAGNOSTIC_PROMPT = 'PrivateGflowPromptMarker'
+const PRIVATE_STDERR = 'PrivateGflowStderrMarker'
+const PRIVATE_STDOUT = 'PrivateGflowStdoutMarker'
+
 async function mockGflow(logPath: string, args: string[]): Promise<void> {
   assert.equal(process.env.GFLOW_CLI_STORAGE_URI, '')
   await appendFile(logPath, JSON.stringify(args) + '\n')
@@ -483,8 +488,16 @@ async function mockGflow(logPath: string, args: string[]): Promise<void> {
       return
     }
   }
+  if (prompt?.startsWith(DIAGNOSTIC_PROMPT)) {
+    const failure = JSON.parse(await readFile(logPath + '.failure.json', 'utf8')) as { exitCode: number; payload: unknown }
+    console.log(JSON.stringify(failure.payload))
+    process.stderr.write(PRIVATE_STDERR + '\n')
+    process.exitCode = failure.exitCode
+    return
+  }
   if (prompt === 'auth' || prompt === 'network' || prompt === 'model-exit' || prompt === 'error') {
     process.stderr.write('synthetic private CLI diagnostic\n')
+    if (prompt === 'error') console.log('not JSON')
     process.exitCode = { auth: 8, network: 6, 'model-exit': 17, error: 1 }[prompt]
     return
   }
@@ -592,7 +605,18 @@ async function testCli(directory: string): Promise<void> {
   for (const [prompt, error] of Object.entries(failures)) {
     const attempt = await start(prompt, prompt)
     assert.equal(attempt.status, 'GENERATING')
-    assert.deepEqual(await attempt.completion, { success: false, error }, prompt)
+    const failure = await attempt.completion
+    assert.equal(failure.success, false, prompt)
+    assert.equal(failure.error, error, prompt)
+    if (prompt === 'timeout') {
+      assert.equal(failure.diagnostics?.killed, true)
+      assert.equal(failure.diagnostics?.signal, 'SIGTERM')
+      assert.equal(failure.diagnostics?.exitCode, undefined)
+    }
+    if (prompt === 'error') {
+      assert.equal(failure.diagnostics?.exitCode, 1)
+      assert.equal(failure.diagnostics?.errorClass, undefined)
+    }
   }
   const restarted = fixture(directory).generator
   assert.deepEqual(await start('timeout', 'timeout', restarted), { status: 'DUPLICATE' })
@@ -602,7 +626,99 @@ async function testCli(directory: string): Promise<void> {
   const unavailable = fixture(directory, 1_200, join(directory, 'missing-gflow.exe')).generator
   const cannotStart = await start('missing-exe', '猫', unavailable)
   assert.equal(cannotStart.status, 'GENERATING')
-  assert.deepEqual(await cannotStart.completion, { success: false, error: 'CLI_UNAVAILABLE' })
+  const launchFailure = await cannotStart.completion
+  assert.equal(launchFailure.success, false)
+  assert.equal(launchFailure.error, 'CLI_UNAVAILABLE')
+  assert.equal(launchFailure.diagnostics?.processErrorCode, 'ENOENT')
+  assert.equal(launchFailure.diagnostics?.exitCode, undefined)
+}
+
+function fakeCliFailure(logPath: string, exitCode: number, fields: Record<string, unknown>): Promise<void> {
+  return writeFile(logPath + '.failure.json', JSON.stringify({
+    exitCode, payload: { status: 'fail', error: { exit_code: exitCode, ...fields } },
+  }))
+}
+
+const INCIDENT_DAY = '2026-07-07'
+const INCIDENT_STAMP = '20260707T010203Z'
+
+async function writeTimeoutIncident(home: string, command = 't2i') {
+  const id = randomUUID() + '-a12b34c56d'
+  const bundle = join(home, 'incidents', INCIDENT_DAY, INCIDENT_STAMP + '-' + id + '-a1b2c3')
+  await mkdir(bundle, { recursive: true })
+  await writeFile(join(bundle, 'manifest.json'), JSON.stringify({
+    schema: 'gflow-incident-v1', incident_id: id, command: 'image ' + command, cli_version: '0.110.0',
+    transport: 'direct_http', error: {
+      class: 'TimeoutError', problem_type: 'unexpected', phase: 'image_generation', route: '',
+      exit_code: 1, retryable: false, detail: PRIVATE_STDOUT,
+    },
+  }))
+  return { id, path: bundle }
+}
+
+async function testFailureDiagnostics(directory: string): Promise<void> {
+  const { generator, logPath } = fixture(directory)
+  const home = join(directory, 'gflow-home')
+  const previousHome = process.env.GFLOW_CLI_HOME
+  process.env.GFLOW_CLI_HOME = home
+  const fail = async (id: string, exitCode: number, fields: Record<string, unknown>) => {
+    await fakeCliFailure(logPath, exitCode, fields)
+    const attempt = await generator.start(
+      ROOM_A, id, DIAGNOSTIC_PROMPT, outputFile(directory, ROOM_A, id), new AbortController().signal,
+    )
+    assert.equal(attempt.status, 'GENERATING')
+    const failure = await attempt.completion
+    assert.equal(failure.success, false)
+    assert.equal(failure.diagnostics?.exitCode, exitCode)
+    return failure
+  }
+  try {
+    const ordinary = await fail('unexpected', 1, { class: 'UnexpectedError' })
+    assert.equal(ordinary.error, 'CLI_FAILED')
+    assert.equal(ordinary.diagnostics?.errorClass, 'UnexpectedError')
+    assert.equal(ordinary.diagnostics?.operationId, undefined)
+    assert.equal(ordinary.diagnostics?.incidentId, undefined)
+
+    const structured = await fail('structured-timeout', 1, { class: 'TimeoutError' })
+    assert.equal(structured.error, 'TIMEOUT')
+    const wire = await fail('wire', 7, {
+      class: 'WireFormatError', type: 'https://gflow-cli.dev/errors/wire-format', route: 'batchexecute:ogiZ0b',
+    })
+    assert.equal(wire.error, 'CLI_FAILED')
+    assert.equal(wire.diagnostics?.errorClass, 'WireFormatError')
+    assert.equal(wire.diagnostics?.route, 'batchexecute:ogiZ0b')
+
+    const incident = await writeTimeoutIncident(home)
+    const recovered = await fail('with-manifest', 1, { class: 'UnexpectedError', incident })
+    assert.equal(recovered.error, 'TIMEOUT')
+    assert.equal(recovered.diagnostics?.errorClass, 'TimeoutError')
+    assert.equal(recovered.diagnostics?.phase, 'image_generation')
+    assert.equal(recovered.diagnostics?.problemType, 'unexpected')
+    assert.equal(recovered.diagnostics?.transport, 'direct_http')
+    assert.equal(recovered.diagnostics?.incidentId, incident.id)
+    assert.equal(recovered.diagnostics?.route, undefined)
+
+    const outside = await writeTimeoutIncident(join(directory, 'outside'))
+    const rejected = await fail('outside-manifest', 1, { class: 'UnexpectedError', incident: outside })
+    assert.equal(rejected.error, 'CLI_FAILED')
+    const linked = join(home, 'incidents', INCIDENT_DAY, basename(outside.path))
+    await symlink(outside.path, linked, process.platform === 'win32' ? 'junction' : 'dir')
+    const escaped = await fail('linked-manifest', 1, { class: 'UnexpectedError', incident: { id: outside.id, path: linked } })
+    assert.equal(escaped.error, 'CLI_FAILED')
+
+    const privateFields = await fail('private-fields', 1, {
+      class: PRIVATE_STDOUT, type: 'https://browser.invalid/' + PRIVATE_STDOUT,
+      phase: PRIVATE_STDOUT, transport: PRIVATE_STDOUT, route: PRIVATE_STDOUT,
+      operation_id: randomUUID() + '\n', incident: { id: PRIVATE_STDOUT, path: outside.path },
+    })
+    assert.equal(privateFields.error, 'CLI_FAILED')
+    assert.deepEqual(Object.fromEntries(Object.entries(privateFields.diagnostics!).filter(([, value]) => value !== undefined)),
+      { exitCode: 1, killed: false })
+    await testAgentFailureDiagnostics(await mkdtemp(join(directory, 'agent-')), home)
+  } finally {
+    if (previousHome === undefined) delete process.env.GFLOW_CLI_HOME
+    else process.env.GFLOW_CLI_HOME = previousHome
+  }
 }
 
 function inbound(conversationId: string, msgId: string, prompt: string, role: 'OWNER' | 'MEMBER' = 'OWNER', groupImageGeneration?: unknown) {
@@ -641,6 +757,96 @@ function exchange(socket: Socket, envelope: unknown): Promise<Record<string, unk
     socket.once('error', finish)
     socket.write(JSON.stringify(envelope) + '\n')
   })
+}
+
+async function testAgentFailureDiagnostics(directory: string, incidentHome: string): Promise<void> {
+  const { generator, logPath } = fixture(directory)
+  const images = new GeneratedGroupImageStore()
+  const reference = outputFile(directory, ROOM_A, 'reference')
+  await mkdir(dirname(reference), { recursive: true })
+  await writeFile(reference, PNG)
+  await images.recordGenerated({
+    conversationId: ROOM_A, messageId: 'reference', requesterId: 'synthetic-member',
+    originalPrompt: '参考图', finalPrompt: '参考图', imagePath: reference,
+  })
+  images.observeDispatch(ROOM_A, reference, 'DISPATCHED')
+  const persistentLog = new PersistentRuntimeLog({ directory, fileBaseName: 'gflow-failure-agent' })
+  const chat = {} as ChatService
+  const queue = new ProactiveGroupQueue()
+  const agent = new ProductionChatAgent(chat, {
+    googleFlowImageGenerator: generator, proactiveQueue: queue, generatedGroupImageStore: images, persistentLog,
+  })
+  const server = new ProductionAgentTransportServer({ pipeName: 'gflow-failure-test-' + randomUUID(), agent })
+  await server.start()
+  const socket = createConnection(server.endpoint).setEncoding('utf8')
+  const consoleLines: string[] = []
+  const consoleLog = mock.method(console, 'log', (...args: unknown[]) => { consoleLines.push(args.join(' ')) })
+  const send = (envelope: unknown) => exchange(socket, envelope)
+  const poll = () => send({ kind: 'PROACTIVE_OUTBOUND_POLL', pollId: randomUUID(), supportsImages: true })
+  const run = async (id: string, edit: boolean, exitCode: number, fields: Record<string, unknown>,
+    reason: string, reply: RegExp, expected: Record<string, string>) => {
+    await fakeCliFailure(logPath, exitCode, { ...fields, detail: PRIVATE_STDOUT, traceback: PRIVATE_STDOUT })
+    const authorization = (edit ? editGrant : grant)(directory, ROOM_A, id, DIAGNOSTIC_PROMPT)
+    const envelope = inbound(ROOM_A, id, (edit ? '/改图 ' : '/生图 ') + DIAGNOSTIC_PROMPT, 'MEMBER', authorization)
+    assert.match(String((await send(envelope)).text), edit ? /正在用 Google Flow 改图/u : /正在用 Google Flow 生图/u)
+    const feedback = await waitFor(async () => {
+      const result = await poll()
+      return result.kind === 'PROACTIVE_OUTBOUND_COMMAND' ? result : false
+    })
+    assert.match(String(feedback.text), reply)
+    assert.equal(feedback.imagePath, undefined)
+    assert.equal(feedback.groupImageGrantId, authorization.grantId)
+    assert.equal((await send(envelope)).kind, 'NO_REPLY', 'a repeated message cannot resubmit the CLI')
+    assert.equal((await poll()).kind, 'NO_PROACTIVE_OUTBOUND')
+
+    const prefix = sha256Utf8(ROOM_A + '\n' + id).slice(0, 12)
+    const durableLog = await readFile(persistentLog.filePath, 'utf8')
+    for (const lines of [consoleLines, durableLog.split('\n')]) {
+      const matches = lines.filter((line) => line.includes('GROUP_IMAGE_GENERATION') && line.includes('taskKeyPrefix=' + prefix))
+      assert.equal(matches.length, 2, lines === consoleLines ? 'stdout' : 'persistent log')
+      assert.match(matches[0]!, /status=GENERATING/u)
+      assert.match(matches[1]!, /status=GENERATION_FAILED/u)
+      const message = /msgIdToken=([0-9A-F]+)/u.exec(matches[0]!)?.[1]
+      assert.ok(message)
+      assert.equal(/msgIdToken=([0-9A-F]+)/u.exec(matches[1]!)?.[1], message)
+      for (const [key, value] of Object.entries({ reason, cliExitCode: String(exitCode), ...expected })) {
+        assert.ok(matches[1]!.includes(key + '=' + value), key)
+      }
+      assert.ok(!lines.some((line) => [DIAGNOSTIC_PROMPT, PRIVATE_STDOUT, PRIVATE_STDERR, incidentHome]
+        .some((secret) => line.includes(secret))), 'private CLI data and incident paths must stay out of both logs')
+      assert.ok(!lines.some((line) => line.includes('GROUP_IMAGE_GENERATION') && line.includes('status=IMAGE_READY')))
+    }
+  }
+  try {
+    const incident = await writeTimeoutIncident(incidentHome)
+    const operationId = randomUUID()
+    await run('timeout-t2i', false, 1, { class: 'UnexpectedError', operation_id: operationId, incident },
+      'TIMEOUT', /Flow 是否已生成尚未确认/u, {
+        cliOperationId: operationId, cliIncidentId: incident.id, cliErrorClass: 'TimeoutError',
+        cliProblemType: 'unexpected', cliPhase: 'image_generation', cliTransport: 'direct_http', cliRoute: 'unavailable',
+      })
+    const editOperation = randomUUID()
+    const editIncident = randomUUID() + '-a12b34c56d'
+    await run('wire-i2i', true, 7, {
+      class: 'WireFormatError', operation_id: editOperation, incident: { id: editIncident },
+      route: 'batchexecute:ogiZ0b', type: 'https://gflow-cli.dev/errors/wire-format',
+    }, 'CLI_FAILED', /改图失败.*Google Flow 返回了错误/u, {
+      cliOperationId: editOperation, cliIncidentId: editIncident, cliErrorClass: 'WireFormatError',
+      cliRoute: 'batchexecute:ogiZ0b', cliProblemType: 'https://gflow-cli.dev/errors/wire-format',
+    })
+    await run('missing-t2i', false, 1, { class: 'UnexpectedError' },
+      'CLI_FAILED', /生图失败.*Google Flow 返回了错误/u, {
+        cliErrorClass: 'UnexpectedError', cliOperationId: 'unavailable', cliIncidentId: 'unavailable',
+      })
+    assert.deepEqual((await calls(logPath)).map((args) => args[1]), ['t2i', 'i2i', 't2i'], 'one CLI process per message')
+    assert.equal(queue.size, 0)
+    assert.deepEqual((await images.recentInGroup(ROOM_A)).map((image) => image.messageId), ['reference'])
+  } finally {
+    consoleLog.mock.restore()
+    socket.destroy()
+    await server.stop()
+    persistentLog.dispose()
+  }
 }
 
 async function testGroupFlow(directory: string): Promise<void> {
@@ -1209,6 +1415,7 @@ if (process.argv[2] === '--mock-gflow') {
     testYeyeSelfReference()
     await testSceneAwareImagePrompt()
     await testCli(cliDirectory)
+    await testFailureDiagnostics(await mkdtemp(join(cliDirectory, 'diagnostics-')))
     await testGroupFlow(groupDirectory)
     await testContextAndVision(await mkdtemp(join(groupDirectory, 'creation-')))
     await testContextualGeneration(await mkdtemp(join(groupDirectory, 'contextual-')))
