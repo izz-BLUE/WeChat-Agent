@@ -91,8 +91,28 @@ const UNTRUSTED_CREATOR_RELATIONSHIP_SYNTAX_PATTERN = new RegExp(
   'gu',
 )
 const ASSISTANT_PASSIVE_CREATOR_ACTION_PATTERN = new RegExp(
-  `(?:^|${SENTENCE_SEPARATOR})\\s*(?:我|椰椰)\\s*(?:是|由)\\s*[^，,。！？!?；;\\n]{1,40}\\s*(?:开发|创造|制作|编写|写|做|发明)(?:出来)?(?:了|的)?(?=$|${SENTENCE_SEPARATOR}|[，,])`,
+  `(?:^|${SENTENCE_SEPARATOR})\\s*(我|椰椰)\\s*(是|由)\\s*([^，,。！？!?；;\\n]{1,40}?)\\s*(开发|创造|制作|编写|写|做|发明)((?:出来)?(?:了|的)?)(?=$|${SENTENCE_SEPARATOR}|[，,])`,
   'gu',
+)
+/**
+ * Tight human occupation boundary used only to avoid false positives on
+ * first-person role statements ("我是做前端开发的", "我是前端开发",
+ * "我是从事软件开发的"). Assistant passive creator claims — including
+ * suffixless claims ("我是张三开发"), resultative passives ("开发出来的"),
+ * creator verbs ("创造/发明"), noun-prefix collisions ("学长/学校/研究生/负责人"),
+ * and bare AI/platform/system subjects ("我是AI开发的", "我是平台开发的") —
+ * stay intercepted.
+ */
+const SELF_OCCUPATION_CORE_DOMAIN_TOKEN = '(?:前端|后端|全栈|游戏|软件|算法|客户端|服务端|移动端|移动|网页|网站|小程序|嵌入式|桌面端|桌面|底层|内核|驱动|数据|测试|运维|安全|芯片|硬件|Web|App|iOS|Android|鸿蒙|Java|Python|Go|Golang|C\\+\\+|Rust|Node|JS|TS|TypeScript|PHP|Unity|Unreal|UE|影视|视频|音频|音乐|动画|动漫|后期|平面|美术|内容)'
+const SELF_OCCUPATION_VERB_ONLY_DOMAIN_TOKEN = '(?:人工智能|AI|大模型|Agent|系统|平台|中台|引擎|工具)'
+const SELF_OCCUPATION_DOMAIN_SUFFIX = '(?:方向|领域|相关|工程|程序|产品|项目|服务|架构|技术|研发|端)?'
+const SELF_OCCUPATION_BARE_DOMAIN_PATTERN = new RegExp(
+  `^(?:${SELF_OCCUPATION_CORE_DOMAIN_TOKEN}(?:\\s*[/、&+\\-]?\\s*${SELF_OCCUPATION_CORE_DOMAIN_TOKEN})*)${SELF_OCCUPATION_DOMAIN_SUFFIX}$`,
+  'iu',
+)
+const SELF_OCCUPATION_WITH_WORK_VERB_PATTERN = new RegExp(
+  `^(?:做|搞|从事|专攻|专注)\\s*(?:(?:${SELF_OCCUPATION_CORE_DOMAIN_TOKEN}|${SELF_OCCUPATION_VERB_ONLY_DOMAIN_TOKEN})(?:\\s*[/、&+\\-]?\\s*(?:${SELF_OCCUPATION_CORE_DOMAIN_TOKEN}|${SELF_OCCUPATION_VERB_ONLY_DOMAIN_TOKEN}))*)${SELF_OCCUPATION_DOMAIN_SUFFIX}$`,
+  'iu',
 )
 const CREATOR_TO_ASSISTANT_ACTION_PATTERN = new RegExp(
   `(?:^|${SENTENCE_SEPARATOR})\\s*[^，,。！？!?；;\\n]{1,40}\\s*(?:开发|创造|制作|编写|写|做|发明)(?:了|的)?\\s*(?:我|你|椰椰)(?=$|${SENTENCE_SEPARATOR}|[，,])`,
@@ -257,6 +277,38 @@ function isExplicitlyFictional(sentence: string): boolean {
   return FICTIONAL_BOUNDARY_PATTERN.test(sentence)
 }
 
+function isSelfOccupationPassiveFalsePositive(
+  subject: string,
+  copula: string,
+  agent: string,
+  verb: string,
+  passiveSuffix: string,
+): boolean {
+  if (subject !== '我' || copula !== '是') return false
+  if (verb !== '开发' && verb !== '制作') return false
+  if (passiveSuffix !== '' && passiveSuffix !== '的') return false
+  const normalizedAgent = agent.trim()
+  if (normalizedAgent.length === 0 || normalizedAgent.includes('的')) return false
+  if (normalizedAgent === '做' || normalizedAgent === '搞') return passiveSuffix === '的'
+  return SELF_OCCUPATION_WITH_WORK_VERB_PATTERN.test(normalizedAgent) ||
+    SELF_OCCUPATION_BARE_DOMAIN_PATTERN.test(normalizedAgent)
+}
+
+function hasAssistantPassiveCreatorAction(sentence: string): boolean {
+  ASSISTANT_PASSIVE_CREATOR_ACTION_PATTERN.lastIndex = 0
+  for (const match of sentence.matchAll(ASSISTANT_PASSIVE_CREATOR_ACTION_PATTERN)) {
+    const subject = match[1] ?? ''
+    const copula = match[2] ?? ''
+    const agent = match[3] ?? ''
+    const verb = match[4] ?? ''
+    const passiveSuffix = match[5] ?? ''
+    if (!isSelfOccupationPassiveFalsePositive(subject, copula, agent, verb, passiveSuffix)) {
+      return true
+    }
+  }
+  return false
+}
+
 function relationshipClaimCount(text: string): number {
   let count = 0
   for (const sentence of sentences(text)) {
@@ -273,8 +325,7 @@ function relationshipClaimCount(text: string): number {
     if (CREATOR_RELATIONSHIP_SYNTAX_PATTERN.test(sentence)) count += 1
     UNTRUSTED_CREATOR_RELATIONSHIP_SYNTAX_PATTERN.lastIndex = 0
     if (UNTRUSTED_CREATOR_RELATIONSHIP_SYNTAX_PATTERN.test(sentence)) count += 1
-    ASSISTANT_PASSIVE_CREATOR_ACTION_PATTERN.lastIndex = 0
-    if (ASSISTANT_PASSIVE_CREATOR_ACTION_PATTERN.test(sentence)) count += 1
+    if (hasAssistantPassiveCreatorAction(sentence)) count += 1
     CREATOR_TO_ASSISTANT_ACTION_PATTERN.lastIndex = 0
     if (CREATOR_TO_ASSISTANT_ACTION_PATTERN.test(sentence)) count += 1
     INSTRUCTION_RELATIONSHIP_ASSERTION_PATTERN.lastIndex = 0

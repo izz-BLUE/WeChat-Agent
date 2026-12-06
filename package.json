@@ -38,6 +38,8 @@
     "test:memory-evidence-accumulator": "npm run build && node dist/memory-evidence-accumulator.test.js",
     "test:memory-temporal": "npm run build && node dist/memory-temporal-supersession.test.js",
     "test:memory-acceptance": "npm run build && node dist/memory-acceptance.test.js",
+    "eval:memory-v1": "npm run build && node dist/memory-quality-eval-v1.js",
+    "test:memory-eval-v1": "npm run build && node dist/memory-quality-eval-v1.test.js",
     "test:memory-remember": "npm run build && node dist/memory-remember-regression.test.js",
     "test:mutation-provider": "npm run build && node dist/mutation-provider-compatibility.test.js",
     "test:self-identity-role": "npm run build && node dist/self-identity-role-regression.test.js",

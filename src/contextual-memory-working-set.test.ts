@@ -1701,6 +1701,107 @@ async function testSameTextDifferentEventIsPreserved(): Promise<void> {
   }
 }
 
+/** P1-C: Per-scope candidate budgeting prevents high-volume GROUP records from starving PERSONAL facts. */
+async function testScopedEligibleRetrievalPreventsGroupFromStarvingPersonal(): Promise<void> {
+  const harness = createHarness()
+  try {
+    seed(harness.store, {
+      memoryId: 'personal-pubg',
+      scopeType: 'MEMBER',
+      scopeId: REQUESTER_A,
+      content: '我喜欢玩 PUBG',
+      updatedAt: FIXED_NOW,
+    })
+    seed(harness.store, {
+      memoryId: 'personal-photo',
+      scopeType: 'MEMBER',
+      scopeId: REQUESTER_A,
+      content: '我周末喜欢拍胶片摄影',
+      updatedAt: FIXED_NOW + 1,
+    })
+    seed(harness.store, {
+      memoryId: 'other-member-fact',
+      scopeType: 'MEMBER',
+      scopeId: REQUESTER_B,
+      content: '小满喜欢玩 Apex',
+      updatedAt: FIXED_NOW + 500,
+    })
+    seed(harness.store, {
+      memoryId: 'owner-personal-fact',
+      scopeType: 'OWNER',
+      scopeId: OWNER_ID,
+      content: '老板喜欢喝乌龙茶',
+      updatedAt: FIXED_NOW + 501,
+    })
+    seed(harness.store, {
+      memoryId: 'other-group-fact',
+      scopeType: 'GROUP',
+      scopeId: ROOM_B,
+      content: '隔壁群约定周五开会',
+      updatedAt: FIXED_NOW + 502,
+    })
+    seed(harness.store, {
+      memoryId: 'private-group-fact',
+      scopeType: 'GROUP',
+      scopeId: ROOM_A,
+      content: '本群私有保密记录',
+      visibility: 'PRIVATE',
+      updatedAt: FIXED_NOW + 503,
+    })
+    seed(harness.store, {
+      memoryId: 'deleted-personal-fact',
+      scopeType: 'MEMBER',
+      scopeId: REQUESTER_A,
+      content: '已删除的旧兴趣',
+      updatedAt: FIXED_NOW + 504,
+    })
+    assert(harness.store.delete('deleted-personal-fact', FIXED_NOW + 505), 'failed to soft-delete personal record')
+
+    for (let index = 1; index <= 30; index += 1) {
+      seed(harness.store, {
+        memoryId: `group-noise-${index.toString().padStart(2, '0')}`,
+        scopeType: 'GROUP',
+        scopeId: ROOM_A,
+        content: index === 1
+          ? '本群项目代号是 Apollo'
+          : `群活动记录第 ${index} 号：周末桌游聚会纪要`,
+        updatedAt: FIXED_NOW + 10 + index,
+      })
+    }
+
+    const items = await retrieveItems(harness, { question: '我平时喜欢玩什么游戏？PUBG 和摄影还有群项目代号 Apollo' })
+    const texts = contents(items)
+    assert(texts.includes('我喜欢玩 PUBG'), 'older personal fact was starved by 30 newer GROUP records')
+    assert(texts.includes('我周末喜欢拍胶片摄影'), 'second personal fact was not recalled')
+    assert(texts.includes('本群项目代号是 Apollo'), 'relevant older GROUP memory was lost during scoped merge')
+    assert(items.some((item) => item.scope === 'GROUP'), 'GROUP recall broke when preserving PERSONAL recall')
+
+    assert(!texts.includes('小满喜欢玩 Apex'), 'other MEMBER record leaked')
+    assert(!texts.includes('老板喜欢喝乌龙茶'), 'OWNER record leaked to MEMBER')
+    assert(!texts.includes('隔壁群约定周五开会'), 'cross-group record leaked')
+    assert(!texts.includes('本群私有保密记录'), 'PRIVATE record leaked into GROUP')
+    assert(!texts.includes('已删除的旧兴趣'), 'soft-deleted record entered working set')
+    assert(items.length <= MAX_WORKING_MEMORIES, `working set exceeded MAX_WORKING_MEMORIES: ${items.length}`)
+    const totalChars = texts.reduce((sum, text) => sum + text.length, 0)
+    assert(totalChars <= MAX_WORKING_MEMORY_CHARS, `working set exceeded MAX_WORKING_MEMORY_CHARS: ${totalChars}`)
+
+    const line = workingSetLine(harness)
+    assert(Number(fieldOf(line, 'eligibleCount')) <= 30, `eligibleCount exceeded MEMORY_ELIGIBLE_LIMIT: ${line}`)
+
+    const ownerItems = await retrieveItems(harness, {
+      requesterId: OWNER_ID,
+      requesterRole: 'OWNER',
+      question: '我喜欢喝什么茶？群项目代号是啥？',
+    })
+    const ownerTexts = contents(ownerItems)
+    assert(ownerTexts.includes('老板喜欢喝乌龙茶'), 'OWNER own personal memory was starved by 30 GROUP records')
+    assert(ownerTexts.includes('本群项目代号是 Apollo'), 'OWNER lost GROUP memory recall')
+    assert(!ownerTexts.includes('我喜欢玩 PUBG'), 'MEMBER personal memory leaked into OWNER scope')
+  } finally {
+    harness.restore()
+  }
+}
+
 // ------------------------------------------------------------------ execution
 
 const CASES: Array<[string, () => Promise<void>]> = [
@@ -1732,6 +1833,7 @@ const CASES: Array<[string, () => Promise<void>]> = [
   ['case23-explicit-remember-still-writes', testExplicitRememberStillWritesOwnerMemory],
   ['case22-ambient-passive-regression', testGroupAmbientPassiveRegression],
   ['case24-working-set-never-carries-unauthorized', testWorkingSetNeverCarriesUnauthorizedRecords],
+  ['case25-scoped-eligible-prevents-group-starving-personal', testScopedEligibleRetrievalPreventsGroupFromStarvingPersonal],
 ]
 
 let failures = 0

@@ -83,6 +83,7 @@ import type { MentionState } from './agent-adapter.js'
 import {
   buildAuthorizedMemoryWorkingSet,
   emitMemoryWorkingSet,
+  orderForBudget,
   scopeClassOf,
   type AuthorizedMemoryWorkingSet,
 } from './authorized-memory-working-set.js'
@@ -123,6 +124,8 @@ import {
 export const MEMORY_AUTO_FLUSH_BATCH_SIZE = 8
 export const MEMORY_CHAT_FLUSH_MINIMUM = 3
 export const MEMORY_ELIGIBLE_LIMIT = 30
+export const MEMORY_PERSONAL_ELIGIBLE_RESERVE = 20
+export const MEMORY_GROUP_ELIGIBLE_RESERVE = 10
 export const MEMORY_FINAL_LIMIT = 4
 export const MEMORY_MAX_PENDING_MESSAGES = 32
 export const MEMORY_TIMER_INTERVAL_MS = 5 * 60 * 1000
@@ -958,12 +961,24 @@ export class MemoryService {
       personalScopeId: this.personalScopeId(request),
       legacyMemberConversationId: request.requesterRole === 'MEMBER' ? request.conversationId : undefined,
     }
-    // Step 1: deterministic authorization/scope/visibility filtering. Everything
-    // downstream of this line can only ever see records this request may read.
-    const eligible = this.filterRequesterScopedRecords(
-      this.readableRecords(this.store.retrieve(this.groupRetrievalRules(request), MEMORY_ELIGIBLE_LIMIT)),
-      request,
+    // Step 1: deterministic authorization/scope/visibility filtering, retrieved
+    // per scope so high-volume GROUP records cannot starve PERSONAL records (or
+    // vice versa) before the working set sees them. Total eligible stays capped
+    // at MEMORY_ELIGIBLE_LIMIT.
+    const personalCandidates = orderForBudget(
+      request.question,
+      this.filterRequesterScopedRecords(
+        this.readableRecords(this.store.retrieve(this.personalScopeRules(request), MEMORY_ELIGIBLE_LIMIT)),
+        request,
+      ),
+      identityContext,
     )
+    const groupCandidates = orderForBudget(
+      request.question,
+      this.readableRecords(this.store.retrieve([this.groupScopeRule(request)], MEMORY_ELIGIBLE_LIMIT)),
+      identityContext,
+    )
+    const eligible = mergeScopedEligible(personalCandidates, groupCandidates, MEMORY_ELIGIBLE_LIMIT)
     const personalCount = eligible.filter((record) => scopeClassOf(record) === 'PERSONAL').length
     const groupCount = eligible.length - personalCount
 
@@ -1239,14 +1254,39 @@ export class MemoryService {
     }
 
     if (mutation.operation === 'UPDATE') {
-      const content = normalizeContentForWrite(mutation.content ?? '', candidate.scopeType, request.requesterId)
-      const kind = classifyMemoryKind(content, mutation.kind ?? candidate.kind)
-      const subject = classifyMemorySubject(candidate.scopeType, kind, mutation.subject ?? candidate.subject)
-      const policyRejection = memoryKindWriteRejection(kind, subject)
-      if (policyRejection !== null) {
-        this.emitCandidatePolicy(subject, kind, policyRejection)
-        this.emit('MEMORY_WRITE', { scope: candidate.scopeType, visibility: 'SHARED', result: 'FAIL', reason: policyRejection })
+      const normalizedRaw = normalizeContentForWrite(mutation.content ?? '', candidate.scopeType, request.requesterId)
+      let content = normalizedRaw
+      let kind = classifyMemoryKind(content, mutation.kind ?? candidate.kind)
+      let subject = classifyMemorySubject(candidate.scopeType, kind, mutation.subject ?? candidate.subject)
+      // Enforce authoritative write policy BEFORE any ADDRESS_PREFERENCE
+      // normalization so ASSISTANT_* / THIRD_PARTY_ASSERTION payloads can
+      // never be coerced into an owner address update.
+      const initialPolicyRejection = memoryKindWriteRejection(kind, subject)
+      if (initialPolicyRejection !== null) {
+        this.emitCandidatePolicy(subject, kind, initialPolicyRejection)
+        this.emit('MEMORY_WRITE', { scope: candidate.scopeType, visibility: 'SHARED', result: 'FAIL', reason: initialPolicyRejection })
         return { handled: true, reply: MEMORY_WRITE_FAILURE_REPLY }
+      }
+      const updatesOwnerAddress = candidate.scopeType === MEMORY_SCOPE_OWNER &&
+        (candidate.subject === undefined || candidate.subject === 'CURRENT_REQUESTER') &&
+        subject === 'CURRENT_REQUESTER' &&
+        (candidate.kind === 'ADDRESS_PREFERENCE' || kind === 'ADDRESS_PREFERENCE')
+      if (updatesOwnerAddress) {
+        const parsedAddress = parseUpdatedAddressPreference(normalizedRaw)
+        if (parsedAddress.outcome !== 'MATCH') {
+          const reason = parsedAddress.outcome === 'REJECT' ? parsedAddress.reason : 'EMPTY_FACT'
+          this.emit('MEMORY_WRITE', { scope: candidate.scopeType, visibility: 'SHARED', result: 'FAIL', reason })
+          return { handled: true, reply: MEMORY_WRITE_FAILURE_REPLY }
+        }
+        content = parsedAddress.nickname
+        kind = classifyMemoryKind(content, 'ADDRESS_PREFERENCE')
+        subject = classifyMemorySubject(candidate.scopeType, kind, 'CURRENT_REQUESTER')
+        const postPolicyRejection = memoryKindWriteRejection(kind, subject)
+        if (postPolicyRejection !== null) {
+          this.emitCandidatePolicy(subject, kind, postPolicyRejection)
+          this.emit('MEMORY_WRITE', { scope: candidate.scopeType, visibility: 'SHARED', result: 'FAIL', reason: postPolicyRejection })
+          return { handled: true, reply: MEMORY_WRITE_FAILURE_REPLY }
+        }
       }
       const rejection = validateContent(content, [request.requesterId, request.conversationId])
       if (rejection !== null) {
@@ -1260,6 +1300,9 @@ export class MemoryService {
       const updated = this.store.update(candidate.memoryId, content, now, kind, subject, evidence)
       this.emit('MEMORY_WRITE', { scope: candidate.scopeType, visibility: 'SHARED', result: updated ? 'WRITTEN' : 'FAILED' })
       if (updated) {
+        if (candidate.kind === 'ADDRESS_PREFERENCE' || kind === 'ADDRESS_PREFERENCE') {
+          this.invalidatePendingPreferenceEvidence(request, 'ADDRESS')
+        }
         this.emitMemoryEvidence({
           origin: 'EXPLICIT_OWNER',
           evidenceType: evidence.evidenceType,
@@ -1274,6 +1317,9 @@ export class MemoryService {
     }
 
     const deleted = this.store.delete(candidate.memoryId, now)
+    if (deleted && candidate.kind === 'ADDRESS_PREFERENCE') {
+      this.invalidatePendingPreferenceEvidence(request, 'ADDRESS')
+    }
     this.emit('MEMORY_WRITE', { scope: candidate.scopeType, visibility: 'SHARED', result: deleted ? 'WRITTEN' : 'FAILED' })
     this.emit('MEMORY_TRIGGER', { trigger: 'EXPLICIT_REMEMBER', role: request.requesterRole, result: deleted ? 'PASS' : 'FAIL' })
     return { handled: true, reply: deleted ? '忘掉了。' : '这条记忆没有删除成功。' }
@@ -1587,11 +1633,8 @@ export class MemoryService {
     return { rejection: 'INSUFFICIENT_EVIDENCE' }
   }
 
-  private groupRetrievalRules(request: MemoryReadRequest): MemoryAccessRule[] {
-    return [
-      { scopeType: MEMORY_SCOPE_GROUP, scopeId: request.conversationId, visibility: 'SHARED' },
-      ...this.personalScopeRules(request),
-    ]
+  private groupScopeRule(request: Pick<MemoryReadRequest, 'conversationId'>): MemoryAccessRule {
+    return { scopeType: MEMORY_SCOPE_GROUP, scopeId: request.conversationId, visibility: 'SHARED' }
   }
 
   private hasSelfDeclaredAddressPreferenceEvidence(
@@ -1940,8 +1983,50 @@ const MUTATION_UPDATE_PREFIX = new RegExp(`^${POLITE_PREFIX}?(?:修改|更新|�
 const MUTATION_UPDATE_VERB = new RegExp(UPDATE_VERB, 'u')
 const SIMPLE_SELF_NAME = /^我叫\s*(.+)$/u
 const MUTATION_NAME_ATTRIBUTE = new RegExp(`^${MEMORY_NAME_ATTRIBUTE}$`, 'u')
+const MUTATION_ADDRESS_ATTRIBUTE = /^(?:称呼|昵称)$/u
+const EXPLICIT_ADDRESS_UPDATE_PREFIX = /^(?:(?:请|麻烦|帮我)?(?:以后)?(?:叫|喊|称呼)我|我叫|我是|(?:我|咱)的?(?:名字|姓名|称呼|昵称)(?:是|叫|为))\s*/u
 const MUTATION_PRIOR_TARGET = /^(?:把)?(?:我)?(?:之前|上次|原来|以前|刚刚|刚才)(?:让你记住|说过要记住|记住|保存|记|说|存|提)(?:的|过)(.+)$/u
 const MUTATION_DEICTIC_TARGET = /^(?:把)?(?:(?:这条|那条)?记忆|(?:我)?(?:之前|刚才|上次|以前)(?:让你)?(?:记住|记|保存)的(?:这条|那条|内容|记忆))?$/u
+
+function mergeScopedEligible(
+  personal: readonly MemoryRecord[],
+  group: readonly MemoryRecord[],
+  limit: number,
+): MemoryRecord[] {
+  const personalQuota = Math.min(personal.length, MEMORY_PERSONAL_ELIGIBLE_RESERVE)
+  const groupQuota = Math.min(group.length, MEMORY_GROUP_ELIGIBLE_RESERVE)
+  const remaining = Math.max(0, limit - personalQuota - groupQuota)
+  const extraPersonal = Math.min(personal.length - personalQuota, remaining)
+  const extraGroup = Math.min(group.length - groupQuota, remaining - extraPersonal)
+  return [
+    ...personal.slice(0, personalQuota + extraPersonal),
+    ...group.slice(0, groupQuota + extraGroup),
+  ]
+}
+
+function parseUpdatedAddressPreference(content: string) {
+  const trimmed = MemoryText.normalize(content)
+  if (trimmed.length === 0) {
+    return { outcome: 'MISS' as const }
+  }
+  const direct = parseSelfAddressPreference(trimmed)
+  const parsed = direct.outcome !== 'MISS'
+    ? direct
+    : (() => {
+        const stripped = trimmed.replace(EXPLICIT_ADDRESS_UPDATE_PREFIX, '').trim()
+        return stripped.length === 0 ? { outcome: 'MISS' as const } : parseSelfAddressPreference(`叫我${stripped}`)
+      })()
+  if (parsed.outcome !== 'MATCH') {
+    return parsed
+  }
+  // Hard round-trip contract: any nickname persisted via UPDATE must be
+  // readable verbatim through the authoritative stored-address reader.
+  const canonical = normalizeStoredSelfAddressPreference(parsed.nickname)
+  if (canonical === null || canonical !== parsed.nickname) {
+    return { outcome: 'REJECT' as const, reason: 'INVALID_NICKNAME' as const }
+  }
+  return { outcome: 'MATCH' as const, nickname: canonical }
+}
 
 function normalizeMutationTarget(text: string): string {
   return MemoryText.normalize(text).replace(/[。！!]+$/u, '').trim()
@@ -1959,7 +2044,8 @@ function findExplicitMutationTargets(
   const attribute = specified?.[1] ?? (operation === 'UPDATE' ? MUTATION_ATTRIBUTE_UPDATE : MUTATION_PRIOR_ATTRIBUTE).exec(target)?.[1]
   if (attribute !== undefined) {
     const targetsName = MUTATION_NAME_ATTRIBUTE.test(attribute)
-    return authorized.filter((record) => {
+    const targetsAddress = MUTATION_ADDRESS_ATTRIBUTE.test(attribute)
+    const attributeMatches = authorized.filter((record) => {
       if (record.scopeType !== MEMORY_SCOPE_OWNER || (record.subject !== undefined && record.subject !== 'CURRENT_REQUESTER')) return false
       const content = normalizeMutationTarget(record.content)
       const stored = MUTATION_ATTRIBUTE_VALUE.exec(content)
@@ -1969,6 +2055,23 @@ function findExplicitMutationTargets(
       const value = stored?.[2] ?? selfName?.[1]
       return matchesAttribute && (specified === null || value?.trim() === specified[2]?.trim())
     })
+    if (!targetsName && !targetsAddress) {
+      return attributeMatches
+    }
+    const addressMatches = authorized.filter((record) => {
+      if (record.scopeType !== MEMORY_SCOPE_OWNER ||
+          (record.subject !== undefined && record.subject !== 'CURRENT_REQUESTER') ||
+          record.kind !== 'ADDRESS_PREFERENCE') {
+        return false
+      }
+      const value = normalizeStoredSelfAddressPreference(record.content)
+      return value !== null && (specified === null || value === specified[2]?.trim())
+    })
+    if (targetsAddress) {
+      const seenIds = new Set(attributeMatches.map((record) => record.memoryId))
+      return [...attributeMatches, ...addressMatches.filter((record) => !seenIds.has(record.memoryId))]
+    }
+    return attributeMatches.length > 0 ? attributeMatches : addressMatches
   }
 
   if (MUTATION_DEICTIC_TARGET.test(target)) return [...authorized]
