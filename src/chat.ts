@@ -53,7 +53,7 @@ import { applyGroupRequesterAddress, resolveGroupRequesterAddress } from './grou
 import { formatRequesterRuntimeFacts, type RequesterRuntimeContext } from './requester-runtime.js'
 import { preferredAddressNameFromMemory } from './requester-profile.js'
 import { normalizeStoredSelfAddressPreference } from './self-address-preference.js'
-import { identityToken } from './identity-observer.js'
+import { identityToken, messageIdToken } from './identity-observer.js'
 import { isRequestDeadlineExceeded, type RequestDeadline, withRequestDeadline } from './request-deadline.js'
 import { parseProviderCacheUsage, type ProviderPhase } from './provider-cache-usage.js'
 import {
@@ -95,6 +95,56 @@ export interface MemoryPromptItem {
   scope: 'PERSONAL' | 'GROUP'
   content: string
   kind?: import('./assistant-identity.js').MemoryKind
+}
+
+/**
+ * READ PATH V2 — one aggregated per-prompt diagnostic.
+ *
+ * `MEMORY_WORKING_SET.includedCount` counts the items the request is authorized
+ * to carry. It is not the number of memory lines the provider actually received,
+ * because a PERSONAL `ADDRESS_PREFERENCE` never renders in
+ * `[Authorized Personal Memory]` — it is carried by the requester profile
+ * section instead. This event closes that gap with counts only: no memory
+ * content, no prompt text, no identity.
+ */
+export const MEMORY_PROMPT_INJECTION_EVENT = 'MEMORY_PROMPT_INJECTION'
+
+/**
+ * READ PATH V2 — which part of a prompt the counts describe.
+ *
+ * `AUTHORIZED_MEMORY_SECTIONS` is the ordinary answer prompt: it carries both
+ * authorized memory lists and the requester profile.
+ * `REQUESTER_CONTEXT_ONLY` is the grounding-repair prompt, which deliberately
+ * carries no memory list; the only memory-derived value it can carry is the
+ * requester profile's self-declared address. Reporting the mode keeps "zero
+ * selected items" from being read as "the prompt had no memory surface at all".
+ */
+export type MemoryPromptSurface = 'AUTHORIZED_MEMORY_SECTIONS' | 'REQUESTER_CONTEXT_ONLY'
+
+export interface MemoryPromptInjectionCounts {
+  /** Which prompt surface these counts describe. */
+  memorySurface: MemoryPromptSurface
+  /** Items in the working set for this scope class. */
+  personalSelectedCount: number
+  groupSelectedCount: number
+  /** Items that actually produced a line in the corresponding memory section. */
+  personalRenderedCount: number
+  groupRenderedCount: number
+  /**
+   * PERSONAL address preferences that provably reached the requester profile:
+   * the profile section rendered for this turn AND the address it renders is the
+   * working-set value (resolved through `resolvePreferredAddress`, which requires
+   * either no runtime-supplied address or the caller stating the memory
+   * provenance).
+   */
+  addressPreferenceRoutedToProfileCount: number
+  /**
+   * PERSONAL address preferences that the memory section skipped and the
+   * profile provably did NOT carry (no profile section this turn, a runtime
+   * address took precedence, or the stored values conflicted). This is the
+   * honest field; it does not claim the preference was delivered anywhere.
+   */
+  addressPreferenceExcludedFromMemorySectionCount: number
 }
 
 export interface ChatWebSearchContext {
@@ -212,9 +262,11 @@ function emitProviderCacheUsage(
   userContent: string,
   msgIdToken: string,
   sink: PersistentRuntimeLogSink | undefined,
+  requestId?: string,
 ): void {
   const usage = parseProviderCacheUsage(response)
   emitDiagnostic((line: string) => console.log(line), sink, 'PROVIDER_CACHE_USAGE', {
+    ...(requestId === undefined ? {} : { requestId }),
     phase,
     model,
     promptTokens: usage.promptTokens,
@@ -932,6 +984,38 @@ function currentRequesterSpeakerToken(request: ChatRequestContext, question: Gro
     : undefined
 }
 
+/**
+ * READ PATH V2 — the single resolution of the address the requester profile
+ * renders, plus whether that value came from the working set.
+ *
+ * The precedence is unchanged (runtime-supplied name first, then the one
+ * self-declared address in memory). `fromMemory` exists only so the diagnostic
+ * can state "this preference reached the profile" as a fact instead of assuming
+ * it from the memory section having skipped the line.
+ */
+interface PreferredAddressResolution {
+  name: string | null
+  fromMemory: boolean
+}
+
+function resolvePreferredAddress(request: ChatRequestContext): PreferredAddressResolution {
+  const runtimeName = normalizeStoredSelfAddressPreference(request.requesterRuntime?.preferredAddressName ?? '')
+  const memoryName = preferredAddressNameFromMemory(request.memory)
+  if (runtimeName === null) {
+    // No runtime-supplied address, so the profile's value can only have come
+    // from the working set.
+    return { name: memoryName, fromMemory: memoryName !== null }
+  }
+  // A runtime-supplied address only counts as memory-derived when the caller
+  // states that provenance (the receiver sets MEMORY_SELF_DECLARED exactly when
+  // it resolved the value from authorized personal memory) AND the value equals
+  // what the working set would produce. Anything else is a runtime value the
+  // profile prefers over memory, so the memory preference was not carried.
+  const fromMemory = request.requesterRuntime?.preferredAddressSource === 'MEMORY_SELF_DECLARED' &&
+    memoryName !== null && memoryName === runtimeName
+  return { name: runtimeName, fromMemory }
+}
+
 function currentRequesterPromptSection(
   question: GroupMessage,
   speakerToken: string | undefined,
@@ -941,8 +1025,8 @@ function currentRequesterPromptSection(
   if (speakerToken === undefined) return ''
   const displayName = sanitizePublicDisplayName(question.publicDisplayName) ??
     sanitizePublicDisplayName(request.requesterRuntime?.publicDisplayName)
-  const preferredAddressName = normalizeStoredSelfAddressPreference(request.requesterRuntime?.preferredAddressName ?? '') ??
-    preferredAddressNameFromMemory(request.memory)
+  const preferredAddress = resolvePreferredAddress(request)
+  const preferredAddressName = preferredAddress.name
   const preferredAddressSource = preferredAddressName === null ? 'NONE' : 'MEMORY_SELF_DECLARED'
   const renderedDisplayName = displayName === null || presentation === undefined
     ? displayName
@@ -1022,6 +1106,77 @@ function memorySection(items: readonly MemoryPromptItem[] | undefined, scope: Me
     return [`- 群内共享记录：${item.content}`]
   })
   return rendered.length === 0 ? '（无）' : rendered.join('\n')
+}
+
+/**
+ * READ PATH V2 — counts what `memorySection` and the requester profile actually
+ * render, using the same two predicates those functions use.
+ *
+ * `personalRenderedCount` mirrors the `kind !== 'ADDRESS_PREFERENCE'` branch;
+ * GROUP renders every item, so `groupRenderedCount === groupSelectedCount` by
+ * construction. The address-preference split is only claimed when the profile
+ * section exists for this turn AND the name it renders is the working-set value,
+ * which is the point at which a PERSONAL address preference is provably carried.
+ */
+function countMemoryPromptInjection(
+  items: readonly MemoryPromptItem[] | undefined,
+  preferredAddress: PreferredAddressResolution,
+  requesterProfileRendered: boolean,
+): MemoryPromptInjectionCounts {
+  const all = items ?? []
+  const personal = all.filter((item) => item.scope === 'PERSONAL')
+  const group = all.filter((item) => item.scope === 'GROUP')
+  const personalAddressPreferences = personal.filter((item) => item.kind === 'ADDRESS_PREFERENCE')
+  const routed = requesterProfileRendered && preferredAddress.fromMemory && preferredAddress.name !== null
+    ? personalAddressPreferences.filter((item) =>
+        normalizeStoredSelfAddressPreference(item.content) === preferredAddress.name).length
+    : 0
+  return {
+    memorySurface: 'AUTHORIZED_MEMORY_SECTIONS',
+    personalSelectedCount: personal.length,
+    groupSelectedCount: group.length,
+    personalRenderedCount: personal.length - personalAddressPreferences.length,
+    groupRenderedCount: group.length,
+    addressPreferenceRoutedToProfileCount: routed,
+    addressPreferenceExcludedFromMemorySectionCount: personalAddressPreferences.length - routed,
+  }
+}
+
+/**
+ * READ PATH V2 — the same accounting for a prompt that has no authorized memory
+ * sections at all.
+ *
+ * The grounding-repair prompt is built by `buildWebGroundingRepairUserPrompt`,
+ * which never renders `[Authorized Personal Memory]` / `[Authorized Group
+ * Memory]`. It can still carry one memory-derived value: the requester profile's
+ * self-declared address, injected through `groupSpeakerAttributionContext`. That
+ * is reported here and nothing else: list counts stay zero, so the same fact is
+ * never counted twice as both a memory line and a requester field, and no
+ * runtime-only field is claimed to be long-term memory.
+ */
+function countRequesterContextMemoryInjection(
+  items: readonly MemoryPromptItem[] | undefined,
+  preferredAddress: PreferredAddressResolution,
+  requesterContextRendered: boolean,
+): MemoryPromptInjectionCounts {
+  const preferences = (items ?? []).filter((item) =>
+    item.scope === 'PERSONAL' && item.kind === 'ADDRESS_PREFERENCE')
+  const carried = requesterContextRendered && preferredAddress.fromMemory && preferredAddress.name !== null
+    ? preferences.filter((item) =>
+        normalizeStoredSelfAddressPreference(item.content) === preferredAddress.name).length
+    : 0
+  return {
+    memorySurface: 'REQUESTER_CONTEXT_ONLY',
+    personalSelectedCount: 0,
+    groupSelectedCount: 0,
+    personalRenderedCount: 0,
+    groupRenderedCount: 0,
+    addressPreferenceRoutedToProfileCount: carried,
+    // No memory section exists in this prompt, so nothing can be "excluded from"
+    // one. The preference either reached the requester context or was never in
+    // this prompt's surface at all.
+    addressPreferenceExcludedFromMemorySectionCount: 0,
+  }
 }
 
 function webSearchSection(webSearch: ChatRequestContext['webSearch']): string {
@@ -1251,6 +1406,13 @@ export function buildUserPrompt(
   question: GroupMessage,
   request: ChatRequestContext,
   presentationOverride?: PublicSpeakerPresentation,
+  /**
+   * READ PATH V2 — receives the render counts for this exact prompt, for the
+   * caller to emit with its own correlation id and phase. Absent for every
+   * call site that does not want the diagnostic; the prompt text itself is
+   * identical either way.
+   */
+  onMemoryInjection?: (counts: MemoryPromptInjectionCounts) => void,
 ): string {
   if (request.surface === 'OWNER_CHAT') {
     const transcript = JSON.stringify(request.ownerChatRecentContext ?? [])
@@ -1347,6 +1509,11 @@ export function buildUserPrompt(
   // must render before the per-message group transcript, and the current request
   // stays near the tail. Ordering is the only lever here; every section keeps its
   // content and its trust markers, and the OWNER_CHAT branch is untouched.
+  onMemoryInjection?.(countMemoryPromptInjection(
+    request.memory,
+    resolvePreferredAddress(request),
+    requesterToken !== undefined,
+  ))
   return `${requesterSection.length > 0 ? `${requesterSection}\n\n` : ''}` +
     `[Authorized Personal Memory]\n${memorySection(request.memory, 'PERSONAL')}\n\n` +
     `[Authorized Group Memory]\n${memorySection(request.memory, 'GROUP')}\n\n` +
@@ -1391,8 +1558,9 @@ function rewriteUserPrompt(
   request: ChatRequestContext,
   draft: string,
   presentation: PublicSpeakerPresentation,
+  onMemoryInjection?: (counts: MemoryPromptInjectionCounts) => void,
 ): string {
-  return `${buildUserPrompt(context, question, request, presentation)}\n\n[需改写的草稿]\n${draft}\n\n只输出改写后的中文回复。`
+  return `${buildUserPrompt(context, question, request, presentation, onMemoryInjection)}\n\n[需改写的草稿]\n${draft}\n\n只输出改写后的中文回复。`
 }
 
 function redactGroundingRepairValue(value: string, forbiddenValues: readonly string[]): string {
@@ -1449,6 +1617,20 @@ function buildWebGroundingRepairUserPrompt(
     `\n\n[Current Final Answer: UNTRUSTED_DRAFT]\n${redactGroundingRepairValue(draft, forbiddenValues)}\n[End Current Final Answer]\n\n请只输出修复后的自然中文正文。`
 }
 
+/**
+ * READ PATH V2 — Owner Chat's own correlation id.
+ *
+ * The local UI sends a request UUID that is simultaneously the business id of
+ * this chat message, so it must keep driving `messageId` (and therefore the
+ * `msgIdToken`). It must never become a log field: it is the operator's raw
+ * request identifier. The diagnostic id is derived from it through the existing
+ * domain-separated HMAC rule, so one request still maps to eight stable events
+ * inside the process while the raw UUID stays unloggable and unrecoverable.
+ */
+function ownerChatCorrelationId(uiRequestId: string): string {
+  return `oc_${messageIdToken(uiRequestId).toLowerCase()}`
+}
+
 export class ChatService {
   public constructor(
     private readonly apiBase: string,
@@ -1487,7 +1669,8 @@ export class ChatService {
       memoryMutationThisTurn: 'NONE',
       ownerChatRecentContext: recentContext,
     }
-    return this.reply([], question, request, [], this.structuredSink, requestId)
+    return this.reply([], question, request, [], this.structuredSink, requestId, undefined, undefined, undefined,
+      ownerChatCorrelationId(requestId))
   }
 
   /**
@@ -1507,6 +1690,14 @@ export class ChatService {
     deadline?: RequestDeadline,
     onOutcome?: (outcome: ChatReplyOutcome) => void,
     currentRequestMedia?: AgentImageInput | GeneratedGroupImageInput,
+    /**
+     * READ PATH V2 — the Agent request correlation id already generated by the
+     * receiver. Never re-derived here, and never replaced by `messageId`: the
+     * raw message id stays a separate (raw) input whose only use is the
+     * `msgIdToken` HMAC. Absent for legacy callers, and then no correlation
+     * field is emitted at all.
+     */
+    requestId?: string,
   ): Promise<string> {
     if (currentRequestMedia !== undefined) {
       if (request.conversationType !== 'GROUP' || request.mention !== 'MENTIONED' ||
@@ -1515,6 +1706,29 @@ export class ChatService {
     }
     const startedAt = Date.now()
     const msgIdToken = identityToken(messageId).slice(0, 6)
+    // Every provider call and every prompt build for this turn carries the same
+    // correlation id; a phase may repeat the id, never invent a new one.
+    const correlation = requestId === undefined ? {} : { requestId }
+    const reportMemoryInjection = (phase: ProviderPhase) => (counts: MemoryPromptInjectionCounts): void => {
+      emitDiagnostic(
+        (line: string) => console.log(line),
+        persistentSink,
+        MEMORY_PROMPT_INJECTION_EVENT,
+        {
+          ...correlation,
+          msgIdToken,
+          phase,
+          memorySurface: counts.memorySurface,
+          personalSelectedCount: counts.personalSelectedCount,
+          groupSelectedCount: counts.groupSelectedCount,
+          personalRenderedCount: counts.personalRenderedCount,
+          groupRenderedCount: counts.groupRenderedCount,
+          addressPreferenceRoutedToProfileCount: counts.addressPreferenceRoutedToProfileCount,
+          addressPreferenceExcludedFromMemorySectionCount: counts.addressPreferenceExcludedFromMemorySectionCount,
+          result: 'PASS',
+        },
+      )
+    }
     const assistantRuntime = request.assistantRuntime ?? createTrustedAssistantRuntimeFacts(request.botDisplayName)
     deadline?.mark('FINAL_ANSWER')
     const groupStyle = request.groupStyle ?? neutralGroupStyleProfile()
@@ -1535,6 +1749,7 @@ export class ChatService {
     persistentSink?.writeStructured(
       'PROVIDER_CALL',
       {
+        ...correlation,
         result: 'STARTED',
         phase: 'FINAL_ANSWER',
         msgIdToken,
@@ -1556,12 +1771,14 @@ export class ChatService {
     try {
       draft = await this.requestFinalAnswer(
         systemPrompt,
-        buildUserPrompt(context, question, request, presentation),
+        buildUserPrompt(context, question, request, presentation, reportMemoryInjection('FINAL_ANSWER')),
         persistentSink,
         messageId,
         deadline,
         'FINAL_ANSWER',
         currentRequestMedia,
+        undefined,
+        requestId,
       )
     } catch (error) {
       if (isRequestDeadlineExceeded(error)) {
@@ -1594,13 +1811,14 @@ export class ChatService {
         // The blocked protocol is deliberately not included in the repair prompt.
         draft = await this.requestFinalAnswer(
           buildProviderControlRepairSystemPrompt(request.requesterRuntime, request.surface, request.groupVoiceOutput),
-          buildUserPrompt(context, question, request, presentation),
+          buildUserPrompt(context, question, request, presentation, reportMemoryInjection('PROVIDER_CONTROL_REPAIR')),
           persistentSink,
           messageId,
           deadline,
           'PROVIDER_CONTROL_REPAIR',
           currentRequestMedia,
           request.groupImageGenerationAvailable,
+          requestId,
         )
         emitDiagnostic(
           (line: string) => console.log(line),
@@ -1637,12 +1855,14 @@ export class ChatService {
           try {
             draft = await this.requestFinalAnswer(
               systemPrompt,
-              buildUserPrompt(context, question, recoveryRequest, presentation),
+              buildUserPrompt(context, question, recoveryRequest, presentation, reportMemoryInjection('ADAPTIVE_SEARCH_FINAL_ANSWER')),
               persistentSink,
               messageId,
               deadline,
               'ADAPTIVE_SEARCH_FINAL_ANSWER',
               currentRequestMedia,
+              undefined,
+              requestId,
             )
             effectiveRequest = recoveryRequest
           } catch (error) {
@@ -1727,13 +1947,15 @@ export class ChatService {
           const rewritten = await this.requestFinalAnswer(
             buildRewriteSystemPrompt(assistantRuntime, effectiveRequest.requesterRuntime, effectiveRequest.surface,
               effectiveRequest.groupVoiceOutput),
-            rewriteUserPrompt(context, question, effectiveRequest, draft, presentation),
+            rewriteUserPrompt(context, question, effectiveRequest, draft, presentation,
+              reportMemoryInjection('ANSWER_GUARD_REGENERATION')),
             persistentSink,
             messageId,
             deadline,
             'ANSWER_GUARD_REGENERATION',
             currentRequestMedia,
             request.groupImageGenerationAvailable,
+            requestId,
           )
           guard = guardFinalAnswer(rewritten, guardFacts)
         } catch (error) {
@@ -2130,6 +2352,16 @@ export class ChatService {
         let repairedUsage = initialUsage
         let bulkBlockedRepairFallback: string | undefined
         deadline?.mark('GROUNDING_REPAIR')
+        // The repair prompt takes the same speaker-attribution context as the
+        // ordinary prompt, which is where a memory-derived self-declared address
+        // reaches it. Bind the diagnostic to the very string the prompt receives
+        // so the counts describe this call and not an assumption about it.
+        const repairSpeakerContext = groupSpeakerAttributionContext(context, question, effectiveRequest, presentation)
+        reportMemoryInjection('GROUNDING_REPAIR')(countRequesterContextMemoryInjection(
+          effectiveRequest.memory,
+          resolvePreferredAddress(effectiveRequest),
+          repairSpeakerContext.length > 0,
+        ))
         try {
           const repairedDraft = await this.requestFinalAnswer(
             `${systemPrompt}\n${WEB_SEARCH_GROUNDING_REPAIR_RULES}`,
@@ -2141,7 +2373,7 @@ export class ChatService {
               rendered,
               internalValues,
               effectiveRequest.conversationType === 'GROUP' ? responseDepth : undefined,
-              groupSpeakerAttributionContext(context, question, effectiveRequest, presentation),
+              repairSpeakerContext,
             ) + continuationPromptSection(effectiveRequest) +
               (effectiveRequest.responseMode === 'VOICE' ? VOICE_REPLY_PROMPT : ''),
             persistentSink,
@@ -2149,6 +2381,10 @@ export class ChatService {
             deadline,
             'GROUNDING_REPAIR',
             currentRequestMedia,
+            undefined,
+            // The repair prompt carries no authorized memory list; the injection
+            // diagnostic above reports that fact instead of staying silent.
+            requestId,
           )
           const repairedGuard = guardFinalAnswer(repairedDraft, guardFacts)
           if (repairedGuard.outcome !== 'BLOCKED') {
@@ -2213,6 +2449,12 @@ export class ChatService {
     msgIdToken = 'NONE',
     phase: ProviderPhase = 'STRUCTURED_PROVIDER',
     signal?: AbortSignal,
+    /**
+     * READ PATH V2 — the Agent request this completion belongs to, when the
+     * caller has one. Optional so every pre-V2 caller (and every structured call
+     * outside an Agent request) keeps emitting exactly what it emitted before.
+     */
+    requestId?: string,
   ): Promise<string> {
     const startedAt = Date.now()
     deadline?.mark(phase)
@@ -2244,7 +2486,7 @@ export class ChatService {
       const data = deadline === undefined
         ? await execute(signal)
         : await withRequestDeadline(deadline, (deadlineSignal) => execute(deadlineSignal), signal)
-      emitProviderCacheUsage(data, this.model, phase, systemPrompt, userContent, msgIdToken, this.structuredSink)
+      emitProviderCacheUsage(data, this.model, phase, systemPrompt, userContent, msgIdToken, this.structuredSink, requestId)
       const finalAnswer = extractFinalAnswer(data.choices?.[0]?.message)
       if (finalAnswer.providerControlMarkup) {
         throw new ProviderControlMarkupError(finalAnswer.providerControlKinds)
@@ -2263,6 +2505,7 @@ export class ChatService {
         throw new Error('Chat API returned no final answer (reasoning is not structured output)')
       }
       emitDiagnostic((line: string) => console.log(line), this.structuredSink, 'PROVIDER_CALL', {
+        ...(requestId === undefined ? {} : { requestId }),
         result: 'CLEAN',
         phase,
         latencyMs: elapsedMs,
@@ -2272,6 +2515,7 @@ export class ChatService {
     } catch (error) {
       const elapsedMs = Date.now() - startedAt
       emitDiagnostic((line: string) => console.log(line), this.structuredSink, 'PROVIDER_CALL', {
+        ...(requestId === undefined ? {} : { requestId }),
         result: isRequestDeadlineExceeded(error) ? 'DEADLINE' : 'EXCEPTION',
         phase,
         latencyMs: elapsedMs,
@@ -2296,6 +2540,8 @@ export class ChatService {
     phase: ProviderPhase = 'FINAL_ANSWER',
     currentRequestMedia?: AgentImageInput | GeneratedGroupImageInput,
     groupImageGenerationAvailable?: boolean,
+    /** READ PATH V2 — the same correlation id the prompt build and memory read used. */
+    requestId?: string,
   ): Promise<string> {
     if (currentRequestMedia?.kind === 'IMAGE') this.assertImageAdmission(currentRequestMedia)
     if (currentRequestMedia?.kind === 'GENERATED_IMAGE') {
@@ -2344,7 +2590,7 @@ export class ChatService {
       const data = deadline === undefined
         ? await execute()
         : await withRequestDeadline(deadline, (signal) => execute(signal))
-      emitProviderCacheUsage(data, model, phase, providerSystemPrompt, userContent, msgIdToken, persistentSink)
+      emitProviderCacheUsage(data, model, phase, providerSystemPrompt, userContent, msgIdToken, persistentSink, requestId)
       const message = data.choices?.[0]?.message
       const finalAnswer = extractFinalAnswer(message)
       if (finalAnswer.providerControlMarkup) {
@@ -2352,6 +2598,7 @@ export class ChatService {
       }
       const elapsedMs = Date.now() - startedAt
       console.log(formatDiagnosticLine('AGENT_FINAL_ANSWER', {
+        ...(requestId === undefined ? {} : { requestId }),
         source: 'content',
         contentPresent: finalAnswer.contentPresent,
         reasoningFieldPresent: finalAnswer.reasoningFields.length > 0,
@@ -2365,6 +2612,7 @@ export class ChatService {
       }))
       if (!finalAnswer.text) {
         emitDiagnostic((line: string) => console.log(line), persistentSink, 'PROVIDER_CALL', {
+          ...(requestId === undefined ? {} : { requestId }),
           result: 'EMPTY',
           phase,
           latencyMs: elapsedMs,
@@ -2375,6 +2623,7 @@ export class ChatService {
         throw new Error('Chat API returned no final answer (reasoning is not a reply)')
       }
       emitDiagnostic((line: string) => console.log(line), persistentSink, 'PROVIDER_CALL', {
+        ...(requestId === undefined ? {} : { requestId }),
         result: 'CLEAN',
         phase,
         latencyMs: elapsedMs,
@@ -2385,6 +2634,7 @@ export class ChatService {
     } catch (cause) {
       const elapsedMs = Date.now() - startedAt
       emitDiagnostic((line: string) => console.log(line), persistentSink, 'PROVIDER_CALL', {
+        ...(requestId === undefined ? {} : { requestId }),
         result: isRequestDeadlineExceeded(cause) ? 'DEADLINE' : 'EXCEPTION',
         phase,
         latencyMs: elapsedMs,

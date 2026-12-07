@@ -89,7 +89,6 @@ import {
   buildAuthorizedMemoryWorkingSet,
   emitMemoryWorkingSet,
   orderForBudget,
-  scopeClassOf,
   type AuthorizedMemoryWorkingSet,
 } from './authorized-memory-working-set.js'
 import { MemoryExtractor, type StructuredCompletion } from './memory-extractor.js'
@@ -162,6 +161,17 @@ export const MEMORY_EVIDENCE_EVENT = 'MEMORY_EVIDENCE'
  * id or a conversation id.
  */
 export const MEMORY_EVIDENCE_ACCUMULATOR_EVENT = 'MEMORY_EVIDENCE_ACCUMULATOR'
+
+/**
+ * READ PATH V2 — the one aggregated retrieval diagnostic.
+ *
+ * Answers, per request, which of the silent stages removed an authorized record:
+ * the store bound (`*StoreTruncatedCount > 0`), a readability rule
+ * (`*Dropped*Count`), the requester-scope filter, or the personal/group quota
+ * (`*QuotaDroppedCount`). Counts and enums only; there is deliberately no
+ * per-record candidate/filter event.
+ */
+export const MEMORY_RETRIEVAL_EVENT = 'MEMORY_RETRIEVAL'
 
 /** Structured flush-lifecycle diagnostic for automatic memory extraction. */
 export const MEMORY_FLUSH_EVENT = 'MEMORY_FLUSH'
@@ -338,6 +348,18 @@ export interface MemoryReadRequest {
   requesterId: string
   requesterRole: RequesterRole
   question: string
+  /**
+   * READ PATH V2 — the Agent request correlation ID, generated once by the
+   * receiver and never re-derived here.
+   *
+   * Optional so every historical caller keeps working unchanged. When absent the
+   * memory events carry no correlation field at all; when present the same value
+   * ties MEMORY_READ / MEMORY_RETRIEVAL / MEMORY_WORKING_SET /
+   * GROUP_CONTEXT_ASSEMBLY / MEMORY_PROMPT_INJECTION / PROVIDER_* together for
+   * one user request. It is an opaque `req_<uuid>` label: no identity, no raw
+   * message id.
+   */
+  requestId?: string
   /**
    * Structural facts about the canonical user text, when the caller produced one.
    *
@@ -1039,12 +1061,15 @@ export class MemoryService {
     // otherwise); it is an enum so it is safe for both log channels.
     const scope = this.personalScope(request.requesterRole)
     const selfIdentityQuery = isCurrentSelfIdentityQuery(request.question)
+    // READ PATH V2: never regenerated here. Absent stays absent.
+    const requestId = request.requestId
+    const correlation = requestId === undefined ? {} : { requestId }
     if (!this.store.isEnabled) {
-      this.emit('MEMORY_READ', { scope, selfIdentityQuery, personalCount: 0, groupCount: 0, candidateCount: 0, selectedCount: 0, result: 'FAIL', reason: 'STORE_UNAVAILABLE' })
+      this.emit('MEMORY_READ', { ...correlation, scope, selfIdentityQuery, personalCount: 0, groupCount: 0, candidateCount: 0, selectedCount: 0, result: 'FAIL', reason: 'STORE_UNAVAILABLE' })
       return []
     }
     if (request.conversationType !== 'GROUP') {
-      this.emit('MEMORY_READ', { scope, selfIdentityQuery, personalCount: 0, groupCount: 0, candidateCount: 0, selectedCount: 0, result: 'PASS', reason: 'DIRECT_MEMORY_DISABLED' })
+      this.emit('MEMORY_READ', { ...correlation, scope, selfIdentityQuery, personalCount: 0, groupCount: 0, candidateCount: 0, selectedCount: 0, result: 'PASS', reason: 'DIRECT_MEMORY_DISABLED' })
       return []
     }
 
@@ -1058,22 +1083,51 @@ export class MemoryService {
     // per scope so high-volume GROUP records cannot starve PERSONAL records (or
     // vice versa) before the working set sees them. Total eligible stays capped
     // at MEMORY_ELIGIBLE_LIMIT.
-    const personalCandidates = orderForBudget(
-      request.question,
-      this.filterRequesterScopedRecords(
-        this.readableRecords(this.store.retrieve(this.personalScopeRules(request), MEMORY_ELIGIBLE_LIMIT)),
-        request,
-      ),
-      identityContext,
-    )
-    const groupCandidates = orderForBudget(
-      request.question,
-      this.readableRecords(this.store.retrieve([this.groupScopeRule(request)], MEMORY_ELIGIBLE_LIMIT)),
-      identityContext,
-    )
-    const eligible = mergeScopedEligible(personalCandidates, groupCandidates, MEMORY_ELIGIBLE_LIMIT)
-    const personalCount = eligible.filter((record) => scopeClassOf(record) === 'PERSONAL').length
-    const groupCount = eligible.length - personalCount
+    //
+    // READ PATH V2: every stage below keeps its original order and its original
+    // verdict. What is new is that each silent stage also counts what it removed,
+    // so one aggregated event can answer "the record was in the store but the
+    // bound / a readability rule / the quota removed it" without a per-record log.
+    const personalStore = this.store.retrieveDetailed(this.personalScopeRules(request), MEMORY_ELIGIBLE_LIMIT)
+    const personalReadable = this.readableRecordsDetailed(personalStore.records)
+    const personalScoped = this.filterRequesterScopedRecordsDetailed(personalReadable.records, request)
+    const personalCandidates = orderForBudget(request.question, personalScoped.records, identityContext)
+
+    const groupStore = this.store.retrieveDetailed([this.groupScopeRule(request)], MEMORY_ELIGIBLE_LIMIT)
+    const groupReadable = this.readableRecordsDetailed(groupStore.records)
+    const groupCandidates = orderForBudget(request.question, groupReadable.records, identityContext)
+
+    const merged = mergeScopedEligibleDetailed(personalCandidates, groupCandidates, MEMORY_ELIGIBLE_LIMIT)
+    const eligible = merged.records
+    const personalCount = merged.personalKept
+    const groupCount = merged.groupKept
+
+    // The one aggregated retrieval diagnostic. Counts and closed-set reasons
+    // only: no memory id, no content, no scope id, no requester id.
+    emitDiagnostic(this.log, this.sink, MEMORY_RETRIEVAL_EVENT, {
+      ...correlation,
+      scope,
+      personalStoreMatchedCount: personalStore.matchedCount,
+      personalStoreReturnedCount: personalStore.returnedCount,
+      personalStoreTruncatedCount: personalStore.truncatedCount,
+      groupStoreMatchedCount: groupStore.matchedCount,
+      groupStoreReturnedCount: groupStore.returnedCount,
+      groupStoreTruncatedCount: groupStore.truncatedCount,
+      personalReadableCount: personalScoped.records.length,
+      groupReadableCount: groupReadable.records.length,
+      personalDroppedHistoricalAutomaticGroupCount: personalReadable.droppedHistoricalAutomaticGroupCount,
+      personalDroppedUnreadableKindCount: personalReadable.droppedUnreadableKindCount,
+      personalDroppedDirtyRequesterLocalPreferenceCount: personalReadable.droppedDirtyRequesterLocalPreferenceCount,
+      personalDroppedRequesterScopeCount: personalScoped.droppedRequesterScopeCount,
+      groupDroppedHistoricalAutomaticGroupCount: groupReadable.droppedHistoricalAutomaticGroupCount,
+      groupDroppedUnreadableKindCount: groupReadable.droppedUnreadableKindCount,
+      groupDroppedDirtyRequesterLocalPreferenceCount: groupReadable.droppedDirtyRequesterLocalPreferenceCount,
+      personalEligibleCount: personalCount,
+      groupEligibleCount: groupCount,
+      personalQuotaDroppedCount: personalCandidates.length - personalCount,
+      groupQuotaDroppedCount: groupCandidates.length - groupCount,
+      result: 'PASS',
+    })
 
     // Step 2: the budget. Small stores provide everything authorized.
     const workingSet: AuthorizedMemoryWorkingSet = buildAuthorizedMemoryWorkingSet({
@@ -1081,9 +1135,10 @@ export class MemoryService {
       eligible,
       identityContext,
     })
-    emitMemoryWorkingSet(this.log, this.sink, workingSet)
+    emitMemoryWorkingSet(this.log, this.sink, workingSet, requestId)
 
     this.emit('MEMORY_READ', {
+      ...correlation,
       scope,
       selfIdentityQuery,
       personalCount,
@@ -2108,11 +2163,44 @@ export class MemoryService {
   }
 
   private readableRecords(records: readonly MemoryRecord[]): MemoryRecord[] {
-    return records.filter((record) =>
-      !isHistoricalAutomaticGroupRecord(record) &&
-      isReadableMemoryKind(record.kind, record.content, record.subject) &&
-      !isDirtyRequesterLocalPreference(record),
-    )
+    return this.readableRecordsDetailed(records).records
+  }
+
+  /**
+   * READ PATH V2 — the same three readability filters in the same order, with a
+   * per-rule count of what each one removed.
+   *
+   * A record that meets several rejection conditions is counted once, under the
+   * rule that rejected it first, because the original short-circuit order is the
+   * execution order. `records` is byte-identical to the pre-V2 filter, so no
+   * verdict changes; only the sum of the discarded sets becomes visible.
+   */
+  private readableRecordsDetailed(records: readonly MemoryRecord[]): MemoryReadableFilterResult {
+    const kept: MemoryRecord[] = []
+    let droppedHistoricalAutomaticGroupCount = 0
+    let droppedUnreadableKindCount = 0
+    let droppedDirtyRequesterLocalPreferenceCount = 0
+    for (const record of records) {
+      if (isHistoricalAutomaticGroupRecord(record)) {
+        droppedHistoricalAutomaticGroupCount += 1
+        continue
+      }
+      if (!isReadableMemoryKind(record.kind, record.content, record.subject)) {
+        droppedUnreadableKindCount += 1
+        continue
+      }
+      if (isDirtyRequesterLocalPreference(record)) {
+        droppedDirtyRequesterLocalPreferenceCount += 1
+        continue
+      }
+      kept.push(record)
+    }
+    return {
+      records: kept,
+      droppedHistoricalAutomaticGroupCount,
+      droppedUnreadableKindCount,
+      droppedDirtyRequesterLocalPreferenceCount,
+    }
   }
 
   private emitCandidatePolicy(
@@ -2161,11 +2249,23 @@ export class MemoryService {
   }
 
   private filterRequesterScopedRecords<T extends MemoryRecord>(records: readonly T[], request: Pick<MemoryReadRequest, 'conversationType' | 'conversationId' | 'requesterId' | 'requesterRole'>): T[] {
+    return this.filterRequesterScopedRecordsDetailed(records, request).records
+  }
+
+  /**
+   * READ PATH V2 — same requester-scope filter (GROUP + MEMBER only), same
+   * predicate, plus the count it removed. The non-GROUP / OWNER path is
+   * untouched and reports zero because it never filters.
+   */
+  private filterRequesterScopedRecordsDetailed<T extends MemoryRecord>(
+    records: readonly T[],
+    request: Pick<MemoryReadRequest, 'conversationType' | 'conversationId' | 'requesterId' | 'requesterRole'>,
+  ): MemoryRequesterScopeFilterResult<T> {
     const currentScopeId = this.personalScopeId(request)
     if (request.conversationType !== 'GROUP' || request.requesterRole !== 'MEMBER') {
-      return [...records]
+      return { records: [...records], droppedRequesterScopeCount: 0 }
     }
-    return records.filter((record) =>
+    const kept = records.filter((record) =>
       record.scopeType !== MEMORY_SCOPE_MEMBER ||
       isCurrentRequesterPersonalMemory(record, {
         requesterId: request.requesterId,
@@ -2173,6 +2273,7 @@ export class MemoryService {
         personalScopeId: currentScopeId,
         legacyMemberConversationId: request.conversationId,
       }))
+    return { records: kept, droppedRequesterScopeCount: records.length - kept.length }
   }
 
   private rememberMessage(messageId: string): void {
@@ -2493,20 +2594,58 @@ const EXPLICIT_ADDRESS_UPDATE_PREFIX = /^(?:(?:请|麻烦|帮我)?(?:以后)?(?:
 const MUTATION_PRIOR_TARGET = /^(?:把)?(?:我)?(?:之前|上次|原来|以前|刚刚|刚才)(?:让你记住|说过要记住|记住|保存|记|说|存|提)(?:的|过)(.+)$/u
 const MUTATION_DEICTIC_TARGET = /^(?:把)?(?:(?:这条|那条)?记忆|(?:我)?(?:之前|刚才|上次|以前)(?:让你)?(?:记住|记|保存)的(?:这条|那条|内容|记忆))?$/u
 
+/**
+ * READ PATH V2 — output of the readability filter with per-rule exclusion
+ * counts. A record excluded by several rules is counted under the first rule
+ * that rejected it (the original short-circuit order), so the counts sum to
+ * exactly `input - records.length` and never double-count.
+ */
+interface MemoryReadableFilterResult {
+  records: MemoryRecord[]
+  droppedHistoricalAutomaticGroupCount: number
+  droppedUnreadableKindCount: number
+  droppedDirtyRequesterLocalPreferenceCount: number
+}
+
+/** READ PATH V2 — requester-scope filter output with its exclusion count. */
+interface MemoryRequesterScopeFilterResult<T extends MemoryRecord> {
+  records: T[]
+  droppedRequesterScopeCount: number
+}
+
 function mergeScopedEligible(
   personal: readonly MemoryRecord[],
   group: readonly MemoryRecord[],
   limit: number,
 ): MemoryRecord[] {
+  return mergeScopedEligibleDetailed(personal, group, limit).records
+}
+
+/**
+ * READ PATH V2 — the unchanged 20 / 10 / 30 allocation, returning how many
+ * records each scope contributed so the quota drop becomes countable.
+ *
+ * The arithmetic below is the pre-V2 arithmetic, moved without modification:
+ * personal keeps `min(personal, 20)`, group keeps `min(group, 10)`, and the
+ * remaining budget goes to personal first, then group.
+ */
+function mergeScopedEligibleDetailed(
+  personal: readonly MemoryRecord[],
+  group: readonly MemoryRecord[],
+  limit: number,
+): { records: MemoryRecord[]; personalKept: number; groupKept: number } {
   const personalQuota = Math.min(personal.length, MEMORY_PERSONAL_ELIGIBLE_RESERVE)
   const groupQuota = Math.min(group.length, MEMORY_GROUP_ELIGIBLE_RESERVE)
   const remaining = Math.max(0, limit - personalQuota - groupQuota)
   const extraPersonal = Math.min(personal.length - personalQuota, remaining)
   const extraGroup = Math.min(group.length - groupQuota, remaining - extraPersonal)
-  return [
-    ...personal.slice(0, personalQuota + extraPersonal),
-    ...group.slice(0, groupQuota + extraGroup),
-  ]
+  const personalKept = personal.slice(0, personalQuota + extraPersonal)
+  const groupKept = group.slice(0, groupQuota + extraGroup)
+  return {
+    records: [...personalKept, ...groupKept],
+    personalKept: personalKept.length,
+    groupKept: groupKept.length,
+  }
 }
 
 function parseUpdatedAddressPreference(content: string) {

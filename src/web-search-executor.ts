@@ -173,6 +173,8 @@ export interface WebSearchExecutionRequest {
   runtimeTime: RuntimeTimeFacts
   deadline: RequestDeadline
   msgIdToken: string
+  /** READ PATH V2 — the Agent request this search stage belongs to, when known. */
+  requestId?: string
   mixedGroupContext?: GroupConversationContext
   /** Runtime-only identity values that must never reach a provider or a log. */
   forbiddenValues: readonly string[]
@@ -310,6 +312,9 @@ export class WebSearchExecutor {
       forbiddenValues,
       deadline,
       msgIdToken,
+      // READ PATH V2: the recovery gate sees authorized memory, so its provider
+      // call must join the same request as the memory read that produced it.
+      input.requestId,
     )
     if (gate.result !== 'PASS') {
       logRecovery({ decision: 'KEEP_DIRECT', reason: `GATE_${gate.failureReason ?? 'FAIL_CLOSED'}`, searchMode: 'NONE' })
@@ -393,6 +398,7 @@ export class WebSearchExecutor {
           input.forbiddenValues,
           deadline,
           msgIdToken,
+          input.requestId,
         )
         deadline.throwIfExpired()
         const revalidated = parseWebSearchDecisionProtocol(
@@ -621,6 +627,7 @@ export class WebSearchExecutor {
       deadline,
       msgIdToken,
       input.forbiddenValues,
+      input.requestId,
     )
     let finalRanked = ranked
     let finalResults = enrichedRoundOne
@@ -681,9 +688,11 @@ export class WebSearchExecutor {
         mode: finalMode,
         window: finalWindow,
         ...(sameDayNews ? {
+          // READ PATH V2: captured from the request that produced this closure.
+          // Never re-generated — the review may run long after the search stage.
           reviewSameDayAnswer: (answer: string, cited: readonly WebSearchResult[]) => this.reviewSameDayAnswer(
             { question, primaryQuery: query, alternateQuery, runtimeTime, deadline, msgIdToken,
-              forbiddenValues: input.forbiddenValues }, answer, cited,
+              forbiddenValues: input.forbiddenValues, requestId: input.requestId }, answer, cited,
           ),
         } : {}),
       },
@@ -695,11 +704,13 @@ export class WebSearchExecutor {
     request: {
       question: string; primaryQuery: string; alternateQuery: string | null; runtimeTime: RuntimeTimeFacts
       deadline: RequestDeadline; msgIdToken: string; forbiddenValues: readonly string[]
+      /** READ PATH V2 — the id captured when the review closure was created. */
+      requestId?: string
     },
     answer: string,
     cited: readonly WebSearchResult[],
   ): Promise<boolean> {
-    const { question, primaryQuery, alternateQuery, runtimeTime, deadline, msgIdToken, forbiddenValues } = request
+    const { question, primaryQuery, alternateQuery, runtimeTime, deadline, msgIdToken, forbiddenValues, requestId } = request
     if (!answerNeedsSameDayReview(answer, runtimeTime.localDate)) {
       this.diagnose('WEB_SEARCH_SAME_DAY_NEWS', { result: 'PASS', reason: 'NO_SAME_DAY_CLAIM', msgIdToken })
       return true
@@ -730,7 +741,7 @@ export class WebSearchExecutor {
           timeZone: runtimeTime.timeZone,
           answer: this.redactRetrievalQualityValue(answer, forbiddenValues),
         },
-      }, forbiddenValues, new RequestDeadline(budget), msgIdToken)
+      }, forbiddenValues, new RequestDeadline(budget), msgIdToken, requestId)
       reason = gate.result === 'PASS' && gate.decision.decision === 'ANSWERABLE'
         ? 'CITED_EVENT_SUPPORTED'
         : 'CITED_EVENT_UNCONFIRMED'
@@ -752,6 +763,8 @@ export class WebSearchExecutor {
     deadline: RequestDeadline,
     msgIdToken: string,
     forbiddenValues: readonly string[],
+    /** READ PATH V2 — joins this gate's provider call to the Agent request. */
+    requestId?: string,
   ): Promise<{
     decision: RetrievalQualityDecision | 'SKIPPED'
     gateDecision?: RetrievalQualityGateDecision
@@ -804,7 +817,7 @@ export class WebSearchExecutor {
     }
     deadline.mark('RETRIEVAL_QUALITY_GATE')
     const stageDeadline = new RequestDeadline(Math.max(1, availableGateBudgetMs))
-    const gate = await this.retrievalQualityGate.decide(gateInput, forbiddenValues, stageDeadline, msgIdToken)
+    const gate = await this.retrievalQualityGate.decide(gateInput, forbiddenValues, stageDeadline, msgIdToken, requestId)
     const decision = gate.result === 'PASS' ? gate.decision.decision : 'STOP'
     const reason = gate.result === 'PASS' ? gate.decision.reason : `GATE_${gate.failureReason ?? 'FAIL_CLOSED'}`
     logQuality(decision, reason)

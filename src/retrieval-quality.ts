@@ -65,7 +65,14 @@ export interface RetrievalQualityGateResult {
 }
 
 export interface RetrievalQualityGateLike {
-  decide(input: RetrievalQualityGateInput, forbiddenValues?: readonly string[], deadline?: RequestDeadline, msgIdToken?: string): Promise<RetrievalQualityGateResult>
+  decide(
+    input: RetrievalQualityGateInput,
+    forbiddenValues?: readonly string[],
+    deadline?: RequestDeadline,
+    msgIdToken?: string,
+    /** READ PATH V2 — the Agent request this gate call belongs to, when known. */
+    requestId?: string,
+  ): Promise<RetrievalQualityGateResult>
 }
 
 export interface RetrievalQualitySignals {
@@ -396,6 +403,8 @@ export class RetrievalQualityGate {
     forbiddenValues: readonly string[] = [],
     deadline?: RequestDeadline,
     msgIdToken = 'NONE',
+    /** READ PATH V2 — forwarded to the structured provider call as its 7th argument. */
+    requestId?: string,
   ): Promise<RetrievalQualityGateResult> {
     try {
       deadline?.throwIfExpired()
@@ -405,6 +414,8 @@ export class RetrievalQualityGate {
         deadline,
         msgIdToken,
         'RETRIEVAL_QUALITY_GATE',
+        undefined,
+        requestId,
       )
       deadline?.throwIfExpired()
       const control = detectProviderControlMarkup(raw)

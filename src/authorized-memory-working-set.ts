@@ -194,8 +194,13 @@ export function emitMemoryWorkingSet(
   log: (message: string) => void,
   sink: PersistentRuntimeLogSink | undefined,
   workingSet: AuthorizedMemoryWorkingSet,
+  requestId?: string,
 ): void {
   const fields: DiagnosticFields = {
+    // READ PATH V2: the same Agent request correlation id the memory read, the
+    // prompt-injection diagnostic and the provider events carry. Absent for
+    // legacy callers, and then the field is omitted rather than invented.
+    ...(requestId === undefined ? {} : { requestId }),
     eligibleCount: workingSet.eligibleCount,
     includedCount: workingSet.includedCount,
     includedChars: workingSet.includedChars,

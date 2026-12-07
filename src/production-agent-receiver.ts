@@ -463,8 +463,8 @@ export class ProductionChatAgent implements AgentExecutor {
     const legacyWebSearchProvider = options.webSearchProvider ?? null
     this.webSearch = new WebSearchExecutor({
       planner: options.webSearchPlanner ?? null,
-      completeStructured: (systemPrompt, userContent, deadline, msgIdToken, phase) =>
-        this.chatService.completeStructured(systemPrompt, userContent, deadline, msgIdToken, phase),
+      completeStructured: (systemPrompt, userContent, deadline, msgIdToken, phase, _signal, requestId) =>
+        this.chatService.completeStructured(systemPrompt, userContent, deadline, msgIdToken, phase, undefined, requestId),
       retrievalQualityGate: options.retrievalQualityGate ?? null,
       searchProvider: options.searchProvider ?? null,
       searchFallbackProvider: options.searchFallbackProvider ?? null,
@@ -1265,7 +1265,9 @@ export class ProductionChatAgent implements AgentExecutor {
         (line: string) => console.log(line),
         this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
         'GROUP_CONTEXT_ASSEMBLY',
-        { ...mixedGroupContext.diagnostics },
+        // READ PATH V2: the context assembly joins the same turn as the memory
+        // read and the provider calls. Counts and enums keep their meaning.
+        { ...mixedGroupContext.diagnostics, requestId },
       )
       if (!aliasWake) {
         const ambientSpeakerTokens = mixedGroupContext.recentGroupAmbient.map((line) =>
@@ -1477,7 +1479,8 @@ export class ProductionChatAgent implements AgentExecutor {
     }
 
     if (generatedReference && (currentRequestMedia === undefined || generatedReference === 'EXPLICIT')) {
-      const imageReply = await this.replyAboutGeneratedImage(request, question, generatedReference, deadline, plannedView?.referenceId)
+      const imageReply = await this.replyAboutGeneratedImage(
+        request, question, generatedReference, deadline, requestId, plannedView?.referenceId)
       if (imageReply !== undefined) return imageReply
     }
 
@@ -1509,6 +1512,10 @@ export class ProductionChatAgent implements AgentExecutor {
           requesterId: request.requesterId,
           requesterRole: request.requesterRole,
           question: question.text,
+          // READ PATH V2: the id generated once for this request. It is the same
+          // value the write path already carries, so the read and the write of a
+          // single turn can finally be joined.
+          requestId,
         })
       : []
     const preferredAddressName = preferredAddressNameFromMemory(memory)
@@ -1558,6 +1565,8 @@ export class ProductionChatAgent implements AgentExecutor {
       runtimeTime,
       deadline: searchDeadline,
       msgIdToken,
+      // READ PATH V2: the planner's structured provider call joins this request.
+      requestId,
       mixedGroupContext,
       forbiddenValues: guardValues(request),
     })
@@ -1684,6 +1693,9 @@ export class ProductionChatAgent implements AgentExecutor {
         }
       },
       currentRequestMedia,
+      // READ PATH V2: not re-generated in ChatService; the same turn id travels
+      // through prompt build, provider calls and the final answer diagnostic.
+      requestId,
     )
 
     deadline.throwIfExpired()
@@ -1886,6 +1898,8 @@ export class ProductionChatAgent implements AgentExecutor {
     question: GroupMessage,
     reference: NonNullable<ReturnType<typeof generatedImageReference>> | 'PLANNED',
     deadline: RequestDeadline,
+    /** READ PATH V2 — the turn's correlation id; the vision call joins it. */
+    requestId?: string,
     referenceId?: string,
   ): Promise<string | undefined> {
     const images = await this.generatedGroupImages?.recentInGroup(request.conversationId) ?? []
@@ -1932,7 +1946,7 @@ export class ProductionChatAgent implements AgentExecutor {
         ownerConfigured: request.ownerConfigured,
         assistantRuntime: createTrustedAssistantRuntimeFacts(config.botDisplayName, request.ownerConfigured,
           request.ownerDisplayName, request.assistantCreatorDisplayName ?? config.assistantCreatorDisplayName),
-      }, guardValues(request), undefined, request.messageId, visionDeadline, undefined, media)
+      }, guardValues(request), undefined, request.messageId, visionDeadline, undefined, media, requestId)
     } catch {
       return unableToView
     } finally {
@@ -2186,7 +2200,8 @@ export function createProductionAgent(options: ProductionReceiverOptions): Agent
     : undefined
   const chatService = new ChatService(config.openAiApiBase, config.openAiApiKey, config.openAiModel, chatSink)
   const webSearchPlanner = config.webSearchEnabled
-    ? new WebSearchPlanner((system, user, deadline, msgIdToken, phase) => chatService.completeStructured(system, user, deadline, msgIdToken, phase))
+    ? new WebSearchPlanner((system, user, deadline, msgIdToken, phase, _signal, requestId) =>
+        chatService.completeStructured(system, user, deadline, msgIdToken, phase, undefined, requestId))
     : null
   const tavilyWebSearchProvider = config.webSearchEnabled && config.searchProvider === 'tavily'
     ? new TavilyWebSearchProvider(config.tavilyApiBase, config.tavilyApiKey)

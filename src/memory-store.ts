@@ -100,6 +100,23 @@ export interface CurrentSlotWriteResult {
   replacedCount: number
 }
 
+/**
+ * READ PATH V2 — retrieval projection with the bound made explicit.
+ *
+ * `records` is exactly what `retrieve` returns. The three counts exist so a
+ * caller can distinguish "the store had nothing" from "the store had more than
+ * `maxCount` and the bound removed the rest".
+ */
+export interface MemoryRetrieveResult {
+  records: MemoryRecord[]
+  /** Authorized, non-deleted matches BEFORE the `maxCount` slice. */
+  matchedCount: number
+  /** `records.length`. */
+  returnedCount: number
+  /** `matchedCount - returnedCount`; greater than zero proves real truncation. */
+  truncatedCount: number
+}
+
 export interface CurrentSlotDetailedWriteResult extends CurrentSlotWriteResult {
   /** Newly written record ID (or matched existing ID when skipped). */
   memoryId?: string
@@ -617,8 +634,25 @@ export class MemoryStore {
 
   /** Historical `RetrieveAsync`: rule match, newest first, bounded count. */
   public retrieve(rules: readonly MemoryAccessRule[], maxCount: number): MemoryRecord[] {
+    return this.retrieveDetailed(rules, maxCount).records
+  }
+
+  /**
+   * READ PATH V2 — the same retrieval as `retrieve`, plus the counts that make
+   * the bound visible.
+   *
+   * `retrieve` silently truncates at `maxCount`, so a record that exists in the
+   * store and is authorized can be absent from every downstream stage with no
+   * evidence anywhere. `matchedCount` is the authorized, non-deleted set BEFORE
+   * the slice; `truncatedCount` is what the bound removed. Nothing else changes:
+   * the same rules, the same dedup, the same ordering, the same projection.
+   *
+   * Counts only. No scope id, no memory id, no content leaves this method
+   * through the diagnostic path.
+   */
+  public retrieveDetailed(rules: readonly MemoryAccessRule[], maxCount: number): MemoryRetrieveResult {
     if (!this.enabled || maxCount <= 0 || rules.length === 0) {
-      return []
+      return { records: [], matchedCount: 0, returnedCount: 0, truncatedCount: 0 }
     }
 
     const distinct = rules.filter(
@@ -631,7 +665,7 @@ export class MemoryStore {
         ) === index,
     )
 
-    return this.records
+    const matched = this.records
       .filter((record) => !record.isDeleted)
       .filter((record) =>
         distinct.some(
@@ -642,7 +676,13 @@ export class MemoryStore {
         ),
       )
       .sort((left, right) => right.updatedAt - left.updatedAt || (left.memoryId < right.memoryId ? -1 : left.memoryId > right.memoryId ? 1 : 0))
-      .slice(0, maxCount)
+    const records = matched.slice(0, maxCount)
+    return {
+      records,
+      matchedCount: matched.length,
+      returnedCount: records.length,
+      truncatedCount: matched.length - records.length,
+    }
   }
 
   private initialize(pathSource: string): void {

@@ -43,6 +43,8 @@ export interface AdaptiveSearchRecoveryGateLike {
     forbiddenValues?: readonly string[],
     deadline?: RequestDeadline,
     msgIdToken?: string,
+    /** READ PATH V2 — the Agent request this gate call belongs to, when known. */
+    requestId?: string,
   ): Promise<AdaptiveSearchGateResult>
 }
 
@@ -178,6 +180,8 @@ export class AdaptiveSearchRecoveryGate implements AdaptiveSearchRecoveryGateLik
     forbiddenValues: readonly string[] = [],
     deadline?: RequestDeadline,
     msgIdToken?: string,
+    /** READ PATH V2 — forwarded to the structured provider call as its 7th argument. */
+    requestId?: string,
   ): Promise<AdaptiveSearchGateResult> {
     try {
       deadline?.throwIfExpired()
@@ -187,6 +191,8 @@ export class AdaptiveSearchRecoveryGate implements AdaptiveSearchRecoveryGateLik
         deadline,
         msgIdToken,
         'ADAPTIVE_SEARCH_GATE',
+        undefined,
+        requestId,
       )
       deadline?.throwIfExpired()
       const control = detectProviderControlMarkup(raw)

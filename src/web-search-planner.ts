@@ -65,11 +65,26 @@ export interface WebSearchPlannerResult {
 }
 
 export interface StructuredCompletion {
-  (systemPrompt: string, userContent: string, deadline?: RequestDeadline, msgIdToken?: string, phase?: ProviderPhase, signal?: AbortSignal): Promise<string>
+  (
+    systemPrompt: string,
+    userContent: string,
+    deadline?: RequestDeadline,
+    msgIdToken?: string,
+    phase?: ProviderPhase,
+    signal?: AbortSignal,
+    /** READ PATH V2 — joins this completion to the Agent request it serves. */
+    requestId?: string,
+  ): Promise<string>
 }
 
 export interface WebSearchPlannerLike {
-  plan(input: WebSearchPlanInput, forbiddenValues?: readonly string[], deadline?: RequestDeadline, msgIdToken?: string): Promise<WebSearchPlannerResult>
+  plan(
+    input: WebSearchPlanInput,
+    forbiddenValues?: readonly string[],
+    deadline?: RequestDeadline,
+    msgIdToken?: string,
+    requestId?: string,
+  ): Promise<WebSearchPlannerResult>
 }
 
 const SEARCH_REASON_CODES = new Set<WebSearchReasonCode>([
@@ -364,6 +379,7 @@ export class WebSearchPlanner implements WebSearchPlannerLike {
     forbiddenValues: readonly string[] = [],
     deadline?: RequestDeadline,
     msgIdToken?: string,
+    requestId?: string,
   ): Promise<WebSearchPlannerResult> {
     const userPrompt = buildWebSearchPlannerUserPrompt(input)
     try {
@@ -374,6 +390,8 @@ export class WebSearchPlanner implements WebSearchPlannerLike {
         deadline,
         msgIdToken,
         'WEB_SEARCH_PLANNER',
+        undefined,
+        requestId,
       )
       deadline?.throwIfExpired()
 
