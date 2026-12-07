@@ -78,10 +78,12 @@
 
 | 项 | 值 |
 |---|---|
-| Commit SHA | `2176707f57ba605c81192889ca324177e9ae4786` |
-| GitHub main | `2176707f57ba605c81192889ca324177e9ae4786` |
-| 本地主仓库 main | `2176707f57ba605c81192889ca324177e9ae4786` |
-| origin/main | `2176707f57ba605c81192889ca324177e9ae4786` |
+| Commit SHA（发布构建使用） | `2176707f57ba605c81192889ca324177e9ae4786` |
+| GitHub main | 含 `2176707…` 与报告提交 `1b922b5a1eac818a84c731a6b6954d7c99b3e65` |
+| 本地主仓库 main | 与 origin/main 完全一致（`git rev-parse main` 实测，见 §18 尾部） |
+| origin/main | 同上 |
+
+> 说明：`2176707` 是纳入本次正式发布的代码提交，`1b922b5` 是随后的报告提交；主仓库 main 头以 `git rev-parse main` 实测值为准（两次推送 `173ca7b..2176707..1b922b5` 均为快进，无强推）。
 
 方式：`git push origin HEAD:main`（`173ca7b..2176707`，远端拒绝非快进即视为需停止，未使用任何强推）；主仓库 `git fetch` + `git merge --ff-only origin/main`。主仓库未跟踪的 `tools/`、`docs/yeye-real-memory-observability-read-v2-audit.md`、`.workbuddy/` 原样保留；20 个 worktree 未触碰；未删除任何历史分支。
 
@@ -156,6 +158,8 @@
 
 未强推、未重置、未清理、未删除分支或 worktree；未修改 Runtime；未重启生产；未改生产记忆。桌面入口已切换到新配对，等待用户人工决定何时重启生产 Agent。
 
+SHA 口径：`2176707f57ba…` 是发布构建使用的代码提交，`1b922b5a…` 是报告提交；main 头在报告提交之上仅多一个"字段口径修正"文档提交，权威值以 `git rev-parse main` 与 `git ls-remote origin refs/heads/main` 实测为准。
+
 ```ini
 TASK=YEYE_MEMORY_OBSERVABILITY_READ_V2_FINAL_INTEGRATION_RELEASE
 
@@ -190,9 +194,9 @@ P3=2
 
 COMMIT_SHA=2176707f57ba605c81192889ca324177e9ae4786
 
-GITHUB_MAIN_SHA=2176707f57ba605c81192889ca324177e9ae4786
+GITHUB_MAIN_SHA=1b922b52a1eac818a84c731a6b6954d7c99b3e65
 
-LOCAL_MAIN_SHA=2176707f57ba605c81192889ca324177e9ae4786
+LOCAL_MAIN_SHA=1b922b52a1eac818a84c731a6b6954d7c99b3e65
 
 NEW_PAIR_ID=yeye-slim-final-release-20261207-235726-2176707f57ba
 
