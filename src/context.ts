@@ -1,3 +1,4 @@
+import { messageIdToken } from './identity-observer.js'
 import type { PersistentRuntimeLogSink } from './persistent-runtime-log.js'
 import { sanitizePublicDisplayName } from './public-display-name.js'
 
@@ -65,7 +66,7 @@ export class GroupContext {
       {
         result: 'WRITTEN',
         phase: 'context-append',
-        msgIdToken: messageId ? messageId.slice(-6) : null,
+        msgIdToken: messageId ? messageIdToken(messageId) : null,
       },
       `roomSize=${entries.length}`,
     )
@@ -103,7 +104,7 @@ export class GroupContext {
       {
         result: triggered ? 'TRIGGERED' : 'EMPTY',
         phase: 'context-read',
-        msgIdToken: messageId ? messageId.slice(-6) : null,
+        msgIdToken: messageId ? messageIdToken(messageId) : null,
       },
       `readCount=${selected.length} storedCount=${entries.length}`,
     )

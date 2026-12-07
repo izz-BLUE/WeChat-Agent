@@ -12,6 +12,7 @@ import { EOL } from 'node:os'
 import { join } from 'node:path'
 import {
   identityToken,
+  messageIdToken,
   setProcessSaltOverride,
   tokenCorrelationMode,
   tokenSaltByteLength,
@@ -77,6 +78,10 @@ export interface PersistentRuntimeLogOptions {
    * The salt is never logged.
    */
   tokenSalt?: string
+  /** Optional clock override for deterministic retention/rotation tests. */
+  now?: () => Date
+  /** Optional unlink override for deterministic cleanup-failure tests. */
+  unlinkFile?: (path: string) => void
 }
 
 function sanitizeInline(value: unknown, max = 300): string {
@@ -169,17 +174,39 @@ function tryParseStamp(fileName: string, baseName: string): Date | null {
     return null
   }
   const withoutSuffix = tail.slice(0, tail.length - '.log'.length)
-  // Files are either {baseName}-{yyyyMMdd}.log (same-day open) or
-  // {baseName}-{yyyyMMdd}-{HHmmssfff}.log (size-triggered rotation inside the
-  // same day). The retention window only cares about the date part.
-  const dateText = withoutSuffix.length > 8 ? withoutSuffix.slice(0, 8) : withoutSuffix
-  const match = /^(\d{4})(\d{2})(\d{2})$/.exec(dateText)
+  // Files managed by PersistentRuntimeLog are strictly either
+  // {baseName}-{yyyyMMdd}.log (same-day open) or
+  // {baseName}-{yyyyMMdd}-{HHmmssfff}.log (rotation inside the day).
+  // Malformed names are ignored so unrelated files are never deleted.
+  const match = /^(\d{4})(\d{2})(\d{2})(?:-\d{9})?$/.exec(withoutSuffix)
   if (!match) {
     return null
   }
-  const iso = `${match[1]}-${match[2]}-${match[3]}T00:00:00.000Z`
-  const date = new Date(iso)
-  return Number.isNaN(date.getTime()) ? null : date
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const date = new Date(Date.UTC(year, month - 1, day))
+  if (
+    Number.isNaN(date.getTime()) ||
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() + 1 !== month ||
+    date.getUTCDate() !== day
+  ) {
+    return null
+  }
+  return date
+}
+
+function utcDayCutoffMs(todayStamp: string, retentionDays: number): number | null {
+  const match = /^(\d{4})(\d{2})(\d{2})$/.exec(todayStamp)
+  if (!match) {
+    return null
+  }
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const cutoff = Date.UTC(year, month - 1, day - retentionDays)
+  return Number.isFinite(cutoff) ? cutoff : null
 }
 
 function basename(path: string | null): string {
@@ -220,6 +247,8 @@ export class PersistentRuntimeLog {
   private readonly processName: string
   private readonly processId: number
   private readonly correlation: TokenCorrelationState
+  private readonly now: () => Date
+  private readonly unlinkFile: (path: string) => void
   private activePath: string | null = null
   private activeDateUtc = ''
   private activeBytes = 0
@@ -234,6 +263,8 @@ export class PersistentRuntimeLog {
     this.maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES
     this.processName = processName()
     this.processId = process.pid
+    this.now = options.now ?? (() => new Date())
+    this.unlinkFile = options.unlinkFile ?? ((path: string) => unlinkSync(path))
 
     // Tokenization and salt resolution live in identity-observer: there is
     // exactly one rule and one salt source in the Agent, and it is the same
@@ -285,7 +316,7 @@ export class PersistentRuntimeLog {
       }
       appendFileSync(this.activePath, line + EOL, { encoding: 'utf8' })
       this.activeBytes += Buffer.byteLength(line, 'utf8') + EOL.length
-      const now = new Date()
+      const now = this.now()
       const stamp = formatStamp(now)
       if (this.activeBytes >= this.maxBytesPerFile || stamp !== this.activeDateUtc) {
         this.rotate(stamp, now)
@@ -348,6 +379,18 @@ export class PersistentRuntimeLog {
     return this.tokenFor(raw).slice(0, clamped)
   }
 
+  /**
+   * Unified 16-hex-char domain-separated HMAC token for message IDs.
+   * Delegates to `identity-observer.messageIdToken` so transport, context,
+   * receiver and memory diagnostics share one consistent token contract.
+   */
+  public messageIdTokenFor(raw: unknown): string {
+    if (typeof raw === 'number' || typeof raw === 'string') {
+      return messageIdToken(raw)
+    }
+    return messageIdToken(raw === null || raw === undefined ? null : String(raw))
+  }
+
   private buildLine(
     component: string,
     event: string,
@@ -356,7 +399,7 @@ export class PersistentRuntimeLog {
   ): string {
     const safeComponent = safeToken(component, 'UNKNOWN')
     const safeEvent = safeToken(event, 'UNKNOWN')
-    const now = new Date()
+    const now = this.now()
     const parts: string[] = [
       formatTimestamp(now),
       safeToken(this.processName, 'agent'),
@@ -384,11 +427,12 @@ export class PersistentRuntimeLog {
     if (this.disposed) {
       return
     }
-    const today = formatStamp(new Date())
+    const now = this.now()
+    const today = formatStamp(now)
     if (this.activePath !== null && this.activeDateUtc === today && this.activeBytes < this.maxBytesPerFile) {
       return
     }
-    this.rotate(today, new Date())
+    this.rotate(today, now)
   }
 
   private rotate(todayStamp: string, now: Date): void {
@@ -420,41 +464,54 @@ export class PersistentRuntimeLog {
 
   private prune(todayStamp: string): void {
     try {
-      const files = readdirSync(this.directory)
-        .filter((name) => name.startsWith(`${this.fileBaseName}-`) && name.endsWith('.log'))
-        .sort()
+      const activeName = basename(this.activePath)
+      const listManaged = (): string[] =>
+        readdirSync(this.directory)
+          .filter((name) => tryParseStamp(name, this.fileBaseName) !== null)
+          .sort()
+
+      const files = listManaged()
       if (files.length === 0) {
         return
       }
-      const retentionCutoff = new Date(`${todayStamp}T00:00:00.000Z`)
-      retentionCutoff.setUTCDate(retentionCutoff.getUTCDate() - this.retentionDays)
-      for (const name of files) {
-        const stamp = tryParseStamp(name, this.fileBaseName)
-        if (stamp && stamp.getTime() < retentionCutoff.getTime()) {
-          try { unlinkSync(join(this.directory, name)) } catch { /* best effort */ }
+      const retentionCutoffMs = utcDayCutoffMs(todayStamp, this.retentionDays)
+      if (retentionCutoffMs !== null) {
+        for (const name of files) {
+          if (name === activeName) {
+            continue
+          }
+          const stamp = tryParseStamp(name, this.fileBaseName)
+          if (stamp && stamp.getTime() < retentionCutoffMs) {
+            try {
+              this.unlinkFile(join(this.directory, name))
+            } catch (cause) {
+              reportStartupFailure('prune-unlink', cause)
+            }
+          }
         }
       }
-      const remaining = readdirSync(this.directory)
-        .filter((name) => name.startsWith(`${this.fileBaseName}-`) && name.endsWith('.log'))
-        .sort()
-      const overflow = remaining.length - this.maxFiles
+      const remaining = listManaged()
+      // Account for the newly rotated active file that may not exist on disk yet
+      // until the imminent appendFileSync creates it.
+      const pendingActive = activeName.length > 0 && !remaining.includes(activeName) ? 1 : 0
+      const overflow = remaining.length + pendingActive - this.maxFiles
       let index = 0
       let dropped = 0
       while (dropped < overflow && index < remaining.length) {
         const candidate = remaining[index]
         index += 1
-        if (candidate === basename(this.activePath)) {
+        if (candidate === activeName) {
           continue
         }
         try {
-          unlinkSync(join(this.directory, candidate))
+          this.unlinkFile(join(this.directory, candidate))
           dropped += 1
-        } catch {
-          /* best effort */
+        } catch (cause) {
+          reportStartupFailure('prune-overflow-unlink', cause)
         }
       }
-    } catch {
-      /* best effort */
+    } catch (cause) {
+      reportStartupFailure('prune', cause)
     }
   }
 }

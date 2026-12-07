@@ -403,8 +403,8 @@ function ledgerEntries(logs: readonly string[]): LedgerEntry[] {
     .map((line) => {
       const event = /^\[([A-Z0-9_]+)\]/u.exec(line)?.[1] ?? 'UNKNOWN'
       const enums = [...line.matchAll(/([A-Za-z_][A-Za-z0-9_]*)=([A-Z][A-Z0-9_]*)\b/gu)]
-        // Identity and label tokens are per-message facts, not stage decisions.
-        .filter((match) => !(match[1] ?? '').endsWith('Token'))
+        // Identity, label tokens, and per-message HMAC source refs are per-message facts, not stage decisions.
+        .filter((match) => !(match[1] ?? '').endsWith('Token') && match[1] !== 'sourceMessageRef')
         .map((match): [string, string] => [match[1] ?? '', match[2] ?? ''])
         .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
       return { event, enums }

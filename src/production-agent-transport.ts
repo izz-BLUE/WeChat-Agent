@@ -35,6 +35,7 @@ import { detectOwnerAliasWake } from './owner-alias-wake.js'
 import {
   identityToken,
   logRequesterIdentity,
+  messageIdToken,
   observeRawInbound,
   type RequesterIdentityFields,
 } from './identity-observer.js'
@@ -683,7 +684,7 @@ export class ProductionAgentTransportServer {
   }
 
   private messageIdToken(messageId: string | number): string {
-    return this.persistentLog?.shortIdFor(messageId) ?? identityToken(String(messageId)).slice(0, 6)
+    return this.persistentLog?.messageIdTokenFor(messageId) ?? messageIdToken(messageId)
   }
 
   private async writeResponse(socket: Socket, response: AgentResponse, msgIdToken: string): Promise<void> {

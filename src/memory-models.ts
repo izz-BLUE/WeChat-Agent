@@ -55,6 +55,103 @@ export function isMemorySlot(value: unknown): value is MemorySlot {
   return typeof value === 'string' && MEMORY_SLOTS.includes(value as MemorySlot)
 }
 
+export const MEMORY_PROVENANCE_VERSION = 1 as const
+/** Bounded by the existing pending-buffer cap so provenance stays compact. */
+export const MEMORY_PROVENANCE_MAX_REFS = 32
+export const MEMORY_PROVENANCE_REF_PATTERN = /^[A-F0-9]{16,64}$/u
+
+export type MemoryProvenanceStatus = 'VERIFIED' | 'PARTIAL' | 'UNKNOWN'
+
+export interface MemoryProvenanceSourceRef {
+  /** Stable domain-separated HMAC reference (>= 16 uppercase hex chars). Never a raw messageId. */
+  ref: string
+  /** ISO-8601 UTC timestamp of the supporting source message. */
+  occurredAt: string
+}
+
+export interface MemoryRecordProvenance {
+  version: typeof MEMORY_PROVENANCE_VERSION
+  status: MemoryProvenanceStatus
+  sourceMessageRefs: MemoryProvenanceSourceRef[]
+  sourceMessageCount: number
+  truncated: boolean
+}
+
+export interface MemoryProvenanceInputEntry {
+  ref: string | null | undefined
+  occurredAt?: number | string | null
+}
+
+/**
+ * Legacy records without provenance report UNKNOWN; never guesses provenance
+ * from timestamps or content similarity.
+ */
+export function provenanceStatusOf(record: Pick<MemoryRecord, 'provenance'>): MemoryProvenanceStatus {
+  return record.provenance?.status ?? 'UNKNOWN'
+}
+
+function normalizeProvenanceIso(value: number | string | null | undefined): string | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? new Date(value).toISOString() : null
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Date.parse(value)
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null
+  }
+  return null
+}
+
+/**
+ * Builds bounded, deduplicated, privacy-safe provenance metadata from
+ * server-validated supporting source message entries.
+ */
+export function buildMemoryProvenance(
+  entries: readonly MemoryProvenanceInputEntry[],
+  maxRefs: number = MEMORY_PROVENANCE_MAX_REFS,
+): MemoryRecordProvenance {
+  const safeMax = Number.isSafeInteger(maxRefs) && maxRefs > 0 ? maxRefs : MEMORY_PROVENANCE_MAX_REFS
+  const byRef = new Map<string, string>()
+  let missingCount = 0
+
+  for (const entry of entries) {
+    const ref = typeof entry.ref === 'string' ? entry.ref.trim().toUpperCase() : ''
+    const occurredAt = normalizeProvenanceIso(entry.occurredAt)
+    if (!MEMORY_PROVENANCE_REF_PATTERN.test(ref) || occurredAt === null) {
+      missingCount += 1
+      continue
+    }
+    const existing = byRef.get(ref)
+    if (existing === undefined || occurredAt < existing) {
+      byRef.set(ref, occurredAt)
+    }
+  }
+
+  const deduped: MemoryProvenanceSourceRef[] = [...byRef.entries()]
+    .map(([ref, occurredAt]) => ({ ref, occurredAt }))
+    .sort((left, right) =>
+      (left.occurredAt < right.occurredAt ? -1 : left.occurredAt > right.occurredAt ? 1 : 0) ||
+      (left.ref < right.ref ? -1 : left.ref > right.ref ? 1 : 0),
+    )
+
+  const sourceMessageCount = deduped.length + missingCount
+  const truncated = deduped.length > safeMax
+  const sourceMessageRefs = truncated ? deduped.slice(0, safeMax) : deduped
+  const status: MemoryProvenanceStatus =
+    sourceMessageRefs.length === 0
+      ? 'UNKNOWN'
+      : missingCount > 0
+        ? 'PARTIAL'
+        : 'VERIFIED'
+
+  return {
+    version: MEMORY_PROVENANCE_VERSION,
+    status,
+    sourceMessageRefs,
+    sourceMessageCount,
+    truncated,
+  }
+}
+
 export interface MemoryRecord {
   memoryId: string
   scopeType: MemoryScopeType
@@ -89,6 +186,13 @@ export interface MemoryRecord {
   evidenceCount?: number
   firstEvidenceAt?: number
   lastEvidenceAt?: number
+  /**
+   * Optional backward-compatible source provenance (file schema stays version 1).
+   * Absent on legacy records, which read as `UNKNOWN` via `provenanceStatusOf`.
+   * Holds only anonymous HMAC source message refs and timestamps — never raw
+   * message IDs, request IDs, or requester identities.
+   */
+  provenance?: MemoryRecordProvenance
 }
 
 export interface MemoryAccessRule {

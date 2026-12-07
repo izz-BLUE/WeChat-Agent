@@ -58,7 +58,7 @@ function envelope(line: string): { event: string; timestamp: number; key: string
   }
   const pid = count(fields.get('pid'))
   const msgIdToken = fields.get('msgIdToken')
-  if (pid === undefined || pid === 0 || !msgIdToken || !/^[A-Fa-f0-9]{6,12}$/.test(msgIdToken)) throw new Error('INVALID_CORRELATION')
+  if (pid === undefined || pid === 0 || !msgIdToken || !/^[A-Fa-f0-9]{6,16}$/.test(msgIdToken)) throw new Error('INVALID_CORRELATION')
   return { event: parts[3], timestamp, key: `${pid}:${msgIdToken.toUpperCase()}`, fields }
 }
 

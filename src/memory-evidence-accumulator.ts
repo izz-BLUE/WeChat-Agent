@@ -55,11 +55,20 @@ export function normalizeEvidenceKeyContent(content: string): string {
   return normalized.length === 0 ? stripped : normalized
 }
 
+export interface EvidenceSourceReference {
+  /** Anonymous stable HMAC ref (or null when unavailable). Never a raw messageId. */
+  ref: string | null
+  /** ISO-8601 UTC timestamp of the supporting message (or null when unavailable). */
+  occurredAt: string | null
+}
+
 export interface EvidenceAccumulatorEntry {
   candidateKey: string
   evidenceType: MemoryEvidenceType
   evidenceCount: number
   sourceMessageKeys: ReadonlySet<string>
+  /** Runtime-maintained map from sourceMessageKey to anonymous provenance ref + timestamp. */
+  sourceProvenanceEntries: ReadonlyMap<string, EvidenceSourceReference>
   firstSeenAt: number
   lastSeenAt: number
   scopeId: string
@@ -69,6 +78,8 @@ export interface EvidenceAccumulatorContribution {
   candidateKey: string
   evidenceType: MemoryEvidenceType
   sourceMessageKeys: readonly string[]
+  /** Optional parallel array matching `sourceMessageKeys` for cross-batch provenance carry-over. */
+  sourceReferences?: readonly EvidenceSourceReference[]
   scopeId: string
 }
 
@@ -126,7 +137,18 @@ export class MemoryEvidenceAccumulator {
     }
     const previous = expiredPrior ? undefined : prior
     const sourceMessageKeys = new Set(previous?.sourceMessageKeys)
-    for (const key of keys) sourceMessageKeys.add(key)
+    const sourceProvenanceEntries = new Map<string, EvidenceSourceReference>(previous?.sourceProvenanceEntries)
+    for (let index = 0; index < keys.length; index += 1) {
+      const key = keys[index]!
+      sourceMessageKeys.add(key)
+      const incoming = contribution.sourceReferences?.[index]
+      const existing = sourceProvenanceEntries.get(key)
+      if (existing === undefined) {
+        sourceProvenanceEntries.set(key, incoming ?? { ref: null, occurredAt: null })
+      } else if (existing.ref === null && incoming && incoming.ref !== null) {
+        sourceProvenanceEntries.set(key, incoming)
+      }
+    }
     const newMessageCount = sourceMessageKeys.size - (previous?.evidenceCount ?? 0)
     if (previous && newMessageCount === 0) {
       return { outcome: 'ACCEPTED', expiredPrior, newMessageCount, entry: previous }
@@ -136,6 +158,7 @@ export class MemoryEvidenceAccumulator {
       evidenceType: 'REPEATED_BEHAVIOR',
       evidenceCount: sourceMessageKeys.size,
       sourceMessageKeys,
+      sourceProvenanceEntries,
       firstSeenAt: previous?.firstSeenAt ?? now,
       lastSeenAt: now,
       scopeId: contribution.scopeId,

@@ -36,6 +36,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { sanitizeFinalAnswer } from './final-answer.js'
+import { sourceMessageRef } from './identity-observer.js'
 import {
   classifyMemoryKind,
   classifyMemorySubject,
@@ -47,6 +48,7 @@ import {
   type MemorySubject,
 } from './assistant-identity.js'
 import {
+  buildMemoryProvenance,
   containsRawIdentityMarker,
   MEMORY_MAX_CONTENT_CHARS,
   MEMORY_SCOPE_GROUP,
@@ -59,6 +61,8 @@ import {
   type MemoryCandidateRejection,
   type MemoryContextItem,
   type MemoryInputMessage,
+  type MemoryProvenanceInputEntry,
+  type MemoryProvenanceStatus,
   type MemoryRecord,
   type MemoryScopeType,
   type MemorySlot,
@@ -77,6 +81,7 @@ import {
 import {
   MemoryEvidenceAccumulator,
   normalizeEvidenceKeyContent,
+  type EvidenceSourceReference,
 } from './memory-evidence-accumulator.js'
 import type { BotMentionSpanTrust, UserContentSpanTrust, UserTextShape } from './canonical-user-text.js'
 import type { MentionState } from './agent-adapter.js'
@@ -157,6 +162,12 @@ export const MEMORY_EVIDENCE_EVENT = 'MEMORY_EVIDENCE'
  * id or a conversation id.
  */
 export const MEMORY_EVIDENCE_ACCUMULATOR_EVENT = 'MEMORY_EVIDENCE_ACCUMULATOR'
+
+/** Structured flush-lifecycle diagnostic for automatic memory extraction. */
+export const MEMORY_FLUSH_EVENT = 'MEMORY_FLUSH'
+
+/** Structured per-candidate decision diagnostic for automatic memory extraction. */
+export const MEMORY_CANDIDATE_EVENT = 'MEMORY_CANDIDATE'
 
 /**
  * Why an explicit-memory entry ended the way it did.
@@ -307,6 +318,8 @@ const REQUESTER_LOCAL_PREFERENCE_KINDS: readonly MemoryKind[] = [
 
 export interface MemoryObservation {
   messageId: string
+  /** Active Agent request correlation ID (never derived from raw messageId). */
+  requestId?: string
   conversationType: ConversationType
   conversationId: string
   requesterId: string
@@ -353,6 +366,12 @@ export interface MemoryReadRequest {
 export interface ExplicitMemoryRequest extends MemoryReadRequest {
   requestDeadline?: RequestDeadline
   msgIdToken?: string
+  /** Active Agent request correlation ID (never derived from raw messageId). */
+  requestId?: string
+  /** Raw source message ID used only to derive anonymous HMAC provenance; never logged or persisted raw. */
+  sourceMessageId?: string
+  /** Epoch ms timestamp of the supporting explicit command message. */
+  sourceOccurredAt?: number
 }
 
 export interface ExplicitMemoryResult {
@@ -413,6 +432,13 @@ export interface MemoryServiceOptions {
 }
 
 type MemoryFlushTrigger = 'AUTO_BATCH' | 'AUTO_CHAT_THRESHOLD' | 'AUTO_TIMER'
+type MemoryFlushTriggerKind = 'CHAT_TRIGGER' | 'TIMER' | 'OTHER'
+
+function flushTriggerKind(trigger: MemoryFlushTrigger): MemoryFlushTriggerKind {
+  if (trigger === 'AUTO_CHAT_THRESHOLD') return 'CHAT_TRIGGER'
+  if (trigger === 'AUTO_TIMER') return 'TIMER'
+  return 'OTHER'
+}
 
 /** Collision-safe persistent key for one member inside one group. */
 export function memberScopeId(conversationId: string, requesterId: string): string {
@@ -421,6 +447,9 @@ export function memberScopeId(conversationId: string, requesterId: string): stri
 
 interface BufferedEntry {
   messageId: string
+  requestId?: string
+  occurredAt: number
+  sourceMessageRef: string | null
   message: MemoryInputMessage
   preferenceRevisions: Record<PresentationPreference, number>
 }
@@ -540,6 +569,14 @@ export class MemoryService {
    */
   private emitMemoryEvidenceAccumulator(fields: DiagnosticFields): void {
     emitDiagnostic(this.log, this.sink, MEMORY_EVIDENCE_ACCUMULATOR_EVENT, fields)
+  }
+
+  private emitMemoryFlush(fields: DiagnosticFields): void {
+    emitDiagnostic(this.log, this.sink, MEMORY_FLUSH_EVENT, fields)
+  }
+
+  private emitMemoryCandidate(fields: DiagnosticFields): void {
+    emitDiagnostic(this.log, this.sink, MEMORY_CANDIDATE_EVENT, fields)
   }
 
   public get isEnabled(): boolean {
@@ -667,30 +704,39 @@ export class MemoryService {
     _requestDeadline?: RequestDeadline,
     msgIdToken?: string,
   ): void {
+    const stableRef = sourceMessageRef(observation.messageId, { requireStableKey: true })
+    const observationCorrelation: DiagnosticFields = {
+      ...(observation.requestId ? { requestId: observation.requestId } : {}),
+      ...(msgIdToken ? { msgIdToken } : {}),
+      ...(stableRef ? { sourceMessageRef: stableRef } : {}),
+    }
     if (!this.store.isEnabled) {
-      this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'STORE_UNAVAILABLE' })
+      this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'STORE_UNAVAILABLE', ...observationCorrelation })
       return
     }
     if (observation.conversationType !== 'GROUP') {
-      this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'DIRECT_IDENTITY_UNVERIFIED' })
+      this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'DIRECT_IDENTITY_UNVERIFIED', ...observationCorrelation })
       return
     }
     if (!observation.requesterId) {
-      this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'REQUESTER_IDENTITY_MISSING' })
+      this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'REQUESTER_IDENTITY_MISSING', ...observationCorrelation })
       return
     }
 
     const content = MemoryText.normalize(observation.text)
     if (content.length === 0) {
-      this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'EMPTY_TEXT' })
+      this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'EMPTY_TEXT', ...observationCorrelation })
       return
     }
 
-    if (this.seen.has(observation.messageId)) {
-      this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'DUPLICATE_MESSAGE' })
-      return
+    const normalizedMessageId = observation.messageId.trim()
+    if (normalizedMessageId.length > 0) {
+      if (this.seen.has(normalizedMessageId)) {
+        this.emit('MEMORY_TRIGGER', { trigger: 'NONE', role: observation.requesterRole, result: 'SKIPPED', reason: 'DUPLICATE_MESSAGE', ...observationCorrelation })
+        return
+      }
+      this.rememberMessage(normalizedMessageId)
     }
-    this.rememberMessage(observation.messageId)
 
     const key = `${observation.conversationId}\u0000${observation.requesterId}`
     const slot: PendingSlot = this.slots.get(key) ?? {
@@ -703,8 +749,12 @@ export class MemoryService {
     }
     this.slots.set(key, slot)
 
+    const occurredAt = Number.isFinite(observation.timestamp) ? observation.timestamp : this.now()
     const count = slot.buffer.add({
-      messageId: observation.messageId,
+      messageId: normalizedMessageId,
+      requestId: observation.requestId,
+      occurredAt,
+      sourceMessageRef: stableRef,
       preferenceRevisions: { ...slot.preferenceRevisions },
       message: {
         speakerLabel: observation.speakerLabel,
@@ -720,13 +770,19 @@ export class MemoryService {
         : Number.POSITIVE_INFINITY
     const batch = slot.buffer.tryBeginFlush(minimum)
     if (batch === null) {
-      this.emit('MEMORY_TRIGGER', { trigger: 'BUFFERED', role: observation.requesterRole, result: 'PASS', pending: count })
+      this.emit('MEMORY_TRIGGER', {
+        trigger: 'BUFFERED',
+        role: observation.requesterRole,
+        result: 'PASS',
+        pending: count,
+        ...observationCorrelation,
+      })
       return
     }
 
     const trigger: MemoryFlushTrigger =
       count >= MEMORY_AUTO_FLUSH_BATCH_SIZE ? 'AUTO_BATCH' : 'AUTO_CHAT_THRESHOLD'
-    this.scheduleFlush(slot, batch, trigger, msgIdToken)
+    this.scheduleFlush(slot, batch, trigger, msgIdToken, observation.requestId)
   }
 
   /** Diagnostic-only fail-closed path for an untrusted GROUP body claim. */
@@ -807,6 +863,10 @@ export class MemoryService {
     }
 
     const now = this.now()
+    const sourceRef = sourceMessageRef(request.sourceMessageId, { requireStableKey: true })
+    const provenance = request.sourceMessageId !== undefined
+      ? buildMemoryProvenance([{ ref: sourceRef, occurredAt: request.sourceOccurredAt ?? now }])
+      : undefined
     // The self-address choice is authoritative explicit evidence. An update of
     // an existing preference keeps the original first-evidence time and counts
     // the new statement; a repeat (store SKIPPED) changes nothing on disk, so
@@ -817,8 +877,9 @@ export class MemoryService {
     )
       .find((record) => record.kind === 'ADDRESS_PREFERENCE' && record.subject === 'CURRENT_REQUESTER')
     const evidence = upgradedExplicitEvidence(previousPreference, 'EXPLICIT_SELF_ADDRESS', now)
-    const status = this.store.upsertAddressPreference({
-      memoryId: this.idFactory(),
+    const memoryId = this.idFactory()
+    const writeOutcome = this.store.upsertAddressPreferenceDetailed({
+      memoryId,
       scopeType,
       scopeId,
       content: parsed.nickname,
@@ -834,8 +895,27 @@ export class MemoryService {
       kind: 'ADDRESS_PREFERENCE',
       subject: 'CURRENT_REQUESTER',
       ...evidence,
+      ...(provenance === undefined ? {} : { provenance }),
+    }, {
+      requestId: request.requestId,
+      memoryId,
+      mutationOperation: 'UPSERT_ADDRESS',
     })
-    this.emit('MEMORY_WRITE', { scope: scopeType, visibility: 'SHARED', result: status })
+    const status = writeOutcome.status
+    this.emit('MEMORY_WRITE', {
+      scope: scopeType,
+      visibility: 'SHARED',
+      result: status,
+      operation: writeOutcome.operation,
+      saveResult: writeOutcome.saveResult,
+      ...(writeOutcome.memoryId ? { memoryId: writeOutcome.memoryId } : {}),
+      ...(writeOutcome.supersededMemoryIds && writeOutcome.supersededMemoryIds.length > 0
+        ? { supersededMemoryIds: writeOutcome.supersededMemoryIds.join(',') }
+        : {}),
+      ...(writeOutcome.failureCategory ? { failureCategory: writeOutcome.failureCategory } : {}),
+      ...(request.requestId ? { requestId: request.requestId } : {}),
+      ...(sourceRef ? { sourceMessageRef: sourceRef } : {}),
+    })
     if (status === 'WRITTEN') {
       this.emitMemoryEvidence({
         origin: 'EXPLICIT_SELF_ADDRESS',
@@ -891,7 +971,11 @@ export class MemoryService {
         emit('NOOP', 'ADDRESS_MISMATCH')
         return { handled: true, reply: '没有匹配当前自定义称呼，未作修改。' }
       }
-      const status = this.store.retireCurrentPreference(targets, intent.preference, this.now())
+      const retired = this.store.retireCurrentPreferenceDetailed(targets, intent.preference, this.now(), {
+        requestId: request.requestId,
+        mutationOperation: 'RETIRE_PREFERENCE',
+      })
+      const status = retired.status
       const succeeded = status === 'WRITTEN' || status === 'SKIPPED'
       if (succeeded) this.invalidatePendingPreferenceEvidence(request, intent.preference)
       emit(status === 'WRITTEN' ? 'PASS' : status === 'SKIPPED' ? 'NOOP' : 'FAIL', succeeded ? 'NONE' : 'PERSISTENCE_FAILED')
@@ -899,14 +983,23 @@ export class MemoryService {
     }
     const setting = requesterPreferenceSetting(intent)
     const now = this.now()
-    const status = this.store.upsertCurrentSlot({
-      memoryId: this.idFactory(), scopeType: this.personalScope(request.requesterRole), scopeId: this.personalScopeId(request),
+    const sourceRef = sourceMessageRef(request.sourceMessageId, { requireStableKey: true })
+    const provenance = request.sourceMessageId !== undefined
+      ? buildMemoryProvenance([{ ref: sourceRef, occurredAt: request.sourceOccurredAt ?? now }])
+      : undefined
+    const memoryId = this.idFactory()
+    const status = this.store.upsertCurrentSlotDetailed({
+      memoryId, scopeType: this.personalScope(request.requesterRole), scopeId: this.personalScopeId(request),
       content: setting.content, contentHash: '', visibility: 'SHARED', origin: 'EXPLICIT_SELF_PREFERENCE',
       sourceConversationType: 'GROUP', sourceConversationId: request.conversationId, sourceSenderId: request.requesterId,
       createdAt: now, updatedAt: now, isDeleted: false, kind: 'SOFT_STYLE_PREFERENCE', subject: 'CURRENT_REQUESTER',
       memorySlot: PRESENTATION_STYLE_SLOTS[intent.preference], evidenceType: 'EXPLICIT_PREFERENCE',
       confidence: deriveMemoryEvidenceConfidence('EXPLICIT_PREFERENCE')!, evidenceCount: 1, firstEvidenceAt: now, lastEvidenceAt: now,
-    }, authorized)
+      ...(provenance === undefined ? {} : { provenance }),
+    }, authorized, {
+      requestId: request.requestId,
+      memoryId,
+    })
     const succeeded = status.status === 'WRITTEN' || status.status === 'SKIPPED'
     if (succeeded) this.invalidatePendingPreferenceEvidence(request, intent.preference)
     emit(status.status === 'WRITTEN' ? 'PASS' : status.status === 'SKIPPED' ? 'NOOP' : 'FAIL', succeeded ? 'NONE' : 'PERSISTENCE_FAILED')
@@ -1207,8 +1300,13 @@ export class MemoryService {
       // An owner command is authoritative evidence: a fresh ADD starts at
       // confidence 1 with a single evidence item stamped now.
       const evidence = upgradedExplicitEvidence(undefined, 'EXPLICIT_OWNER_COMMAND', now)
-      const status = this.store.add({
-        memoryId: this.idFactory(),
+      const sourceRef = sourceMessageRef(request.sourceMessageId, { requireStableKey: true })
+      const provenance = request.sourceMessageId !== undefined
+        ? buildMemoryProvenance([{ ref: sourceRef, occurredAt: request.sourceOccurredAt ?? now }])
+        : undefined
+      const memoryId = this.idFactory()
+      const addOutcome = this.store.addDetailed({
+        memoryId,
         scopeType,
         subject,
         kind,
@@ -1224,8 +1322,24 @@ export class MemoryService {
         updatedAt: now,
         isDeleted: false,
         ...evidence,
+        ...(provenance === undefined ? {} : { provenance }),
+      }, {
+        requestId: request.requestId,
+        memoryId,
+        mutationOperation: 'ADD',
       })
-      this.emit('MEMORY_WRITE', { scope: scopeType, visibility: 'SHARED', result: status })
+      const status = addOutcome.status
+      this.emit('MEMORY_WRITE', {
+        scope: scopeType,
+        visibility: 'SHARED',
+        result: status,
+        operation: addOutcome.operation,
+        saveResult: addOutcome.saveResult,
+        ...(addOutcome.memoryId ? { memoryId: addOutcome.memoryId } : {}),
+        ...(addOutcome.failureCategory ? { failureCategory: addOutcome.failureCategory } : {}),
+        ...(request.requestId ? { requestId: request.requestId } : {}),
+        ...(sourceRef ? { sourceMessageRef: sourceRef } : {}),
+      })
       if (status === 'WRITTEN') {
         this.emitMemoryEvidence({
           origin: 'EXPLICIT_OWNER',
@@ -1296,9 +1410,38 @@ export class MemoryService {
       // An owner UPDATE upgrades the record to authoritative evidence: the
       // original first-evidence time is kept, the statement counts as one more
       // piece of evidence, and a legacy record without evidence starts fresh.
+      // In-place UPDATE replaces provenance with the new statement's source.
       const evidence = upgradedExplicitEvidence(candidate, 'EXPLICIT_OWNER_COMMAND', now)
-      const updated = this.store.update(candidate.memoryId, content, now, kind, subject, evidence)
-      this.emit('MEMORY_WRITE', { scope: candidate.scopeType, visibility: 'SHARED', result: updated ? 'WRITTEN' : 'FAILED' })
+      const sourceRef = sourceMessageRef(request.sourceMessageId, { requireStableKey: true })
+      const provenance = request.sourceMessageId !== undefined
+        ? buildMemoryProvenance([{ ref: sourceRef, occurredAt: request.sourceOccurredAt ?? now }])
+        : undefined
+      const updateOutcome = this.store.updateDetailed(
+        candidate.memoryId,
+        content,
+        now,
+        kind,
+        subject,
+        evidence,
+        provenance,
+        {
+          requestId: request.requestId,
+          memoryId: candidate.memoryId,
+          mutationOperation: 'UPDATE',
+        },
+      )
+      const updated = updateOutcome.status === 'WRITTEN'
+      this.emit('MEMORY_WRITE', {
+        scope: candidate.scopeType,
+        visibility: 'SHARED',
+        result: updated ? 'WRITTEN' : 'FAILED',
+        operation: 'UPDATE',
+        memoryId: candidate.memoryId,
+        saveResult: updateOutcome.saveResult,
+        ...(updateOutcome.failureCategory ? { failureCategory: updateOutcome.failureCategory } : {}),
+        ...(request.requestId ? { requestId: request.requestId } : {}),
+        ...(sourceRef ? { sourceMessageRef: sourceRef } : {}),
+      })
       if (updated) {
         if (candidate.kind === 'ADDRESS_PREFERENCE' || kind === 'ADDRESS_PREFERENCE') {
           this.invalidatePendingPreferenceEvidence(request, 'ADDRESS')
@@ -1316,11 +1459,27 @@ export class MemoryService {
       return { handled: true, reply: updated ? '改好了。' : '这条记忆没有更新成功。' }
     }
 
-    const deleted = this.store.delete(candidate.memoryId, now)
+    const sourceRef = sourceMessageRef(request.sourceMessageId, { requireStableKey: true })
+    const deleteOutcome = this.store.deleteDetailed(candidate.memoryId, now, {
+      requestId: request.requestId,
+      memoryId: candidate.memoryId,
+      mutationOperation: 'DELETE',
+    })
+    const deleted = deleteOutcome.status === 'WRITTEN'
     if (deleted && candidate.kind === 'ADDRESS_PREFERENCE') {
       this.invalidatePendingPreferenceEvidence(request, 'ADDRESS')
     }
-    this.emit('MEMORY_WRITE', { scope: candidate.scopeType, visibility: 'SHARED', result: deleted ? 'WRITTEN' : 'FAILED' })
+    this.emit('MEMORY_WRITE', {
+      scope: candidate.scopeType,
+      visibility: 'SHARED',
+      result: deleted ? 'WRITTEN' : 'FAILED',
+      operation: 'DELETE',
+      memoryId: candidate.memoryId,
+      saveResult: deleteOutcome.saveResult,
+      ...(deleteOutcome.failureCategory ? { failureCategory: deleteOutcome.failureCategory } : {}),
+      ...(request.requestId ? { requestId: request.requestId } : {}),
+      ...(sourceRef ? { sourceMessageRef: sourceRef } : {}),
+    })
     this.emit('MEMORY_TRIGGER', { trigger: 'EXPLICIT_REMEMBER', role: request.requesterRole, result: deleted ? 'PASS' : 'FAIL' })
     return { handled: true, reply: deleted ? '忘掉了。' : '这条记忆没有删除成功。' }
   }
@@ -1354,8 +1513,9 @@ export class MemoryService {
     batch: readonly BufferedEntry[],
     trigger: MemoryFlushTrigger,
     msgIdToken?: string,
+    triggerRequestId?: string,
   ): void {
-    const task: Promise<void> = this.flushAsync(slot, batch, trigger, msgIdToken)
+    const task: Promise<void> = this.flushAsync(slot, batch, trigger, msgIdToken, triggerRequestId)
     this.pendingFlushes.add(task)
     void task.finally(() => {
       this.pendingFlushes.delete(task)
@@ -1367,19 +1527,82 @@ export class MemoryService {
     batch: readonly BufferedEntry[],
     trigger: MemoryFlushTrigger,
     msgIdToken?: string,
+    triggerRequestId?: string,
   ): Promise<void> {
-    const backgroundDeadline = new RequestDeadline(this.backgroundTimeoutMs)
+    const batchId = `batch_${randomUUID().replaceAll('-', '')}`
+    const triggerKind = flushTriggerKind(trigger)
+    // Timer flushes are background sweeps and must never borrow an unrelated foreground requestId.
+    const requestId = trigger === 'AUTO_TIMER' ? undefined : triggerRequestId
+    const startedAt = this.now()
+    const batchSourceRefs = [...new Set(
+      batch.map((entry) => entry.sourceMessageRef).filter((ref): ref is string => ref !== null),
+    )]
+    const distinctRequestCount = new Set(
+      batch.map((entry) => entry.requestId).filter((id): id is string => typeof id === 'string' && id.length > 0),
+    ).size
+
+    this.emitMemoryFlush({
+      stage: 'FLUSH_STARTED',
+      batchId,
+      trigger: triggerKind,
+      flushTrigger: trigger,
+      requestId: requestId ?? null,
+      sourceMessageCount: batch.length,
+      sourceMessageRefs: batchSourceRefs.length > 0 ? batchSourceRefs.join(',') : 'UNKNOWN',
+      distinctRequestCount,
+    })
+
+    let extractorInvoked = false
+    let backgroundDeadline: RequestDeadline | undefined
     try {
-      const candidates = await this.extractor.extract(
+      this.emitMemoryFlush({
+        stage: 'EXTRACTOR_INVOKED',
+        batchId,
+        trigger: triggerKind,
+        requestId: requestId ?? null,
+        sourceMessageCount: batch.length,
+      })
+      extractorInvoked = true
+      backgroundDeadline = new RequestDeadline(this.backgroundTimeoutMs)
+      const extraction = await this.extractor.extractDetailed(
         'GROUP',
         batch.map((entry) => entry.message),
         backgroundDeadline,
         msgIdToken,
       )
       backgroundDeadline.throwIfExpired()
+
+      this.emitMemoryFlush({
+        stage: 'EXTRACTOR_COMPLETED',
+        batchId,
+        requestId: requestId ?? null,
+        extractorInvoked: true,
+        extractorResult: 'PASS',
+        durationMs: Math.max(0, this.now() - startedAt),
+      })
+      this.emitMemoryFlush({
+        stage: 'CANDIDATES_PARSED',
+        batchId,
+        requestId: requestId ?? null,
+        parseOutcome: extraction.outcome,
+        rawCandidateCount: extraction.rawCandidateCount === null ? 'UNKNOWN' : extraction.rawCandidateCount,
+        parsedCandidateCount: extraction.parsedCandidateCount,
+        parseRejectedCount: extraction.parseRejectedCount,
+        result: extraction.outcome === 'PARSED' ? 'PASS' : 'FAIL',
+      })
+
+      const candidates = extraction.candidates
+      let acceptedCount = 0
+      let rejectedCount = 0
       let written = 0
+      let duplicateSkipped = 0
+      let failedCount = 0
       let skipped = 0
-      for (const candidate of candidates) {
+
+      for (let index = 0; index < candidates.length; index += 1) {
+        const candidate = candidates[index]!
+        const candidateId = `${batchId}:c${index + 1}`
+        const resolvedSources = resolveBatchEvidenceSources(candidate.evidenceRefs, batch)
         const built = this.buildAutomaticRecord(slot, candidate, batch)
         if ('rejection' in built) {
           const kind = classifyMemoryKind(candidate.content, candidate.kind)
@@ -1388,10 +1611,43 @@ export class MemoryService {
           if (policyRejection !== null) {
             this.emitCandidatePolicy(subject, kind, policyRejection)
           }
-          this.emit('MEMORY_WRITE', { scope: candidate.scopeType, visibility: 'SHARED', result: 'SKIPPED', reason: built.rejection })
+          this.emit('MEMORY_WRITE', {
+            scope: candidate.scopeType,
+            visibility: 'SHARED',
+            result: 'SKIPPED',
+            reason: built.rejection,
+            batchId,
+            candidateId,
+            operation: 'NONE',
+            saveResult: 'NOT_ATTEMPTED',
+          })
+          this.emitMemoryCandidate({
+            stage: 'CANDIDATE_DECIDED',
+            batchId,
+            candidateId,
+            sourceMessageRefs: resolvedSources.sourceRefsField,
+            sourceRefStatus: resolvedSources.status,
+            kind,
+            subjectType: subject,
+            scopeType: candidate.scopeType,
+            decision: built.rejectionStage === 'EVIDENCE' ? 'EVIDENCE_REJECTED' : 'POLICY_REJECTED',
+            reason: built.rejection,
+            memoryId: 'NONE',
+            operation: 'NONE',
+            result: 'REJECTED',
+            saveResult: 'NOT_ATTEMPTED',
+          })
+          rejectedCount += 1
           skipped += 1
           continue
         }
+
+        const candidateProvenance = built.record.provenance
+        const candidateSourceRefsField =
+          candidateProvenance && candidateProvenance.sourceMessageRefs.length > 0
+            ? candidateProvenance.sourceMessageRefs.map((item) => item.ref).join(',')
+            : 'UNKNOWN'
+        const candidateSourceStatus: MemoryProvenanceStatus = candidateProvenance?.status ?? 'UNKNOWN'
 
         const stylePreferences = Object.keys(PRESENTATION_STYLE_SLOTS) as Array<Exclude<PresentationPreference, 'ADDRESS'>>
         const slottedPreference = stylePreferences.find((value) => PRESENTATION_STYLE_SLOTS[value] === built.record.memorySlot)
@@ -1407,15 +1663,60 @@ export class MemoryService {
           return entry !== undefined && preferences.some((preference) => entry.preferenceRevisions[preference] !== slot.preferenceRevisions[preference])
         })
         if (stalePreference) {
-          this.emit('MEMORY_WRITE', { scope: built.record.scopeType, visibility: 'SHARED', result: 'SKIPPED', reason: 'STALE_PRESENTATION_PREFERENCE_EVIDENCE' })
+          this.emit('MEMORY_WRITE', {
+            scope: built.record.scopeType,
+            visibility: 'SHARED',
+            result: 'SKIPPED',
+            reason: 'STALE_PRESENTATION_PREFERENCE_EVIDENCE',
+            batchId,
+            candidateId,
+            operation: 'NONE',
+            saveResult: 'NOT_ATTEMPTED',
+          })
+          this.emitMemoryCandidate({
+            stage: 'CANDIDATE_DECIDED',
+            batchId,
+            candidateId,
+            sourceMessageRefs: candidateSourceRefsField,
+            sourceRefStatus: candidateSourceStatus,
+            kind: built.record.kind ?? candidate.kind,
+            subjectType: built.record.subject ?? candidate.subject,
+            scopeType: built.record.scopeType,
+            decision: 'POLICY_REJECTED',
+            reason: 'STALE_PRESENTATION_PREFERENCE_EVIDENCE',
+            memoryId: 'NONE',
+            operation: 'NONE',
+            result: 'REJECTED',
+            saveResult: 'NOT_ATTEMPTED',
+          })
+          rejectedCount += 1
           skipped += 1
           continue
         }
+
+        acceptedCount += 1
+        const saveContext = {
+          requestId,
+          batchId,
+          candidateId,
+          memoryId: built.record.memoryId,
+        }
         const temporalSlot = isEligibleCurrentSlotRecord(built.record)
         const slotWrite = temporalSlot
-          ? this.store.upsertCurrentSlot(built.record)
+          ? this.store.upsertCurrentSlotDetailed(built.record, [], saveContext)
           : undefined
-        const status = slotWrite?.status ?? this.store.add(built.record)
+        const addWrite = slotWrite === undefined
+          ? this.store.addDetailed(built.record, { ...saveContext, mutationOperation: 'ADD' })
+          : undefined
+        const status = slotWrite?.status ?? addWrite!.status
+        const operation = slotWrite !== undefined
+          ? (slotWrite.action === 'SUPERSEDE' ? 'SUPERSEDE' : slotWrite.action === 'INSERT' ? 'ADD' : 'SKIP')
+          : addWrite!.operation
+        const resolvedMemoryId = slotWrite?.memoryId ?? addWrite?.memoryId ?? built.record.memoryId
+        const supersededMemoryIds = slotWrite?.supersededMemoryIds
+        const saveResult = slotWrite?.saveResult ?? addWrite?.saveResult ?? (status === 'WRITTEN' ? 'PASS' : status === 'FAILED' ? 'FAIL' : 'NOT_ATTEMPTED')
+        const failureCategory = slotWrite?.failureCategory ?? addWrite?.failureCategory
+
         if (slotWrite !== undefined) {
           this.emitTemporalUpdate({
             slot: built.record.memorySlot!,
@@ -1424,7 +1725,43 @@ export class MemoryService {
             result: status === 'WRITTEN' || status === 'SKIPPED' ? 'PASS' : 'FAIL',
           })
         }
-        this.emit('MEMORY_WRITE', { scope: built.record.scopeType, visibility: 'SHARED', result: status })
+        this.emit('MEMORY_WRITE', {
+          scope: built.record.scopeType,
+          visibility: 'SHARED',
+          result: status,
+          batchId,
+          candidateId,
+          memoryId: resolvedMemoryId,
+          operation,
+          saveResult,
+          ...(supersededMemoryIds && supersededMemoryIds.length > 0
+            ? { supersededMemoryIds: supersededMemoryIds.join(',') }
+            : {}),
+          ...(failureCategory ? { failureCategory } : {}),
+        })
+        this.emitMemoryCandidate({
+          stage: 'CANDIDATE_DECIDED',
+          batchId,
+          candidateId,
+          sourceMessageRefs: candidateSourceRefsField,
+          sourceRefStatus: candidateSourceStatus,
+          kind: built.record.kind ?? candidate.kind,
+          subjectType: built.record.subject ?? candidate.subject,
+          scopeType: built.record.scopeType,
+          decision: status === 'WRITTEN' ? 'ACCEPTED' : status === 'SKIPPED' ? 'SKIPPED' : 'FAILED',
+          reason: status === 'WRITTEN'
+            ? 'NONE'
+            : status === 'SKIPPED'
+              ? 'DUPLICATE_CONTENT'
+              : (failureCategory ?? 'STORE_SAVE_FAILED'),
+          memoryId: resolvedMemoryId,
+          ...(supersededMemoryIds && supersededMemoryIds.length > 0
+            ? { supersededMemoryIds: supersededMemoryIds.join(',') }
+            : {}),
+          operation,
+          result: status,
+          saveResult,
+        })
         if (status === 'WRITTEN') {
           // ADMITTED means the evidence metadata above reached a durable record.
           this.emitMemoryEvidence({
@@ -1436,12 +1773,50 @@ export class MemoryService {
             reason: 'EVIDENCE_ADMITTED',
           })
           written += 1
+        } else if (status === 'SKIPPED') {
+          duplicateSkipped += 1
+          skipped += 1
         } else {
+          failedCount += 1
           skipped += 1
         }
       }
 
       slot.buffer.complete(batch, true)
+      const durationMs = Math.max(0, this.now() - startedAt)
+      const outcome =
+        extraction.outcome !== 'PARSED'
+          ? 'PARSE_FAILED'
+          : candidates.length === 0
+            ? 'NO_CANDIDATES'
+            : written > 0
+              ? 'WRITTEN'
+              : failedCount > 0
+                ? 'WRITE_FAILED'
+                : duplicateSkipped > 0
+                  ? 'ALL_SKIPPED'
+                  : 'ALL_REJECTED'
+      this.emitMemoryFlush({
+        stage: 'FLUSH_COMPLETED',
+        requestId: requestId ?? null,
+        batchId,
+        trigger: triggerKind,
+        sourceMessageCount: batch.length,
+        extractorInvoked: true,
+        extractorResult: 'PASS',
+        parseOutcome: extraction.outcome,
+        rawCandidateCount: extraction.rawCandidateCount === null ? 'UNKNOWN' : extraction.rawCandidateCount,
+        parsedCandidateCount: extraction.parsedCandidateCount,
+        parseRejectedCount: extraction.parseRejectedCount,
+        acceptedCount,
+        rejectedCount,
+        writtenCount: written,
+        skippedCount: duplicateSkipped,
+        failedCount,
+        durationMs,
+        outcome,
+        result: extraction.outcome === 'PARSED' && failedCount === 0 ? 'PASS' : 'FAIL',
+      })
       this.emit('MEMORY_TRIGGER', {
         trigger,
         role: slot.requesterRole,
@@ -1449,10 +1824,30 @@ export class MemoryService {
         candidates: candidates.length,
         written,
         skipped,
+        batchId,
+        triggerKind,
+        requestId: requestId ?? null,
+        sourceMessageCount: batch.length,
+        parseOutcome: extraction.outcome,
+        rawCandidateCount: extraction.rawCandidateCount === null ? 'UNKNOWN' : extraction.rawCandidateCount,
+        parsedCandidateCount: extraction.parsedCandidateCount,
+        parseRejectedCount: extraction.parseRejectedCount,
+        acceptedCount,
+        rejectedCount,
+        failedCount,
+        durationMs,
       })
     } catch (error) {
       slot.buffer.complete(batch, false)
-      if (isRequestDeadlineExceeded(error) || backgroundDeadline.expired()) {
+      const durationMs = Math.max(0, this.now() - startedAt)
+      const timedOut = isRequestDeadlineExceeded(error) || backgroundDeadline?.expired() === true
+      const extractorResult = timedOut ? 'TIMEOUT' : 'PROVIDER_ERROR'
+      const failureCategory = timedOut
+        ? 'MEMORY_BACKGROUND_TIMEOUT'
+        : error instanceof Error
+          ? error.name
+          : 'UNKNOWN'
+      if (timedOut) {
         emitDiagnostic(
           this.log,
           this.sink,
@@ -1464,10 +1859,53 @@ export class MemoryService {
             timeoutMs: this.backgroundTimeoutMs,
             errorCode: 'MEMORY_BACKGROUND_TIMEOUT',
             msgIdToken,
+            batchId,
+            requestId: requestId ?? null,
           },
         )
       }
-      this.emit('MEMORY_TRIGGER', { trigger, role: slot.requesterRole, result: 'FAIL', reason: 'EXTRACTOR_FAILED' })
+      this.emitMemoryFlush({
+        stage: 'EXTRACTOR_COMPLETED',
+        batchId,
+        requestId: requestId ?? null,
+        extractorInvoked,
+        extractorResult,
+        failureCategory,
+        durationMs,
+      })
+      this.emitMemoryFlush({
+        stage: 'FLUSH_COMPLETED',
+        requestId: requestId ?? null,
+        batchId,
+        trigger: triggerKind,
+        sourceMessageCount: batch.length,
+        extractorInvoked,
+        extractorResult,
+        parseOutcome: 'NOT_PARSED',
+        rawCandidateCount: 'UNKNOWN',
+        parsedCandidateCount: 0,
+        parseRejectedCount: 0,
+        acceptedCount: 0,
+        rejectedCount: 0,
+        writtenCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        durationMs,
+        outcome: 'EXTRACTOR_FAILED',
+        failureCategory,
+        result: 'FAIL',
+      })
+      this.emit('MEMORY_TRIGGER', {
+        trigger,
+        role: slot.requesterRole,
+        result: 'FAIL',
+        reason: 'EXTRACTOR_FAILED',
+        batchId,
+        triggerKind,
+        requestId: requestId ?? null,
+        sourceMessageCount: batch.length,
+        durationMs,
+      })
     }
   }
 
@@ -1475,21 +1913,21 @@ export class MemoryService {
     slot: PendingSlot,
     candidate: MemoryCandidate,
     batch: readonly BufferedEntry[],
-  ): { record: MemoryRecord } | { rejection: MemoryCandidateRejection } {
+  ): { record: MemoryRecord } | { rejection: MemoryCandidateRejection; rejectionStage: 'POLICY' | 'EVIDENCE' } {
     const kind = classifyMemoryKind(candidate.content, candidate.kind)
     const subject = classifyMemorySubject(candidate.scopeType, kind, candidate.subject)
     const policyRejection = memoryKindWriteRejection(kind, subject)
     if (policyRejection !== null) {
-      return { rejection: policyRejection }
+      return { rejection: policyRejection, rejectionStage: 'POLICY' }
     }
     if (kind === 'ADDRESS_PREFERENCE' && subject === 'CURRENT_REQUESTER' &&
         !this.hasSelfDeclaredAddressPreferenceEvidence(candidate, batch)) {
-      return { rejection: 'ADDRESS_PREFERENCE_NOT_SELF_DECLARED' }
+      return { rejection: 'ADDRESS_PREFERENCE_NOT_SELF_DECLARED', rejectionStage: 'POLICY' }
     }
 
     let scopeType: MemoryScopeType
     if (candidate.scopeType === MEMORY_SCOPE_GROUP && !isRequesterLocalPreference(subject, kind)) {
-      return { rejection: 'AUTOMATIC_GROUP_SCOPE_NOT_WRITABLE' }
+      return { rejection: 'AUTOMATIC_GROUP_SCOPE_NOT_WRITABLE', rejectionStage: 'POLICY' }
     }
     if (isRequesterLocalPreference(subject, kind)) {
       // The semantic subject is authoritative for requester-local preferences:
@@ -1503,27 +1941,27 @@ export class MemoryService {
     } else if (candidate.scopeType === MEMORY_SCOPE_MEMBER && slot.requesterRole === 'MEMBER') {
       scopeType = MEMORY_SCOPE_MEMBER
     } else {
-      return { rejection: 'SCOPE_NOT_ALLOWED_FOR_ROLE' }
+      return { rejection: 'SCOPE_NOT_ALLOWED_FOR_ROLE', rejectionStage: 'POLICY' }
     }
 
     const scopeId = scopeType === MEMORY_SCOPE_GROUP
       ? slot.conversationId
       : this.personalScopeId(slot)
     if (scopeId.length === 0) {
-      return { rejection: 'SCOPE_IDENTITY_MISSING' }
+      return { rejection: 'SCOPE_IDENTITY_MISSING', rejectionStage: 'POLICY' }
     }
 
     const content = normalizeContentForWrite(candidate.content, scopeType, slot.requesterId)
     const rejection = validateContent(content, [slot.requesterId, slot.conversationId])
     if (rejection !== null) {
-      return { rejection }
+      return { rejection, rejectionStage: 'POLICY' }
     }
 
     // EVIDENCE GATE — the last check before a durable write. The extractor
     // declared the class and the batch references; this runtime derives the
     // confidence, counts distinct valid references and rejects anything the
-    // provider was not allowed to claim. Nothing batch-local (M1/M2, message
-    // bodies, ids) survives into the record.
+    // provider was not allowed to claim. Only server-validated anonymous HMAC
+    // source refs survive as provenance — never M1/M2 labels or raw message IDs.
     const now = this.now()
     const gate = admitAutomaticEvidence({
       declaredEvidenceType: candidate.evidenceType,
@@ -1532,7 +1970,10 @@ export class MemoryService {
       now,
     })
 
-    const buildRecord = (metadata: MemoryEvidenceMetadata) => ({
+    const buildRecord = (
+      metadata: MemoryEvidenceMetadata,
+      provenanceEntries: readonly MemoryProvenanceInputEntry[],
+    ) => ({
       memoryId: this.idFactory(),
       scopeType,
       subject,
@@ -1558,6 +1999,7 @@ export class MemoryService {
         ? { memorySlot: candidate.memorySlot }
         : {}),
       ...metadata,
+      provenance: buildMemoryProvenance(provenanceEntries),
     })
 
     // EVIDENCE FOUNDATION P1: REPEATED_BEHAVIOR routes through the in-memory
@@ -1565,7 +2007,11 @@ export class MemoryService {
     // direct phase-1 gate decision, and every policy/scope/content rejection
     // above keeps its original reason.
     if (gate.outcome === 'ADMIT' && gate.metadata.evidenceType !== 'REPEATED_BEHAVIOR') {
-      return { record: buildRecord(gate.metadata) }
+      const supportingEntries: MemoryProvenanceInputEntry[] = gate.validRefs.map((reference) => {
+        const entry = batch[Number(reference.slice(1)) - 1]!
+        return { ref: entry.sourceMessageRef, occurredAt: entry.occurredAt }
+      })
+      return { record: buildRecord(gate.metadata, supportingEntries) }
     }
 
     if (gate.outcome === 'SKIP' && gate.reason !== 'INSUFFICIENT_EVIDENCE') {
@@ -1577,7 +2023,7 @@ export class MemoryService {
         result: 'SKIPPED',
         reason: gate.reason,
       })
-      return { rejection: gate.reason }
+      return { rejection: gate.reason, rejectionStage: 'EVIDENCE' }
     }
 
     // REPEATED_BEHAVIOR: this batch's contribution joins the runtime-maintained
@@ -1585,14 +2031,21 @@ export class MemoryService {
     // admission. The candidate key is deterministic (scope identity + subject +
     // kind + normalized content); no raw content enters the pool.
     const candidateKey = JSON.stringify([scopeType, scopeId, subject, kind, normalizeEvidenceKeyContent(content)])
-    const sourceMessageKeys = gate.validRefs.map((reference) => {
-      const { messageId } = batch[Number(reference.slice(1)) - 1]!
-      return MemoryText.hash(JSON.stringify([slot.conversationId, slot.requesterId, messageId]))
-    })
+    const sourceMessageKeys: string[] = []
+    const sourceReferences: EvidenceSourceReference[] = []
+    for (const reference of gate.validRefs) {
+      const entry = batch[Number(reference.slice(1)) - 1]!
+      sourceMessageKeys.push(MemoryText.hash(JSON.stringify([slot.conversationId, slot.requesterId, entry.messageId])))
+      sourceReferences.push({
+        ref: entry.sourceMessageRef,
+        occurredAt: Number.isFinite(entry.occurredAt) ? new Date(entry.occurredAt).toISOString() : null,
+      })
+    }
     const added = this.accumulator.addEvidence({
       candidateKey,
       evidenceType: 'REPEATED_BEHAVIOR',
       sourceMessageKeys,
+      sourceReferences,
       scopeId,
     })
     if (added.outcome === 'ACCEPTED') {
@@ -1614,12 +2067,15 @@ export class MemoryService {
 
     if (added.outcome === 'ACCEPTED' && added.newMessageCount > 0 &&
         added.entry.evidenceCount >= REPEATED_EVIDENCE_ADMISSION_THRESHOLD) {
+      const accumulatedProvenance: MemoryProvenanceInputEntry[] = [
+        ...added.entry.sourceProvenanceEntries.values(),
+      ]
       return {
         record: buildRecord(accumulatedRepeatedEvidenceMetadata({
           evidenceCount: added.entry.evidenceCount,
           firstSeenAt: added.entry.firstSeenAt,
           now,
-        })),
+        }), accumulatedProvenance),
       }
     }
     this.emitMemoryEvidence({
@@ -1630,7 +2086,7 @@ export class MemoryService {
       result: 'SKIPPED',
       reason: 'INSUFFICIENT_EVIDENCE',
     })
-    return { rejection: 'INSUFFICIENT_EVIDENCE' }
+    return { rejection: 'INSUFFICIENT_EVIDENCE', rejectionStage: 'EVIDENCE' }
   }
 
   private groupScopeRule(request: Pick<MemoryReadRequest, 'conversationId'>): MemoryAccessRule {
@@ -1753,6 +2209,55 @@ export function validateContent(content: string, protectedRawIdentities: readonl
 }
 
 const MEMORY_WRITE_FAILURE_REPLY = '这条记忆没有保存成功。'
+
+/**
+ * Resolves only server-validated batch references (`M1..M<batch.length>`) to
+ * anonymous HMAC source refs. Model-invented IDs or out-of-range indices are
+ * never trusted and degrade status to PARTIAL / UNKNOWN.
+ */
+function resolveBatchEvidenceSources(
+  declaredRefs: readonly unknown[] | undefined,
+  batch: readonly BufferedEntry[],
+): { sourceRefsField: string; status: MemoryProvenanceStatus } {
+  if (!Array.isArray(declaredRefs) || declaredRefs.length === 0) {
+    return { sourceRefsField: 'UNKNOWN', status: 'UNKNOWN' }
+  }
+  const seenIndices = new Set<number>()
+  const entries: MemoryProvenanceInputEntry[] = []
+  let invalidCount = 0
+  for (const ref of declaredRefs) {
+    if (typeof ref !== 'string') {
+      invalidCount += 1
+      continue
+    }
+    const match = /^M([1-9]\d*)$/u.exec(ref)
+    if (match === null) {
+      invalidCount += 1
+      continue
+    }
+    const index = Number(match[1])
+    if (!Number.isInteger(index) || index < 1 || index > batch.length) {
+      invalidCount += 1
+      continue
+    }
+    if (seenIndices.has(index)) {
+      continue
+    }
+    seenIndices.add(index)
+    const item = batch[index - 1]!
+    entries.push({ ref: item.sourceMessageRef, occurredAt: item.occurredAt })
+  }
+  if (invalidCount > 0) {
+    entries.push({ ref: null, occurredAt: null })
+  }
+  const provenance = buildMemoryProvenance(entries)
+  return {
+    sourceRefsField: provenance.sourceMessageRefs.length > 0
+      ? provenance.sourceMessageRefs.map((item) => item.ref).join(',')
+      : 'UNKNOWN',
+    status: provenance.status,
+  }
+}
 
 function normalizeContentForWrite(content: string, scopeType: MemoryScopeType, requesterId: string): string {
   const normalized = MemoryText.normalize(content)

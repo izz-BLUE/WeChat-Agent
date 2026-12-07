@@ -35,9 +35,14 @@ import {
 } from './assistant-identity.js'
 import {
   isMemorySlot,
+  MEMORY_PROVENANCE_REF_PATTERN,
+  MEMORY_PROVENANCE_VERSION,
   MemoryText,
   type MemoryAccessRule,
+  type MemoryProvenanceSourceRef,
+  type MemoryProvenanceStatus,
   type MemoryRecord,
+  type MemoryRecordProvenance,
   type MemoryScopeType,
   type MemorySlot,
   type MemoryVisibility,
@@ -67,12 +72,44 @@ export interface MemoryStoreOptions {
   pathSource?: string
 }
 
+export interface MemoryStoreSaveContext {
+  requestId?: string
+  batchId?: string
+  candidateId?: string
+  memoryId?: string
+  mutationOperation?: 'ADD' | 'UPDATE' | 'SUPERSEDE' | 'DELETE' | 'UPSERT_ADDRESS' | 'RETIRE_PREFERENCE'
+}
+
+export type MemoryStoreSaveResult = 'PASS' | 'FAIL' | 'NOT_ATTEMPTED'
+
+export interface MemoryStoreWriteResult {
+  status: MemoryWriteStatus
+  operation: 'ADD' | 'UPDATE' | 'SUPERSEDE' | 'DELETE' | 'SKIP'
+  memoryId?: string
+  matchedMemoryId?: string
+  supersededMemoryIds?: readonly string[]
+  saveResult: MemoryStoreSaveResult
+  failureCategory?: string
+}
+
 export interface CurrentSlotWriteResult {
   status: MemoryWriteStatus
   /** The operation attempted, including a failed persistence attempt. */
   action: 'INSERT' | 'SUPERSEDE' | 'SKIP'
   /** Number of old live records retired by a successful write. */
   replacedCount: number
+}
+
+export interface CurrentSlotDetailedWriteResult extends CurrentSlotWriteResult {
+  /** Newly written record ID (or matched existing ID when skipped). */
+  memoryId?: string
+  /** Matched existing record ID when skipped due to identical content. */
+  matchedMemoryId?: string
+  /** Retired record IDs when action is SUPERSEDE. */
+  supersededMemoryIds?: readonly string[]
+  /** Explicit disk persistence outcome, separate from business decision. */
+  saveResult: MemoryStoreSaveResult
+  failureCategory?: string
 }
 
 const RESERVED_SEGMENTS = ['artifacts', 'freeze', 'manifest', 'candidate']
@@ -128,40 +165,82 @@ export class MemoryStore {
   }
 
   public add(record: MemoryRecord): MemoryWriteStatus {
+    return this.addDetailed(record).status
+  }
+
+  public addDetailed(record: MemoryRecord, saveContext?: MemoryStoreSaveContext): MemoryStoreWriteResult {
     if (!this.enabled) {
-      return 'DISABLED'
+      return { status: 'DISABLED', operation: 'SKIP', saveResult: 'NOT_ATTEMPTED' }
     }
 
     const content = MemoryText.normalize(record.content)
     if (content.length === 0) {
-      return 'INVALID'
+      return { status: 'INVALID', operation: 'SKIP', saveResult: 'NOT_ATTEMPTED' }
     }
 
     const hash = MemoryText.hash(content)
-    const duplicate = this.records.some(
+    const duplicate = this.records.find(
       (existing) =>
         !existing.isDeleted &&
         existing.scopeType === record.scopeType &&
         existing.scopeId === record.scopeId &&
         existing.contentHash === hash,
     )
-    if (duplicate) {
-      return 'SKIPPED'
+    if (duplicate !== undefined) {
+      return {
+        status: 'SKIPPED',
+        operation: 'SKIP',
+        memoryId: duplicate.memoryId,
+        matchedMemoryId: duplicate.memoryId,
+        saveResult: 'NOT_ATTEMPTED',
+      }
     }
 
     const stored: MemoryRecord = { ...record, content, contentHash: hash }
     this.records.push(stored)
-    if (!this.save()) {
+    const saved = this.save({
+      ...saveContext,
+      memoryId: saveContext?.memoryId ?? stored.memoryId,
+      mutationOperation: saveContext?.mutationOperation ?? 'ADD',
+    })
+    if (!saved.ok) {
       this.records.pop()
-      return 'FAILED'
+      return {
+        status: 'FAILED',
+        operation: 'ADD',
+        memoryId: stored.memoryId,
+        saveResult: 'FAIL',
+        failureCategory: saved.failureCategory,
+      }
     }
-    return 'WRITTEN'
+    return {
+      status: 'WRITTEN',
+      operation: 'ADD',
+      memoryId: stored.memoryId,
+      saveResult: 'PASS',
+    }
   }
 
   /** Atomically replace the active record(s) for one admitted personal slot. */
-  public upsertCurrentSlot(record: MemoryRecord, authorizedPrevious: readonly MemoryRecord[] = []): CurrentSlotWriteResult {
+  public upsertCurrentSlot(
+    record: MemoryRecord,
+    authorizedPrevious: readonly MemoryRecord[] = [],
+  ): CurrentSlotWriteResult {
+    const detailed = this.upsertCurrentSlotDetailed(record, authorizedPrevious)
+    return {
+      status: detailed.status,
+      action: detailed.action,
+      replacedCount: detailed.replacedCount,
+    }
+  }
+
+  public upsertCurrentSlotDetailed(
+    record: MemoryRecord,
+    authorizedPrevious: readonly MemoryRecord[] = [],
+    saveContext?: MemoryStoreSaveContext,
+  ): CurrentSlotDetailedWriteResult {
     if (!this.enabled) {
-      return { status: 'DISABLED', action: 'SKIP', replacedCount: 0 }
+      return { status: 'DISABLED', action: 'SKIP', replacedCount: 0, saveResult: 'NOT_ATTEMPTED' }
     }
     if ((record.scopeType !== 'OWNER' && record.scopeType !== 'MEMBER') ||
         record.scopeId.trim().length === 0 ||
@@ -175,12 +254,12 @@ export class MemoryStore {
         record.isDeleted ||
         !isMemorySlot(record.memorySlot) ||
         (record.evidenceType !== 'EXPLICIT_SELF_STATEMENT' && record.evidenceType !== 'EXPLICIT_PREFERENCE')) {
-      return { status: 'INVALID', action: 'SKIP', replacedCount: 0 }
+      return { status: 'INVALID', action: 'SKIP', replacedCount: 0, saveResult: 'NOT_ATTEMPTED' }
     }
 
     const content = MemoryText.normalize(record.content)
     if (content.length === 0) {
-      return { status: 'INVALID', action: 'SKIP', replacedCount: 0 }
+      return { status: 'INVALID', action: 'SKIP', replacedCount: 0, saveResult: 'NOT_ATTEMPTED' }
     }
 
     const hash = MemoryText.hash(content)
@@ -200,10 +279,18 @@ export class MemoryStore {
     if (matches.length === 1 && matches[0]?.existing.contentHash === hash &&
         matches[0].existing.scopeId === record.scopeId &&
         (record.origin !== 'EXPLICIT_SELF_PREFERENCE' || matches[0].existing.origin === 'EXPLICIT_SELF_PREFERENCE')) {
-      return { status: 'SKIPPED', action: 'SKIP', replacedCount: 0 }
+      return {
+        status: 'SKIPPED',
+        action: 'SKIP',
+        replacedCount: 0,
+        memoryId: matches[0].existing.memoryId,
+        matchedMemoryId: matches[0].existing.memoryId,
+        saveResult: 'NOT_ATTEMPTED',
+      }
     }
 
     const action = matches.length === 0 ? 'INSERT' : 'SUPERSEDE'
+    const supersededMemoryIds = matches.map(({ existing }) => existing.memoryId)
     const previous = this.records
     const matchingIndexes = new Set(matches.map(({ index }) => index))
     const retired = this.records.map((existing, index) => matchingIndexes.has(index)
@@ -212,19 +299,48 @@ export class MemoryStore {
     const stored: MemoryRecord = { ...record, content, contentHash: hash }
     this.records = [...retired, stored]
 
-    if (!this.save()) {
+    const saved = this.save({
+      ...saveContext,
+      memoryId: saveContext?.memoryId ?? stored.memoryId,
+      mutationOperation: saveContext?.mutationOperation ?? (action === 'INSERT' ? 'ADD' : 'SUPERSEDE'),
+    })
+    if (!saved.ok) {
       this.records = previous
-      return { status: 'FAILED', action, replacedCount: 0 }
+      return {
+        status: 'FAILED',
+        action,
+        replacedCount: 0,
+        memoryId: stored.memoryId,
+        supersededMemoryIds,
+        saveResult: 'FAIL',
+        failureCategory: saved.failureCategory,
+      }
     }
-    return { status: 'WRITTEN', action, replacedCount: matches.length }
+    return {
+      status: 'WRITTEN',
+      action,
+      replacedCount: matches.length,
+      memoryId: stored.memoryId,
+      supersededMemoryIds,
+      saveResult: 'PASS',
+    }
   }
 
   /** Atomic retirement of already-authorized, exact current personal preferences. */
   public retireCurrentPreference(authorized: readonly MemoryRecord[], preference: PresentationPreference, updatedAt: number): MemoryWriteStatus {
-    if (!this.enabled) return 'DISABLED'
+    return this.retireCurrentPreferenceDetailed(authorized, preference, updatedAt).status
+  }
+
+  public retireCurrentPreferenceDetailed(
+    authorized: readonly MemoryRecord[],
+    preference: PresentationPreference,
+    updatedAt: number,
+    saveContext?: MemoryStoreSaveContext,
+  ): MemoryStoreWriteResult {
+    if (!this.enabled) return { status: 'DISABLED', operation: 'SKIP', saveResult: 'NOT_ATTEMPTED' }
     const targets = new Map(authorized.map((record) => [record.memoryId, record]))
     const previous = this.records
-    let changed = false
+    const retiredIds: string[] = []
     this.records = this.records.map((record) => {
       const target = targets.get(record.memoryId)
       const matches = target !== undefined && target.scopeType === record.scopeType && target.scopeId === record.scopeId &&
@@ -233,12 +349,36 @@ export class MemoryStore {
         (preference === 'ADDRESS' ? record.kind === 'ADDRESS_PREFERENCE' :
           record.kind !== 'ADDRESS_PREFERENCE' && record.memorySlot === PRESENTATION_STYLE_SLOTS[preference])
       if (!matches) return record
-      changed = true
+      retiredIds.push(record.memoryId)
       return { ...record, isDeleted: true, updatedAt }
     })
-    if (!changed) { this.records = previous; return 'SKIPPED' }
-    if (!this.save()) { this.records = previous; return 'FAILED' }
-    return 'WRITTEN'
+    if (retiredIds.length === 0) {
+      this.records = previous
+      return { status: 'SKIPPED', operation: 'SKIP', saveResult: 'NOT_ATTEMPTED' }
+    }
+    const saved = this.save({
+      ...saveContext,
+      memoryId: saveContext?.memoryId ?? retiredIds[0],
+      mutationOperation: saveContext?.mutationOperation ?? 'RETIRE_PREFERENCE',
+    })
+    if (!saved.ok) {
+      this.records = previous
+      return {
+        status: 'FAILED',
+        operation: 'DELETE',
+        memoryId: retiredIds[0],
+        supersededMemoryIds: retiredIds,
+        saveResult: 'FAIL',
+        failureCategory: saved.failureCategory,
+      }
+    }
+    return {
+      status: 'WRITTEN',
+      operation: 'DELETE',
+      memoryId: retiredIds[0],
+      supersededMemoryIds: retiredIds,
+      saveResult: 'PASS',
+    }
   }
 
   /**
@@ -247,19 +387,26 @@ export class MemoryStore {
    * performs the atomic single-value replacement.
    */
   public upsertAddressPreference(record: MemoryRecord): MemoryWriteStatus {
+    return this.upsertAddressPreferenceDetailed(record).status
+  }
+
+  public upsertAddressPreferenceDetailed(
+    record: MemoryRecord,
+    saveContext?: MemoryStoreSaveContext,
+  ): MemoryStoreWriteResult {
     if (!this.enabled) {
-      return 'DISABLED'
+      return { status: 'DISABLED', operation: 'SKIP', saveResult: 'NOT_ATTEMPTED' }
     }
     if ((record.scopeType !== 'OWNER' && record.scopeType !== 'MEMBER') ||
         record.scopeId.trim().length === 0 ||
         record.visibility !== 'SHARED' ||
         record.kind !== 'ADDRESS_PREFERENCE' || record.subject !== 'CURRENT_REQUESTER') {
-      return 'INVALID'
+      return { status: 'INVALID', operation: 'SKIP', saveResult: 'NOT_ATTEMPTED' }
     }
 
     const content = MemoryText.normalize(record.content)
     if (content.length === 0) {
-      return 'INVALID'
+      return { status: 'INVALID', operation: 'SKIP', saveResult: 'NOT_ATTEMPTED' }
     }
     const hash = MemoryText.hash(content)
     const matches = this.records
@@ -277,19 +424,34 @@ export class MemoryStore {
       )
 
     if (matches.length === 1 && matches[0]?.existing.contentHash === hash) {
-      return 'SKIPPED'
+      return {
+        status: 'SKIPPED',
+        operation: 'SKIP',
+        memoryId: matches[0].existing.memoryId,
+        matchedMemoryId: matches[0].existing.memoryId,
+        saveResult: 'NOT_ATTEMPTED',
+      }
     }
 
     const previous = this.records
+    let targetMemoryId = record.memoryId
+    let operation: 'ADD' | 'UPDATE' = 'ADD'
+    let supersededMemoryIds: string[] = []
     if (matches.length === 0) {
       this.records = [...this.records, { ...record, content, contentHash: hash }]
     } else {
+      operation = 'UPDATE'
       const primaryIndex = matches[0]!.index
+      targetMemoryId = matches[0]!.existing.memoryId
+      supersededMemoryIds = matches.slice(1).map(({ existing }) => existing.memoryId)
       const matchingIndexes = new Set(matches.map(({ index }) => index))
       this.records = this.records.map((existing, index) => {
         if (index === primaryIndex) {
+          // Strip stale provenance from the overwritten record so prior sources
+          // never masquerade as evidence for the updated address preference.
+          const { provenance: _staleProvenance, ...withoutProvenance } = existing
           return {
-            ...existing,
+            ...withoutProvenance,
             content,
             contentHash: hash,
             updatedAt: record.updatedAt,
@@ -305,6 +467,7 @@ export class MemoryStore {
               firstEvidenceAt: record.firstEvidenceAt,
               lastEvidenceAt: record.lastEvidenceAt,
             }),
+            ...(record.provenance === undefined ? {} : { provenance: record.provenance }),
           }
         }
         return matchingIndexes.has(index)
@@ -313,11 +476,29 @@ export class MemoryStore {
       })
     }
 
-    if (!this.save()) {
+    const saved = this.save({
+      ...saveContext,
+      memoryId: targetMemoryId,
+      mutationOperation: saveContext?.mutationOperation ?? 'UPSERT_ADDRESS',
+    })
+    if (!saved.ok) {
       this.records = previous
-      return 'FAILED'
+      return {
+        status: 'FAILED',
+        operation,
+        memoryId: targetMemoryId,
+        supersededMemoryIds,
+        saveResult: 'FAIL',
+        failureCategory: saved.failureCategory,
+      }
     }
-    return 'WRITTEN'
+    return {
+      status: 'WRITTEN',
+      operation,
+      memoryId: targetMemoryId,
+      supersededMemoryIds,
+      saveResult: 'PASS',
+    }
   }
 
   public update(
@@ -327,24 +508,41 @@ export class MemoryStore {
     kind?: MemoryKind,
     subject?: MemorySubject,
     evidence?: MemoryEvidenceMetadata,
+    provenance?: MemoryRecordProvenance,
   ): boolean {
+    return this.updateDetailed(memoryId, content, updatedAt, kind, subject, evidence, provenance).status === 'WRITTEN'
+  }
+
+  public updateDetailed(
+    memoryId: string,
+    content: string,
+    updatedAt: number,
+    kind?: MemoryKind,
+    subject?: MemorySubject,
+    evidence?: MemoryEvidenceMetadata,
+    provenance?: MemoryRecordProvenance,
+    saveContext?: MemoryStoreSaveContext,
+  ): MemoryStoreWriteResult {
     if (!this.enabled) {
-      return false
+      return { status: 'DISABLED', operation: 'UPDATE', memoryId, saveResult: 'NOT_ATTEMPTED' }
     }
 
     const normalized = MemoryText.normalize(content)
     if (normalized.length === 0) {
-      return false
+      return { status: 'INVALID', operation: 'UPDATE', memoryId, saveResult: 'NOT_ATTEMPTED' }
     }
 
     const index = this.records.findIndex((record) => record.memoryId === memoryId && !record.isDeleted)
     if (index < 0) {
-      return false
+      return { status: 'FAILED', operation: 'UPDATE', memoryId, saveResult: 'NOT_ATTEMPTED' }
     }
 
     const previous = this.records[index] as MemoryRecord
+    // In-place UPDATE replaces content; never retain stale provenance from the
+    // superseded fact so old sources cannot falsely back the new content.
+    const { provenance: _staleProvenance, ...withoutProvenance } = previous
     this.records[index] = {
-      ...previous,
+      ...withoutProvenance,
       content: normalized,
       contentHash: MemoryText.hash(normalized),
       updatedAt,
@@ -357,31 +555,64 @@ export class MemoryStore {
         firstEvidenceAt: evidence.firstEvidenceAt,
         lastEvidenceAt: evidence.lastEvidenceAt,
       }),
+      ...(provenance === undefined ? {} : { provenance }),
     }
-    if (!this.save()) {
+    const saved = this.save({
+      ...saveContext,
+      memoryId,
+      mutationOperation: saveContext?.mutationOperation ?? 'UPDATE',
+    })
+    if (!saved.ok) {
       this.records[index] = previous
-      return false
+      return {
+        status: 'FAILED',
+        operation: 'UPDATE',
+        memoryId,
+        saveResult: 'FAIL',
+        failureCategory: saved.failureCategory,
+      }
     }
-    return true
+    return { status: 'WRITTEN', operation: 'UPDATE', memoryId, saveResult: 'PASS' }
   }
 
   public delete(memoryId: string, updatedAt: number): boolean {
+    return this.deleteDetailed(memoryId, updatedAt).status === 'WRITTEN'
+  }
+
+  public deleteDetailed(
+    memoryId: string,
+    updatedAt: number,
+    saveContext?: MemoryStoreSaveContext,
+  ): MemoryStoreWriteResult {
     if (!this.enabled) {
-      return false
+      return { status: 'DISABLED', operation: 'DELETE', memoryId, saveResult: 'NOT_ATTEMPTED' }
     }
 
     const index = this.records.findIndex((record) => record.memoryId === memoryId && !record.isDeleted)
     if (index < 0) {
-      return false
+      return { status: 'FAILED', operation: 'DELETE', memoryId, saveResult: 'NOT_ATTEMPTED' }
     }
 
     const previous = this.records[index] as MemoryRecord
+    // Soft-delete preserves original fact provenance untouched (the delete
+    // command is logged diagnostically and never becomes evidence for the fact).
     this.records[index] = { ...previous, isDeleted: true, updatedAt }
-    if (!this.save()) {
+    const saved = this.save({
+      ...saveContext,
+      memoryId,
+      mutationOperation: saveContext?.mutationOperation ?? 'DELETE',
+    })
+    if (!saved.ok) {
       this.records[index] = previous
-      return false
+      return {
+        status: 'FAILED',
+        operation: 'DELETE',
+        memoryId,
+        saveResult: 'FAIL',
+        failureCategory: saved.failureCategory,
+      }
     }
-    return true
+    return { status: 'WRITTEN', operation: 'DELETE', memoryId, saveResult: 'PASS' }
   }
 
   /** Historical `RetrieveAsync`: rule match, newest first, bounded count. */
@@ -480,9 +711,16 @@ export class MemoryStore {
   }
 
   /** Atomic replacement: write a sibling temp file, fsync, then rename over. */
-  private save(): boolean {
+  private save(saveContext?: MemoryStoreSaveContext): { ok: boolean; failureCategory?: string } {
     const document: MemoryStoreDocument = { version: MEMORY_STORE_SCHEMA_VERSION, records: this.records }
     const temporaryPath = `${this.filePath}.tmp-${process.pid}`
+    const correlationFields: DiagnosticFields = {
+      ...(saveContext?.requestId ? { requestId: saveContext.requestId } : {}),
+      ...(saveContext?.batchId ? { batchId: saveContext.batchId } : {}),
+      ...(saveContext?.candidateId ? { candidateId: saveContext.candidateId } : {}),
+      ...(saveContext?.memoryId ? { memoryId: saveContext.memoryId } : {}),
+      ...(saveContext?.mutationOperation ? { mutationOp: saveContext.mutationOperation } : {}),
+    }
     try {
       const payload = Buffer.from(`${JSON.stringify(document)}\n`, 'utf8')
       const handle = openSync(temporaryPath, 'w')
@@ -499,17 +737,25 @@ export class MemoryStore {
       } catch {
         // A leftover temp file is harmless; the real failure is reported below.
       }
+      const failureCategory = error instanceof Error ? error.name : 'UNKNOWN'
       this.emit({
         operation: 'SAVE',
         result: 'FAIL',
-        reason: error instanceof Error ? error.name : 'UNKNOWN',
+        reason: failureCategory,
+        failureCategory,
         recordCount: this.liveRecordCount,
+        ...correlationFields,
       })
-      return false
+      return { ok: false, failureCategory }
     }
 
-    this.emit({ operation: 'SAVE', result: 'PASS', recordCount: this.liveRecordCount })
-    return true
+    this.emit({
+      operation: 'SAVE',
+      result: 'PASS',
+      recordCount: this.liveRecordCount,
+      ...correlationFields,
+    })
+    return { ok: true }
   }
 }
 
@@ -587,6 +833,61 @@ function parseEvidenceFields(record: Record<string, unknown>): MemoryEvidenceMet
   }
 }
 
+const PROVENANCE_STATUSES: readonly MemoryProvenanceStatus[] = ['VERIFIED', 'PARTIAL', 'UNKNOWN']
+
+/**
+ * Backward-compatible provenance extension (file schema stays version 1).
+ * Legacy records without `provenance` remain valid and are never migrated
+ * implicitly; present provenance must conform strictly to the v1 contract.
+ */
+function parseProvenance(value: unknown): MemoryRecordProvenance | undefined | null {
+  if (value === undefined) {
+    return undefined
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null
+  }
+  const provenance = value as Record<string, unknown>
+  if (provenance.version !== MEMORY_PROVENANCE_VERSION) {
+    return null
+  }
+  if (typeof provenance.status !== 'string' || !PROVENANCE_STATUSES.includes(provenance.status as MemoryProvenanceStatus)) {
+    return null
+  }
+  if (!Array.isArray(provenance.sourceMessageRefs)) {
+    return null
+  }
+  if (typeof provenance.sourceMessageCount !== 'number' ||
+      !Number.isSafeInteger(provenance.sourceMessageCount) ||
+      provenance.sourceMessageCount < provenance.sourceMessageRefs.length) {
+    return null
+  }
+  if (typeof provenance.truncated !== 'boolean') {
+    return null
+  }
+  const refs: MemoryProvenanceSourceRef[] = []
+  for (const item of provenance.sourceMessageRefs) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return null
+    }
+    const entry = item as Record<string, unknown>
+    if (typeof entry.ref !== 'string' || !MEMORY_PROVENANCE_REF_PATTERN.test(entry.ref)) {
+      return null
+    }
+    if (typeof entry.occurredAt !== 'string' || !Number.isFinite(Date.parse(entry.occurredAt))) {
+      return null
+    }
+    refs.push({ ref: entry.ref, occurredAt: entry.occurredAt })
+  }
+  return {
+    version: MEMORY_PROVENANCE_VERSION,
+    status: provenance.status as MemoryProvenanceStatus,
+    sourceMessageRefs: refs,
+    sourceMessageCount: provenance.sourceMessageCount,
+    truncated: provenance.truncated,
+  }
+}
+
 function parseRecord(value: unknown): MemoryRecord | null {
   if (typeof value !== 'object' || value === null) {
     return null
@@ -617,6 +918,10 @@ function parseRecord(value: unknown): MemoryRecord | null {
   if (evidence === null) {
     return null
   }
+  const provenance = parseProvenance(record.provenance)
+  if (provenance === null) {
+    return null
+  }
 
   return {
     memoryId: record.memoryId,
@@ -636,6 +941,7 @@ function parseRecord(value: unknown): MemoryRecord | null {
     updatedAt: record.updatedAt as number,
     isDeleted: record.isDeleted,
     ...(evidence === undefined ? {} : evidence),
+    ...(provenance === undefined ? {} : { provenance }),
   }
 }
 

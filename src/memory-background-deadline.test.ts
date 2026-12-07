@@ -193,6 +193,8 @@ async function testBackgroundTimeoutAbortsProviderAndRestoresBuffer(): Promise<v
     assert.match(harness.logs.join('\n'), /MEMORY_BACKGROUND_TIMEOUT.*result=TIMEOUT/u)
     assert.match(harness.logs.join('\n'), /trigger=AUTO_CHAT_THRESHOLD.*result=FAIL/u)
 
+    // Pre-warm Node's lazy Web Fetch Response loader before the 25ms retry budget.
+    await completionResponse('[]').json()
     globalThis.fetch = (async () => completionResponse('[]')) as typeof fetch
     harness.service.flushPendingBuffers()
     await harness.service.flushAll()

@@ -22,6 +22,12 @@ export const IDENTITY_OBSERVE_ENV = 'WECHAT_IDENTITY_OBSERVE'
 export const NONE_TOKEN = 'NONE'
 
 const TOKEN_PREFIX_LENGTH = 12
+/** Unified message-id diagnostic token length (>= 16 hex chars, domain-separated HMAC). */
+export const MESSAGE_ID_TOKEN_LENGTH = 16
+/** Long-term memory provenance source message reference length (>= 16 hex chars, domain-separated HMAC). */
+export const SOURCE_MESSAGE_REF_LENGTH = 24
+export const MESSAGE_ID_TOKEN_DOMAIN = 'wechat-agent:message-id-token:v1'
+export const SOURCE_MESSAGE_REF_DOMAIN = 'wechat-agent:memory-source-message-ref:v1'
 const WXID_SHAPE = /^wxid_[0-9A-Za-z_-]+$/
 
 /**
@@ -86,6 +92,20 @@ export function tokenCorrelationMode(env: NodeJS.ProcessEnv = process.env): Toke
   return configuredSalt(env) !== null ? 'SHARED' : 'PROCESS_LOCAL'
 }
 
+/**
+ * True when the active HMAC key is stably configured (either via
+ * `WECHAT_LOG_TOKEN_SALT` >= SHARED_SALT_MIN_BYTES or an explicit override of at
+ * least SHARED_SALT_MIN_BYTES) rather than the ephemeral process-local random
+ * fallback. Long-term persistent provenance requires a stable key so references
+ * match across Agent restarts.
+ */
+export function hasStableTokenKey(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (saltOverride !== null) {
+    return saltOverride.length >= SHARED_SALT_MIN_BYTES
+  }
+  return configuredSalt(env) !== null
+}
+
 /** Salt length in bytes. Reported at boot; the salt itself is never logged. */
 export function tokenSaltByteLength(env: NodeJS.ProcessEnv = process.env): number {
   return (configuredSalt(env) ?? FALLBACK_SALT).length
@@ -119,6 +139,32 @@ function rawValue(input: string | null | undefined): string {
   return typeof input === 'string' ? input.trim() : ''
 }
 
+function rawIdentifierValue(input: string | number | null | undefined): string {
+  if (typeof input === 'number') {
+    return Number.isFinite(input) ? String(input) : ''
+  }
+  return rawValue(input)
+}
+
+function domainScopedHmacToken(
+  domain: string,
+  input: string | number | null | undefined,
+  length: number,
+): string {
+  const raw = rawIdentifierValue(input)
+  if (!raw) {
+    return NONE_TOKEN
+  }
+
+  return createHmac('sha256', processSalt())
+    .update(domain, 'utf8')
+    .update('\0', 'utf8')
+    .update(raw, 'utf8')
+    .digest('hex')
+    .slice(0, length)
+    .toUpperCase()
+}
+
 /**
  * Irreversible token for one raw identity value. Never the value itself.
  *
@@ -138,6 +184,35 @@ export function identityToken(input: string | null | undefined): string {
     .digest('hex')
     .slice(0, TOKEN_PREFIX_LENGTH)
     .toUpperCase()
+}
+
+/**
+ * Unified HMAC-SHA256 diagnostic token for a message ID (16 uppercase hex chars,
+ * domain-separated from identity tokens and long-term memory source refs).
+ * Never falls back to raw IDs or raw ID suffixes even when no shared salt is set.
+ */
+export function messageIdToken(input: string | number | null | undefined): string {
+  return domainScopedHmacToken(MESSAGE_ID_TOKEN_DOMAIN, input, MESSAGE_ID_TOKEN_LENGTH)
+}
+
+/**
+ * Anonymous, domain-separated HMAC-SHA256 reference for long-term memory source
+ * provenance (24 uppercase hex chars). When `requireStableKey` is true, returns
+ * `null` if no cross-restart stable key (`WECHAT_LOG_TOKEN_SALT`) is configured
+ * instead of persisting an ephemeral process-local hash or falling back to a raw ID.
+ */
+export function sourceMessageRef(
+  input: string | number | null | undefined,
+  options?: { requireStableKey?: boolean; env?: NodeJS.ProcessEnv },
+): string | null {
+  const raw = rawIdentifierValue(input)
+  if (!raw) {
+    return null
+  }
+  if (options?.requireStableKey === true && !hasStableTokenKey(options.env)) {
+    return null
+  }
+  return domainScopedHmacToken(SOURCE_MESSAGE_REF_DOMAIN, raw, SOURCE_MESSAGE_REF_LENGTH)
 }
 
 export function looksLikeWxid(input: string | null | undefined): boolean {

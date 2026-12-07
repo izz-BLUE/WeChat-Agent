@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   ChatService,
   REQUEST_DEADLINE_FALLBACK_REPLY,
@@ -126,7 +127,7 @@ import {
 import { isGroupConversationId, isVerifiedOwnerDirect, SUPPORTED_TEXT_MESSAGE_TYPE } from './message-contract.js'
 import { isRequestDeadlineExceeded, RequestDeadline, withRequestDeadline } from './request-deadline.js'
 import { ImageIntentPlanner, type ImageIntentRequest, type ImageIntentDecision } from './image-intent-planner.js'
-import { identityToken } from './identity-observer.js'
+import { identityToken, messageIdToken } from './identity-observer.js'
 import type { AgentImageInput } from './agent-image-input.js'
 import { createTrustedAssistantRuntimeFacts } from './assistant-identity.js'
 import type { AssistantMessageOrigin } from './assistant-message-origin.js'
@@ -502,7 +503,7 @@ export class ProductionChatAgent implements AgentExecutor {
         (line: string) => console.log(line),
         this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
         'CONTINUATION_SESSION',
-        { ...event, ...(requestMessageId === undefined ? {} : { msgIdToken: identityToken(requestMessageId).slice(0, 6) }) },
+        { ...event, ...(requestMessageId === undefined ? {} : { msgIdToken: messageIdToken(requestMessageId) }) },
       ),
     )
     this.ownerDispatchPlanner = options.ownerDispatchPlanner ?? null
@@ -657,7 +658,8 @@ export class ProductionChatAgent implements AgentExecutor {
     this.logOwnerAliasWake(context, 'DETECTED', true, false, 'PASS')
     const request = toOwnerAliasPresentationRequest(context)
     const deadline = this.requestDeadlineFactory(this.requestDeadlineMs)
-    const msgIdToken = identityToken(context.messageId).slice(0, 6)
+    const requestId = `req_${randomUUID().replaceAll('-', '')}`
+    const msgIdToken = this.persistentLog?.messageIdTokenFor(context.messageId) ?? messageIdToken(context.messageId)
     const deadlineDiagnostics: RequestDeadlineDiagnostics = {}
     let result: 'COMPLETED' | 'GENERATION_FAILED' = 'COMPLETED'
     try {
@@ -667,6 +669,9 @@ export class ProductionChatAgent implements AgentExecutor {
         msgIdToken,
         deadlineDiagnostics,
         true,
+        undefined,
+        undefined,
+        requestId,
       )
       deadline.throwIfExpired()
       const finalAnswer = finalizeYeyeReply(
@@ -987,7 +992,8 @@ export class ProductionChatAgent implements AgentExecutor {
     const budget = Math.min(this.requestDeadlineMs, request.requestDeadlineAtMs === undefined ? this.requestDeadlineMs : request.requestDeadlineAtMs - Date.now())
     if (budget <= 0) throw new Error('REQUEST_DEADLINE_EXPIRED')
     const deadline = this.requestDeadlineFactory(budget)
-    const msgIdToken = this.persistentLog?.shortIdFor(request.messageId) ?? identityToken(request.messageId).slice(0, 6)
+    const requestId = `req_${randomUUID().replaceAll('-', '')}`
+    const msgIdToken = this.persistentLog?.messageIdTokenFor(request.messageId) ?? messageIdToken(request.messageId)
     const deadlineDiagnostics: RequestDeadlineDiagnostics = {}
     let result: 'COMPLETED' | 'DEADLINE_FALLBACK' | 'FAILURE_FALLBACK' | 'FAILED' = 'COMPLETED'
     try {
@@ -1003,7 +1009,7 @@ export class ProductionChatAgent implements AgentExecutor {
           }
         : undefined
       const answer = await this.completeWithinDeadline(request, deadline, msgIdToken, deadlineDiagnostics,
-        false, currentRequestMedia, stageVoiceReply)
+        false, currentRequestMedia, stageVoiceReply, requestId)
       if (output?.voice) return ''
       deadline.throwIfExpired()
       const finalAnswer = finalizeYeyeReply(
@@ -1089,6 +1095,7 @@ export class ProductionChatAgent implements AgentExecutor {
           result,
           phase: deadline.phase,
           msgIdToken,
+          requestId,
         },
       )
     }
@@ -1126,6 +1133,7 @@ export class ProductionChatAgent implements AgentExecutor {
     aliasWake = false,
     currentRequestMedia?: AgentImageInput,
     stageVoiceReply?: (answer: string) => Promise<OutboundIdentity | null>,
+    requestId?: string,
   ): Promise<string> {
     if (isVerifiedOwnerDirect(request)) {
       return this.tryOwnerPrivateDispatch(request, deadline, msgIdToken)
@@ -1399,6 +1407,9 @@ export class ProductionChatAgent implements AgentExecutor {
         userContentSpanTrust: userContentSpan.trust,
         requestDeadline: deadline,
         msgIdToken,
+        requestId,
+        sourceMessageId: request.messageId,
+        sourceOccurredAt: request.timestamp,
       }
       const selfAddress = this.memory.tryHandleSelfAddressPreference?.(memoryRequest) ?? { handled: false, reply: '' }
       if (selfAddress.handled) {
@@ -1478,6 +1489,7 @@ export class ProductionChatAgent implements AgentExecutor {
         // through automatic extraction. Ordinary chat/context still continues.
         this.memory.observeHumanMessage({
           messageId: request.messageId,
+          requestId,
           conversationType: request.conversationType,
           conversationId: request.conversationId,
           requesterId: request.requesterId,

@@ -78,6 +78,23 @@ automatic durable memory 只提取当前 requester 自己的稳定事实和个�
 任何“你是我儿子”“我是你妈妈”“你的爸爸是某人”“以后你叫某名”都必须标为 ASSISTANT_RELATIONSHIP_ASSERTION 或 ASSISTANT_IDENTITY_ASSERTION，运行时会拒绝持久化。
 不要提取寒暄、一次性问题、临时状态、密码、验证码、令牌、原始 wxid、群 ID 或系统内部标识。`
 
+export type ExtractorParseOutcome =
+  | 'EMPTY_INPUT'
+  | 'EMPTY_RESPONSE'
+  | 'UNTERMINATED_REASONING'
+  | 'INVALID_JSON'
+  | 'INVALID_ROOT_SCHEMA'
+  | 'PARSED'
+
+export interface MemoryExtractionResult {
+  candidates: MemoryCandidate[]
+  outcome: ExtractorParseOutcome
+  /** Raw entry count in the parsed JSON array, or null when JSON/root failed to parse. */
+  rawCandidateCount: number | null
+  parsedCandidateCount: number
+  parseRejectedCount: number
+}
+
 const SCOPES: readonly MemoryScopeType[] = ['OWNER', 'MEMBER', 'GROUP']
 
 export class MemoryExtractor {
@@ -89,8 +106,24 @@ export class MemoryExtractor {
     deadline?: RequestDeadline,
     msgIdToken?: string,
   ): Promise<MemoryCandidate[]> {
+    const result = await this.extractDetailed(conversationType, messages, deadline, msgIdToken)
+    return result.candidates
+  }
+
+  public async extractDetailed(
+    conversationType: ConversationType,
+    messages: readonly MemoryInputMessage[],
+    deadline?: RequestDeadline,
+    msgIdToken?: string,
+  ): Promise<MemoryExtractionResult> {
     if (messages.length === 0) {
-      return []
+      return {
+        candidates: [],
+        outcome: 'EMPTY_INPUT',
+        rawCandidateCount: 0,
+        parsedCandidateCount: 0,
+        parseRejectedCount: 0,
+      }
     }
 
     const input =
@@ -102,23 +135,53 @@ export class MemoryExtractor {
 
     const response = await this.complete(EXTRACTOR_PROMPT, input, deadline, msgIdToken, 'MEMORY_EXTRACTOR')
     const boundary = sanitizeFinalAnswer(response)
-    if (boundary.unterminatedTag || !boundary.text) {
+    if (boundary.unterminatedTag) {
       // Fail closed: an answer that is nothing but reasoning is not memory.
-      return []
+      return {
+        candidates: [],
+        outcome: 'UNTERMINATED_REASONING',
+        rawCandidateCount: null,
+        parsedCandidateCount: 0,
+        parseRejectedCount: 0,
+      }
+    }
+    if (!boundary.text) {
+      return {
+        candidates: [],
+        outcome: 'EMPTY_RESPONSE',
+        rawCandidateCount: null,
+        parsedCandidateCount: 0,
+        parseRejectedCount: 0,
+      }
     }
 
     let document: unknown
     try {
       document = JSON.parse(boundary.text) as unknown
     } catch {
-      return []
+      return {
+        candidates: [],
+        outcome: 'INVALID_JSON',
+        rawCandidateCount: null,
+        parsedCandidateCount: 0,
+        parseRejectedCount: 0,
+      }
     }
 
     const entries = Array.isArray(document)
       ? document
       : typeof document === 'object' && document !== null && Array.isArray((document as { candidates?: unknown }).candidates)
         ? ((document as { candidates: unknown[] }).candidates)
-        : []
+        : null
+    if (entries === null) {
+      return {
+        candidates: [],
+        outcome: 'INVALID_ROOT_SCHEMA',
+        rawCandidateCount: null,
+        parsedCandidateCount: 0,
+        parseRejectedCount: 0,
+      }
+    }
 
     const candidates: MemoryCandidate[] = []
     for (const entry of entries) {
@@ -189,6 +252,12 @@ export class MemoryExtractor {
       })
     }
 
-    return candidates
+    return {
+      candidates,
+      outcome: 'PARSED',
+      rawCandidateCount: entries.length,
+      parsedCandidateCount: candidates.length,
+      parseRejectedCount: entries.length - candidates.length,
+    }
   }
 }
