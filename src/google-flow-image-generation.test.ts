@@ -523,19 +523,28 @@ async function mockGflow(logPath: string, args: string[]): Promise<void> {
       : prompt === 'truncated' ? PNG.subarray(0, -6) : PNG
   const savedPath = prompt === 'jpeg' ? outputFile.replace(/\.png$/u, '.jpg') : outputFile
   if (prompt !== 'missing') await writeFile(savedPath, content)
+  const modelArg = args[args.indexOf('--model') + 1]
+  const expectedWireModel = modelArg === 'nano2' ? 'NARWHAL'
+    : modelArg === 'nano-pro' ? 'GEM_PIX_2'
+      : 'BELUGA_THINKING_MED'
+  const mismatchedRequestModel = expectedWireModel === 'NARWHAL' ? 'BELUGA_THINKING_MED' : 'NARWHAL'
+  const mismatchedObservedModel = expectedWireModel === 'NARWHAL' ? 'GEM_PIX_2' : 'BELUGA'
   console.log(JSON.stringify({
-    status: 'ok', model: prompt === 'request-model-mismatch' ? 'NARWHAL' : 'GEM_PIX_2',
+    status: 'ok',
+    model: prompt === 'request-model-mismatch' ? mismatchedRequestModel : expectedWireModel,
     images: prompt === 'empty-result' ? [] : [{
       local_path: prompt === 'wrong-path' ? logPath : savedPath,
-      model_name_type: prompt === 'model-mismatch' ? 'BELUGA' : 'GEM_PIX_2',
+      model_name_type: prompt === 'model-mismatch' ? mismatchedObservedModel
+        : prompt === 'nano2-beluga-observed' ? 'BELUGA'
+          : expectedWireModel,
     }],
   }))
 }
 
-function fixture(directory: string, timeoutMs = 5_000, executable = process.execPath) {
+function fixture(directory: string, timeoutMs = 5_000, executable = process.execPath, model?: string) {
   const logPath = join(directory, 'gflow-mock.jsonl')
   const generator = new GoogleFlowImageGenerator({
-    executable, profile: 'default', timeoutMs,
+    executable, profile: 'default', timeoutMs, ...(model === undefined ? {} : { model }),
     prefixArgs: [fileURLToPath(import.meta.url), '--mock-gflow', logPath],
   })
   return { generator, logPath }
@@ -582,8 +591,9 @@ async function testCli(directory: string): Promise<void> {
   assert.equal(result.success, true)
   assert.deepEqual(await readFile(result.imagePath), PNG)
   const [args] = await calls(logPath)
+  assert.equal(generator.modelDisplayName, 'Nano Banana 3')
   assert.deepEqual(args, [
-    'image', 't2i', '--model', 'nano-pro', '--count', '1', '--aspect', '1:1',
+    'image', 't2i', '--model', 'nano3', '--count', '1', '--aspect', '1:1',
     '--profile', 'default', '--ui-mode', 'classic', '--out-file', result.imagePath,
     '--output', 'json', '--', '--out-file 你好 & "月亮"',
   ])
@@ -631,6 +641,45 @@ async function testCli(directory: string): Promise<void> {
   assert.equal(launchFailure.error, 'CLI_UNAVAILABLE')
   assert.equal(launchFailure.diagnostics?.processErrorCode, 'ENOENT')
   assert.equal(launchFailure.diagnostics?.exitCode, undefined)
+
+  // Rollback model checks: nano2 (T2I + I2I + BELUGA observed wire) and nano-pro.
+  const nano2Fixture = fixture(await mkdtemp(join(directory, 'nano2-')), 1_200, process.execPath, 'nano2')
+  assert.equal(nano2Fixture.generator.modelDisplayName, 'Nano Banana 2')
+  const nano2Start = await start('nano2-t2i', '月下小猫', nano2Fixture.generator)
+  assert.equal(nano2Start.status, 'GENERATING')
+  const nano2Result = await nano2Start.completion
+  assert.equal(nano2Result.success, true)
+  const nano2BelugaStart = await start('nano2-beluga', 'nano2-beluga-observed', nano2Fixture.generator)
+  assert.equal(nano2BelugaStart.status, 'GENERATING')
+  assert.equal((await nano2BelugaStart.completion).success, true)
+  const nano2EditStart = await nano2Fixture.generator.start(
+    ROOM_A, 'nano2-i2i', '换背景', outputFile(directory, ROOM_A, 'nano2-i2i'), signal,
+    { referencePath: nano2Result.imagePath },
+  )
+  assert.equal(nano2EditStart.status, 'GENERATING')
+  assert.equal((await nano2EditStart.completion).success, true)
+  const nano2MismatchStart = await start('nano2-mismatch', 'request-model-mismatch', nano2Fixture.generator)
+  assert.equal(nano2MismatchStart.status, 'GENERATING')
+  const nano2Mismatch = await nano2MismatchStart.completion
+  assert.equal(nano2Mismatch.success, false)
+  assert.equal(nano2Mismatch.error, 'MODEL_UNAVAILABLE')
+  const nano2Calls = await calls(nano2Fixture.logPath)
+  assert.deepEqual(nano2Calls[0]?.slice(0, 4), ['image', 't2i', '--model', 'nano2'])
+  assert.deepEqual(nano2Calls[2]?.slice(0, 6), ['image', 'i2i', '--ref', nano2Result.imagePath, '--model', 'nano2'])
+
+  const nanoProFixture = fixture(await mkdtemp(join(directory, 'nano-pro-')), 1_200, process.execPath, 'nano-pro')
+  assert.equal(nanoProFixture.generator.modelDisplayName, 'Nano Banana Pro')
+  const nanoProStart = await start('nano-pro-t2i', '小猫', nanoProFixture.generator)
+  assert.equal(nanoProStart.status, 'GENERATING')
+  assert.equal((await nanoProStart.completion).success, true)
+  assert.deepEqual((await calls(nanoProFixture.logPath))[0]?.slice(0, 4), ['image', 't2i', '--model', 'nano-pro'])
+
+  const invalidModelFixture = fixture(await mkdtemp(join(directory, 'invalid-model-')), 1_200, process.execPath, 'unknown-model')
+  assert.deepEqual(await start('invalid-model', '猫', invalidModelFixture.generator), {
+    status: 'GENERATION_FAILED',
+    error: 'MODEL_UNAVAILABLE',
+  })
+  assert.equal((await calls(invalidModelFixture.logPath)).length, 0)
 }
 
 function fakeCliFailure(logPath: string, exitCode: number, fields: Record<string, unknown>): Promise<void> {
@@ -1502,7 +1551,7 @@ async function testImageEdits(directory: string): Promise<void> {
     assert.notEqual(firstEdit.imagePath, original.imagePath)
     const firstArgs = (await calls(logPath))[1]!
     assert.deepEqual(firstArgs.slice(0, -1), [
-      'image', 'i2i', '--ref', original.imagePath, '--model', 'nano-pro', '--count', '1', '--aspect', '1:1',
+      'image', 'i2i', '--ref', original.imagePath, '--model', 'nano3', '--count', '1', '--aspect', '1:1',
       '--profile', 'default', '--ui-mode', 'classic', '--out-file', firstEdit.imagePath, '--output', 'json', '--',
     ])
     assert.equal(firstArgs.at(-1), change + renderYeyeImageAppearance() + IMAGE_EDIT_PROMPT_SUFFIX)
@@ -1520,7 +1569,7 @@ async function testImageEdits(directory: string): Promise<void> {
     assert.match(String((await submitImplicit('edit-2', secondChange)).text), /正在用 Google Flow 改图/u)
     const secondEdit = await next()
     const secondArgs = (await calls(logPath))[2]!
-    assert.deepEqual(secondArgs.slice(0, 4), ['image', 'i2i', '--ref', firstEdit.imagePath])
+    assert.deepEqual(secondArgs.slice(0, 6), ['image', 'i2i', '--ref', firstEdit.imagePath, '--model', 'nano3'])
     assert.equal(secondArgs.at(-1), secondChange + IMAGE_EDIT_PROMPT_SUFFIX)
     assert.equal((await ack(secondEdit)).kind, 'DELIVERY_ACK_ACCEPTED')
     const restored = await waitFor(async () => {

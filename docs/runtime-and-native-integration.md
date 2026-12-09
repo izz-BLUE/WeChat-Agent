@@ -80,13 +80,13 @@ Runtime 以 `supportsImages: true` 轮询时可以取出图片。图片复用 `P
 
 ## 群聊 Google Flow 生图与改图
 
-功能默认关闭。测试环境在 Agent 启动前设置 `WECHAT_GFLOW_IMAGE_ENABLED=1`。默认使用当前 Windows 用户的 `%USERPROFILE%\.local\bin\gflow.exe` 和已登录的 `default` Profile。可用 `WECHAT_GFLOW_EXECUTABLE` 指定本机 `.exe` 的绝对路径，使用 `WECHAT_GFLOW_PROFILE` 指定现有 Profile。
+功能默认关闭。测试环境在 Agent 启动前设置 `WECHAT_GFLOW_IMAGE_ENABLED=1`。默认使用当前 Windows 用户的 `%USERPROFILE%\.local\bin\gflow.exe` 和已登录的 `default` Profile。可用 `WECHAT_GFLOW_EXECUTABLE` 指定本机 `.exe` 的绝对路径，使用 `WECHAT_GFLOW_PROFILE` 指定现有 Profile，使用 `WECHAT_GFLOW_MODEL` 覆盖生图模型（默认 `nano3`，回滚可选 `nano2` 或 `nano-pro`）。
 
 在 **Runtime** 启动环境设置 `WECHAT_GROUP_IMAGE_GENERATION_GROUPS`，值为以逗号分隔的原始 `@chatroom` ID。再设置 `WECHAT_GFLOW_IMAGE_DIRECTORY` 为 Agent 可写、Runtime 可读的本机盘符绝对目录，例如 Agent 项目下的 `.local\generated-images`。Runtime 为每条授权命令指定输出文件。同一测试群里的 Owner 与普通成员都可原生 @ 或手写 `@椰椰`，发送「帮我画一只坐在月亮上的猫」或「/生图 一只坐在月亮上的猫」。Owner Chat `/发图` 继续通过可信群目录选择目标。
 
 Runtime 核对可信用户正文、显式寻址、群准入配置和发送总开关。`AUTHORIZED` 授权 `/生图`，`EDIT_AUTHORIZED` 授权 `/改图`，两个显式命令直接执行。符合相同资格的自然语言先进入 `IMAGE_INTENT_REQUEST`，默认最多等五秒，Agent 的图片 Planner 结合当前正文和同群候选摘要返回一次结构化判断。Runtime 仅对有效的生成或改图决定签发 `PLANNED_GENERATE` 或 `PLANNED_EDIT` 许可。规划失败回到普通聊天。自然语言执行需要搭配此契约的 Agent 和 Runtime。
 
-Agent 获取有效授权并确认生图需求完整后回复生成状态，后台调用一次 gflow，使用 `nano-pro`（Nano Banana Pro）、一张、`1:1`。CLI 超时为三分钟，同 Profile 繁忙时本次请求会收到提示。
+Agent 获取有效授权并确认生图需求完整后回复生成状态，后台调用一次 gflow，默认使用 `nano3`（Nano Banana 3）、一张、`1:1`（文生图和图生图共用同一模型配置）。CLI 超时为三分钟，同 Profile 繁忙时本次请求会收到提示。
 
 验证后的图片复用现有轮询队列，声明 `GROUP_IMAGE_GENERATION` 并回传 `groupImageGrantId`。Runtime 一次性消费五分钟许可，校验原始群、指定 PNG 或等价的 JPG 文件，再走既有 `UserTriggeredReply` 发送预算与 Native。生成失败可使用该许可发送一条原群提示。确认派发失败后，Runtime 可放行一条原群失败提示，仍受发送预算和总开关约束。图片成功回传 `DISPATCHED` ACK，ACK 超时记为派发未知。
 

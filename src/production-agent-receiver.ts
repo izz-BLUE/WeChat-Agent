@@ -179,12 +179,12 @@ const IMAGE_PROMPT_FAILURE_REPLIES: Record<ContextualImagePromptFailure['status'
   PROVIDER_ERROR: '刚刚没能整理好画图内容，稍后再试一下吧。',
 }
 
-function flowFailureReply(error: FlowGenerationError, edit: boolean): string {
+function flowFailureReply(error: FlowGenerationError, edit: boolean, modelDisplayName = 'Nano Banana 3'): string {
   const action = edit ? '改图' : '生图'
   switch (error) {
     case 'PROFILE_BUSY': return `Flow 正在处理一张图，请稍后再发一条${action}请求。`
     case 'AUTH_REQUIRED': return `${action}失败，Google Flow 会话需要重新验证。`
-    case 'MODEL_UNAVAILABLE': return `${action}失败，Google Flow 当前无法使用 Nano Banana Pro。`
+    case 'MODEL_UNAVAILABLE': return `${action}失败，Google Flow 当前无法使用 ${modelDisplayName}。`
     case 'NETWORK_ERROR': return `${action}失败，连接 Google Flow 时出现网络错误。`
     case 'TIMEOUT': return `${action}超时，Flow 是否已生成尚未确认。`
     case 'GENERATION_RESULT_UNKNOWN':
@@ -1840,7 +1840,7 @@ export class ProductionChatAgent implements AgentExecutor {
     }
     if (started.status === 'GENERATION_FAILED') {
       this.logGroupImageGeneration(msgIdToken, started.status, started.error)
-      return flowFailureReply(started.error, edit)
+      return flowFailureReply(started.error, edit, generator.modelDisplayName)
     }
 
     if (needsContext) logResolution('SUCCESS', true)
@@ -1862,7 +1862,7 @@ export class ProductionChatAgent implements AgentExecutor {
           ? 'GENERATION_RESULT_UNKNOWN'
           : 'GENERATION_FAILED'
         this.logGroupImageGeneration(msgIdToken, failureStatus, generated.error, taskKeyPrefix, generated.diagnostics)
-        feedback(flowFailureReply(generated.error, edit))
+        feedback(flowFailureReply(generated.error, edit, generator.modelDisplayName))
         return
       }
 
@@ -2259,6 +2259,7 @@ export function createProductionAgent(options: ProductionReceiverOptions): Agent
     googleFlowImageGenerator: config.googleFlowImageEnabled ? new GoogleFlowImageGenerator({
       executable: config.googleFlowExecutable,
       profile: config.googleFlowProfile,
+      model: config.googleFlowModel,
     }) : undefined,
     generatedGroupImageStore: new GeneratedGroupImageStore(config.generatedGroupImageFilePath),
     topicCapsuleCompletion: (system, user, deadline, msgIdToken, phase) =>

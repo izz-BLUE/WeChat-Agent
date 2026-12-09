@@ -11,7 +11,43 @@ import type { RequestDeadline } from './request-deadline.js'
 
 const execFileAsync = promisify(execFile)
 const DEFAULT_TIMEOUT_MS = 180_000
-const EXPECTED_IMAGE_MODEL = 'GEM_PIX_2' // gflow's identifier for nano-pro
+export const DEFAULT_GOOGLE_FLOW_IMAGE_MODEL = 'nano3'
+
+interface GoogleFlowImageModelSpec {
+  readonly cliModel: string
+  readonly expectedModel: string
+  readonly observedModels: readonly string[]
+  readonly displayName: string
+}
+
+const GOOGLE_FLOW_IMAGE_MODELS: Readonly<Record<string, GoogleFlowImageModelSpec>> = {
+  nano3: {
+    cliModel: 'nano3',
+    expectedModel: 'BELUGA_THINKING_MED',
+    observedModels: ['BELUGA_THINKING_MED'],
+    displayName: 'Nano Banana 3',
+  },
+  'nano-pro': {
+    cliModel: 'nano-pro',
+    expectedModel: 'GEM_PIX_2',
+    observedModels: ['GEM_PIX_2'],
+    displayName: 'Nano Banana Pro',
+  },
+  nano2: {
+    cliModel: 'nano2',
+    expectedModel: 'NARWHAL',
+    observedModels: ['NARWHAL', 'BELUGA'],
+    displayName: 'Nano Banana 2',
+  },
+}
+
+function resolveImageModelSpec(model?: string): GoogleFlowImageModelSpec | undefined {
+  const normalized = model?.trim().toLowerCase() || DEFAULT_GOOGLE_FLOW_IMAGE_MODEL
+  return Object.hasOwn(GOOGLE_FLOW_IMAGE_MODELS, normalized)
+    ? GOOGLE_FLOW_IMAGE_MODELS[normalized]
+    : undefined
+}
+
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex')
 const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex')
 
@@ -53,6 +89,7 @@ export type FlowGenerationStart =
 interface GoogleFlowImageGeneratorOptions {
   executable: string
   profile: string
+  model?: string
   timeoutMs?: number
   /** Allows an executable entry point with fixed arguments, such as a Node test fixture. */
   prefixArgs?: readonly string[]
@@ -66,6 +103,10 @@ type GenerationInput =
 export class GoogleFlowImageGenerator {
   private activeTask: string | undefined
   public constructor(private readonly options: GoogleFlowImageGeneratorOptions) {}
+
+  public get modelDisplayName(): string {
+    return resolveImageModelSpec(this.options.model)?.displayName ?? '指定生图模型'
+  }
 
   public async isAvailable(): Promise<boolean> {
     const { executable } = this.options
@@ -89,6 +130,10 @@ export class GoogleFlowImageGenerator {
     const { executable, profile } = this.options
     if (!isAbsolute(executable) || (process.platform === 'win32' && !/\.exe$/iu.test(executable))) {
       return { status: 'GENERATION_FAILED', error: 'CLI_UNAVAILABLE' }
+    }
+    const modelSpec = resolveImageModelSpec(this.options.model)
+    if (!modelSpec) {
+      return { status: 'GENERATION_FAILED', error: 'MODEL_UNAVAILABLE' }
     }
     const taskKey = sha256Utf8(`${conversationId}\n${messageId}`)
     const taskDirectory = dirname(outputFile)
@@ -138,19 +183,25 @@ export class GoogleFlowImageGenerator {
     const completion = (async () => {
       const refinePrompt = input?.refinePrompt
       const refinedPrompt = refinePrompt ? await Promise.resolve().then(refinePrompt).catch(() => prompt) : prompt
-      return this.generate(refinedPrompt, profile, outputFile, input?.referencePath)
+      return this.generate(refinedPrompt, profile, modelSpec, outputFile, input?.referencePath)
     })().finally(() => { this.activeTask = undefined })
     return { status: 'GENERATING', taskKey, completion }
   }
 
-  private async generate(prompt: string, profile: string, outputFile: string, referencePath?: string): Promise<FlowGenerationResult> {
+  private async generate(
+    prompt: string,
+    profile: string,
+    modelSpec: GoogleFlowImageModelSpec,
+    outputFile: string,
+    referencePath?: string,
+  ): Promise<FlowGenerationResult> {
     let stdout: string
     try {
       const result = await execFileAsync(this.options.executable, [
         ...(this.options.prefixArgs ?? []),
         'image', referencePath === undefined ? 't2i' : 'i2i',
         ...(referencePath === undefined ? [] : ['--ref', referencePath]),
-        '--model', 'nano-pro', '--count', '1', '--aspect', '1:1',
+        '--model', modelSpec.cliModel, '--count', '1', '--aspect', '1:1',
         '--profile', profile, '--ui-mode', 'classic', '--out-file', outputFile, '--output', 'json', '--', prompt,
       ], {
         windowsHide: true,
@@ -180,7 +231,9 @@ export class GoogleFlowImageGenerator {
         return { success: false, error: 'INVALID_IMAGE' }
       }
       const observedModel = payload.images[0].model_name_type
-      if (payload.model !== EXPECTED_IMAGE_MODEL || (observedModel != null && observedModel !== EXPECTED_IMAGE_MODEL)) {
+      const allowedObserved: readonly unknown[] = modelSpec.observedModels
+      if (payload.model !== modelSpec.expectedModel ||
+          (observedModel != null && !allowedObserved.includes(observedModel))) {
         return { success: false, error: 'MODEL_UNAVAILABLE' }
       }
       // The installed CLI adjusts the extension to the downloaded bytes.

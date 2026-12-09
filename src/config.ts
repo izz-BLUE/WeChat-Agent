@@ -83,6 +83,7 @@ export const config = {
   googleFlowImageEnabled: (process.env.WECHAT_GFLOW_IMAGE_ENABLED ?? '0').trim() === '1',
   googleFlowExecutable: process.env.WECHAT_GFLOW_EXECUTABLE?.trim() || join(homedir(), '.local', 'bin', 'gflow.exe'),
   googleFlowProfile: process.env.WECHAT_GFLOW_PROFILE?.trim() || 'default',
+  googleFlowModel: process.env.WECHAT_GFLOW_MODEL?.trim() || 'nano3',
   openAiImageModel: process.env.OPENAI_IMAGE_MODEL?.trim() ?? '',
   contextMessageLimit: positiveInteger('CONTEXT_MESSAGE_LIMIT', 50),
   maxContextMessages: positiveInteger('MAX_CONTEXT_MESSAGES', 100),
