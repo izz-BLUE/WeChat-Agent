@@ -923,10 +923,22 @@ export class ProductionChatAgent implements AgentExecutor {
         conversationType: 'GROUP', conversationId: request.conversationId, requestMessageId: request.messageId,
         timestamp: request.timestamp, text: '', voiceSha256: sha256Utf8(voiceSilk),
       })
-      console.log(`[GROUP_VOICE] mode=${mode} status=GENERATED durationMs=${durationMs} bytes=${silk.length}`)
+      emitDiagnostic(
+        (line: string) => console.log(line),
+        this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+        'GROUP_VOICE',
+        { mode, status: 'GENERATED', durationMs, bytes: silk.length },
+      )
       return { ...identity, conversationType: 'GROUP', conversationId: request.conversationId, text: '', voiceSilk }
-    } catch {
-      console.log(`[GROUP_VOICE] mode=${mode} status=GENERATION_FAILED stage=${stage}`)
+    } catch (error) {
+      const safeReason = error instanceof Error && /^(?:TTS_[A-Z0-9_]+|VOICE_[A-Z0-9_]+)$/u.test(error.message)
+        ? error.message : 'UNKNOWN'
+      emitDiagnostic(
+        (line: string) => console.log(line),
+        this.persistentLog ? new PersistentRuntimeLogSink(this.persistentLog, 'agent-receiver') : undefined,
+        'GROUP_VOICE',
+        { mode, status: 'GENERATION_FAILED', stage, reason: safeReason },
+      )
       return null
     }
   }

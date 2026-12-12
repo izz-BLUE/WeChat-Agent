@@ -1,7 +1,11 @@
 export const VOICE_SAMPLE_RATE = 16_000
 const PCM_BYTES_PER_FRAME = 640
 const FRAME_MS = 20
-const MIN_DURATION_MS = 1_000
+/** Minimum raw TTS PCM duration (1 SILK frame) so short utterances like "你好" are accepted and padded. */
+const MIN_PCM_DURATION_MS = FRAME_MS
+/** Minimum WeChat SILK duration (50 frames = 1000 ms), matching Runtime VoiceOutboundContract.TryReadDuration. */
+const MIN_SILK_DURATION_MS = 1_000
+const MIN_SILK_PCM_BYTES = (MIN_SILK_DURATION_MS / FRAME_MS) * PCM_BYTES_PER_FRAME
 const MAX_DURATION_MS = 59_980
 export const VOICE_MAX_PCM_BYTES = (MAX_DURATION_MS / FRAME_MS) * PCM_BYTES_PER_FRAME
 const MAX_SILK_BYTES = 256 * 1024
@@ -14,7 +18,7 @@ export function validateVoicePcm(pcm: Buffer, sampleRate = VOICE_SAMPLE_RATE): n
     throw new Error('VOICE_PCM_INVALID')
   }
   const durationMs = pcm.length / (VOICE_SAMPLE_RATE * 2) * 1000
-  if (durationMs < MIN_DURATION_MS || pcm.length > VOICE_MAX_PCM_BYTES) {
+  if (durationMs < MIN_PCM_DURATION_MS || pcm.length > VOICE_MAX_PCM_BYTES) {
     throw new Error('VOICE_DURATION_OUT_OF_RANGE')
   }
   return durationMs
@@ -34,14 +38,17 @@ export function validateVoiceSilk(silk: Buffer): number {
     frames++
   }
   const durationMs = frames * FRAME_MS
-  if (durationMs < MIN_DURATION_MS || durationMs > MAX_DURATION_MS) throw new Error('VOICE_DURATION_OUT_OF_RANGE')
+  if (durationMs < MIN_SILK_DURATION_MS || durationMs > MAX_DURATION_MS) throw new Error('VOICE_DURATION_OUT_OF_RANGE')
   return durationMs
 }
 
 export async function encodeVoiceSilk(pcm: Buffer): Promise<{ silk: Buffer; durationMs: number }> {
   validateVoicePcm(pcm)
-  // Raw PCM can end on a complete sample before the end of its last 20 ms frame.
-  const frameBytes = Math.ceil(pcm.length / PCM_BYTES_PER_FRAME) * PCM_BYTES_PER_FRAME
+  // Pad trailing silence both to align the final 20 ms frame and to satisfy WeChat's 1000 ms SILK floor.
+  const frameBytes = Math.max(
+    MIN_SILK_PCM_BYTES,
+    Math.ceil(pcm.length / PCM_BYTES_PER_FRAME) * PCM_BYTES_PER_FRAME,
+  )
   const input = Buffer.alloc(frameBytes)
   pcm.copy(input)
   const { encode } = await import('silk-wasm')

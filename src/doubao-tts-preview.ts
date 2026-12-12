@@ -30,7 +30,7 @@ const safeMessages = new Map([
   ['TTS_STREAM_INCOMPLETE', '流式响应在完整结束事件之前截断或含有未完成的尾部。'],
   ['TTS_AUDIO_TOO_LONG', 'PCM 字节数超过语音时长上限。'],
   ['VOICE_PCM_INVALID', 'PCM 为空、采样字节不完整，或包含容器头。'],
-  ['VOICE_DURATION_OUT_OF_RANGE', '音频时长超出 1000 至 59980 毫秒。'],
+  ['VOICE_DURATION_OUT_OF_RANGE', '音频时长超出允许范围（PCM 须为 20 至 59980 毫秒，SILK 须为 1000 至 59980 毫秒）。'],
   ['VOICE_SILK_INVALID', 'SILK 头部或总字节数无效。'],
   ['VOICE_SILK_TRUNCATED', 'SILK 帧头不完整。'],
   ['VOICE_SILK_FRAME_INVALID', 'SILK 帧长度无效。'],

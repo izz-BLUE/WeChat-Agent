@@ -117,8 +117,25 @@ if (pipeName) {
   assert.throws(() => validateVoicePcm(pcm, 24000), /VOICE_PCM_INVALID/)
   assert.throws(() => validateVoicePcm(Buffer.alloc(0)), /VOICE_PCM_INVALID/)
   assert.throws(() => validateVoicePcm(Buffer.alloc(639)), /VOICE_PCM_INVALID/)
-  assert.throws(() => validateVoicePcm(Buffer.alloc(31998)), /VOICE_DURATION_OUT_OF_RANGE/)
+  assert.throws(() => validateVoicePcm(Buffer.alloc(638)), /VOICE_DURATION_OUT_OF_RANGE/)
   assert.throws(() => validateVoicePcm(Buffer.alloc(1920000)), /VOICE_DURATION_OUT_OF_RANGE/)
+  // Short valid speech PCM (e.g. 2-char "你好" -> ~640ms) must pass PCM validation and pad with trailing silence to 1000ms SILK.
+  {
+    const shortPcm = Buffer.alloc(20480) // 640 ms at 16kHz 16-bit mono
+    for (let index = 0; index < shortPcm.length / 2; index++) {
+      shortPcm.writeInt16LE(Math.round(16000 * Math.sin(index * Math.PI / 20)), index * 2)
+    }
+    assert.equal(validateVoicePcm(shortPcm), 640)
+    const shortEncoded = await encodeVoiceSilk(shortPcm)
+    assert.equal(shortEncoded.durationMs, 1000)
+    assert.equal(validateVoiceSilk(shortEncoded.silk), 1000)
+    const shortDecoded = await decode(shortEncoded.silk, 16000)
+    assert.equal(shortDecoded.data.length, 32000)
+    const shortSamples = Buffer.from(shortDecoded.data)
+    const speechRms = Math.sqrt(Array.from({ length: 10240 }, (_, i) => shortSamples.readInt16LE(i * 2) ** 2)
+      .reduce((sum, point) => sum + point, 0) / 10240)
+    assert(speechRms > 1000)
+  }
   const encoded = await encodeVoiceSilk(pcm)
   assert.equal(encoded.durationMs, 1020)
   assert.equal(validateVoiceSilk(encoded.silk), 1020)
@@ -291,6 +308,40 @@ if (pipeName) {
         botMentionSpans: [{ start: 0, length: 9999 }], // invalid span -> trust=INVALID
       })
       assert.equal(rInvalid.spoken, null, 'invalid native mention span should not produce trusted voice command')
+    }
+
+    // 7. Short utterance ("/语音 你好 @椰椰\u2005") whose TTS audio is < 1000ms must succeed as 1000ms SILK
+    {
+      const shortAudioPcm = Buffer.alloc(20480) // 640 ms
+      for (let i = 0; i < shortAudioPcm.length / 2; i++) {
+        shortAudioPcm.writeInt16LE(Math.round(14000 * Math.sin(i * Math.PI / 20)), i * 2)
+      }
+      const shortResponseBody = [ready, audio(shortAudioPcm), final].join('\n')
+      let capturedShortText: string | null = null
+      const shortTts = new DoubaoTtsClient('fixture-key', undefined, undefined, async (_u, opts) => {
+        capturedShortText = (JSON.parse(opts?.body as string) as { text: string }).text
+        return stream(shortResponseBody)
+      })
+      const shortAgent = new ProductionChatAgent(voiceChat, { voiceTts: shortTts })
+      const body = '/语音 你好 @椰椰\u2005'
+      const prefix = 'owner-sig:\n'
+      const rawContent = prefix + body
+      const shortMsg: RawHookMessage = {
+        msgId: String(++voiceMsgId), type: 1, timestamp: Date.now(), from: '123@chatroom', wxid: 'owner-sig',
+        content: rawContent, conversationType: 'GROUP', conversationId: '123@chatroom', senderId: 'owner-sig',
+        signature: 'owner-sig', requesterId: 'owner-sig', requesterSource: 'Signature',
+        requesterRole: 'OWNER', ownerConfigured: true,
+        isMentioned: true, explicitlyAddressed: true, activationSource: 'NATIVE_MENTION',
+        botMentionSpans: [{ start: rawContent.indexOf(nativeToken), length: nativeToken.length }],
+        userContentSpan: { start: prefix.length, length: body.length },
+        groupVoiceAuthorized: true,
+      }
+      const shortRes = await runRawAgentPipeline(shortMsg, shortAgent)
+      assert.equal(capturedShortText, '你好')
+      assert.equal(shortRes.status, 'AGENT_RESULT')
+      assert(shortRes.status === 'AGENT_RESULT' && shortRes.outboundCommand?.voiceSilk,
+        'short utterance /语音 你好 @椰椰 must produce valid 1000ms SILK outbound instead of NO_REPLY')
+      assert.equal(validateVoiceSilk(Buffer.from(shortRes.outboundCommand.voiceSilk, 'base64')), 1000)
     }
   }
   console.log('DOUBAO_TTS_OFFLINE=PASS')

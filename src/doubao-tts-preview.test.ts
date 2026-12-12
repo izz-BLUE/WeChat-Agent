@@ -108,6 +108,15 @@ try {
   assert.equal((await readFile(join(successful[1], 'voice-decoded.pcm'))).length, pcm.length)
   assert((await readFile(join(successful[1], 'voice.silk'))).subarray(0, 10).equals(Buffer.from('\x02#!SILK_V3')))
 
+  // Short valid speech PCM (< 1000ms, e.g. "你好") pads to 1000ms SILK cleanly
+  const shortPcm = Buffer.alloc(20_480)
+  const shortSuccessful = args('success-short')
+  assert.equal(await runDoubaoTtsPreview(shortSuccessful, client(async () => makeAudioResponse(shortPcm))), 0)
+  assert.equal(errors.length, 0)
+  assert.equal(logs.length, 2)
+  assert.match(logs[1], /^GENERATED pcmBytes=20480 pcmMs=640 silkBytes=\d+ silkMs=1000$/u)
+  assert.equal((await readFile(join(shortSuccessful[1], 'voice-decoded.pcm'))).length, 32_000)
+
   const cli = spawnSync(process.execPath, [fileURLToPath(new URL('./doubao-tts-preview.js', import.meta.url))], {
     encoding: 'utf8', timeout: 5000,
   })
