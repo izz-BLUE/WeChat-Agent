@@ -1745,10 +1745,432 @@ async function testDirectMemoryDisabled(): Promise<void> {
   assert(explicit.handled === false, 'DIRECT explicit remember was enabled')
 }
 
+async function testOwnerRoleTransitionAfterEnrollment(): Promise<void> {
+  const room = 'room-role-transition@chatroom'
+  const userId = 'sig-role-transition-user'
+  const ownerRule = [{ scopeType: 'OWNER' as const, scopeId: userId, visibility: 'SHARED' as const }]
+  const memberRule = [{ scopeType: 'MEMBER' as const, scopeId: memberScopeId(room, userId), visibility: 'SHARED' as const }]
+
+  // Case 1: MEMBER -> OWNER when old MEMBER buffer is empty
+  {
+    const dir = tempDir()
+    const store = new MemoryStore({ filePath: memoryFileIn(dir), log: () => undefined, pathSource: 'TEST_MEM02_EMPTY' })
+    let call = 0
+    const responses = [
+      JSON.stringify([
+        { scope: 'MEMBER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '我之前以成员身份发言', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+      ]),
+      JSON.stringify([
+        { scope: 'OWNER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '我喜欢手冲咖啡', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+        { scope: 'OWNER', subject: 'CURRENT_REQUESTER', kind: 'SOFT_STYLE_PREFERENCE', content: '以后回答简洁一点', memorySlot: 'DEFAULT_RESPONSE_DETAIL', evidenceType: 'EXPLICIT_PREFERENCE', evidence: ['M2'] },
+      ]),
+    ]
+    const service = new MemoryService({
+      store,
+      extractor: new MemoryExtractor(async () => responses[call++] ?? '[]'),
+      mutate: async () => '{"operation":"NONE"}',
+      log: () => undefined,
+      enableTimer: false,
+    })
+    try {
+      // Flush as MEMBER so PendingSlot exists with empty buffer afterwards
+      for (let i = 1; i <= 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem02-empty-m-${i}`, conversationType: 'GROUP', conversationId: room,
+          requesterId: userId, requesterRole: 'MEMBER', speakerLabel: 'MEMBER_1',
+          text: `成员阶段消息${i}`, timestamp: 1_780_000_000_000 + i, chatTriggered: i === 3,
+        })
+      }
+      await service.flushAll()
+      assert(store.retrieve(memberRule, 10).length === 1, 'initial MEMBER fact was not written')
+
+      // Owner enrollment confirmed in Runtime -> subsequent messages arrive as OWNER
+      for (let i = 1; i <= 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem02-empty-o-${i}`, conversationType: 'GROUP', conversationId: room,
+          requesterId: userId, requesterRole: 'OWNER', speakerLabel: 'OWNER',
+          text: `主人阶段消息${i}`, timestamp: 1_780_000_010_000 + i, chatTriggered: i === 3,
+        })
+      }
+      await service.flushAll()
+      const ownerRecords = store.retrieve(ownerRule, 10)
+      const memberRecords = store.retrieve(memberRule, 10)
+      assert(ownerRecords.some((r) => r.content === '我喜欢手冲咖啡'), 'OWNER fact was dropped after MEMBER->OWNER transition (empty old buffer)')
+      assert(ownerRecords.some((r) => r.content === '以后回答简洁一点'), 'OWNER preference was written to wrong scope after MEMBER->OWNER transition')
+      assert(memberRecords.length === 1, `OWNER preference leaked into MEMBER scope: count=${memberRecords.length}`)
+    } finally {
+      service.close()
+    }
+  }
+
+  // Case 2: MEMBER -> OWNER when old MEMBER buffer still has buffered messages
+  {
+    const dir = tempDir()
+    const store = new MemoryStore({ filePath: memoryFileIn(dir), log: () => undefined, pathSource: 'TEST_MEM02_BUFFERED' })
+    const seenPrompts: string[] = []
+    const service = new MemoryService({
+      store,
+      extractor: new MemoryExtractor(async (_sys, user) => {
+        seenPrompts.push(user)
+        if (user.includes('成员积压')) {
+          // Even if extractor mistakenly outputs OWNER for old MEMBER batch, it MUST be rejected!
+          return JSON.stringify([
+            { scope: 'OWNER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '越权旧成员事实', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+            { scope: 'MEMBER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '普通旧成员事实', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+          ])
+        }
+        return JSON.stringify([
+          { scope: 'OWNER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '合法主人新事实', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+        ])
+      }),
+      mutate: async () => '{"operation":"NONE"}',
+      log: () => undefined,
+      enableTimer: false,
+    })
+    try {
+      // 2 buffered MEMBER messages (below threshold 3)
+      for (let i = 1; i <= 2; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem02-buf-m-${i}`, conversationType: 'GROUP', conversationId: room,
+          requesterId: userId, requesterRole: 'MEMBER', speakerLabel: 'MEMBER_1',
+          text: `成员积压${i}`, timestamp: 1_780_000_020_000 + i, chatTriggered: false,
+        })
+      }
+      // Switch to OWNER: 1st OWNER message MUST NOT merge with the 2 old MEMBER messages to trigger flush!
+      service.observeHumanMessage({
+        messageId: 'mem02-buf-o-1', conversationType: 'GROUP', conversationId: room,
+        requesterId: userId, requesterRole: 'OWNER', speakerLabel: 'OWNER',
+        text: '主人消息1', timestamp: 1_780_000_030_001, chatTriggered: true,
+      })
+      await service.flushAll()
+      assert(seenPrompts.length === 0, '1 OWNER message merged with 2 old MEMBER messages and prematurely flushed')
+
+      // 2 more OWNER messages reach threshold 3 cleanly with ONLY OWNER messages
+      for (let i = 2; i <= 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem02-buf-o-${i}`, conversationType: 'GROUP', conversationId: room,
+          requesterId: userId, requesterRole: 'OWNER', speakerLabel: 'OWNER',
+          text: `主人消息${i}`, timestamp: 1_780_000_030_000 + i, chatTriggered: i === 3,
+        })
+      }
+      await service.flushAll()
+      const finalPromptCount: number = seenPrompts.length
+      assert(finalPromptCount === 1, 'OWNER batch did not flush cleanly')
+      assert(!seenPrompts[0]!.includes('成员积压'), 'old MEMBER buffered messages leaked into OWNER extraction batch')
+      const ownerRecords = store.retrieve(ownerRule, 10)
+      assert(ownerRecords.length === 1 && ownerRecords[0]?.content === '合法主人新事实', 'OWNER fact was not stored cleanly')
+      assert(!ownerRecords.some((r) => r.content.includes('越权')), 'old MEMBER content escalated to OWNER')
+    } finally {
+      service.close()
+    }
+  }
+
+  // Case 3: MEMBER -> OWNER while an old MEMBER flush is still in flight
+  {
+    const dir = tempDir()
+    const store = new MemoryStore({ filePath: memoryFileIn(dir), log: () => undefined, pathSource: 'TEST_MEM02_INFLIGHT' })
+    let releaseOldMemberFlush!: (value: string) => void
+    const oldMemberDeferred = new Promise<string>((resolve) => { releaseOldMemberFlush = resolve })
+      let extractorCalls = 0
+      const getExtractorCalls = () => extractorCalls
+      const service = new MemoryService({
+        store,
+        extractor: new MemoryExtractor(async (_sys, user) => {
+          extractorCalls += 1
+          if (user.includes('旧飞行成员消息')) {
+            return oldMemberDeferred
+          }
+          return JSON.stringify([
+            { scope: 'OWNER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '飞行期间主人新事实', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+          ])
+        }),
+        mutate: async () => '{"operation":"NONE"}',
+        log: () => undefined,
+        enableTimer: false,
+      })
+      try {
+        // Start in-flight MEMBER flush
+        for (let i = 1; i <= 3; i += 1) {
+          service.observeHumanMessage({
+            messageId: `mem02-inf-m-${i}`, conversationType: 'GROUP', conversationId: room,
+            requesterId: userId, requesterRole: 'MEMBER', speakerLabel: 'MEMBER_1',
+            text: `旧飞行成员消息${i}`, timestamp: 1_780_000_040_000 + i, chatTriggered: i === 3,
+          })
+        }
+        assert(getExtractorCalls() === 1, 'initial MEMBER flush did not start')
+
+        // While old MEMBER flush is in flight, role becomes OWNER and 3 OWNER messages arrive
+        for (let i = 1; i <= 3; i += 1) {
+          service.observeHumanMessage({
+            messageId: `mem02-inf-o-${i}`, conversationType: 'GROUP', conversationId: room,
+            requesterId: userId, requesterRole: 'OWNER', speakerLabel: 'OWNER',
+            text: `飞行期间主人消息${i}`, timestamp: 1_780_000_050_000 + i, chatTriggered: i === 3,
+          })
+        }
+        assert(getExtractorCalls() === 2, 'in-flight MEMBER flush blocked new OWNER flush')
+
+      // Now finish old MEMBER flush with both a MEMBER fact and an attempted OWNER escalation
+      releaseOldMemberFlush(JSON.stringify([
+        { scope: 'OWNER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '飞行旧批次越权事实', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+        { scope: 'MEMBER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '飞行旧批次合法成员事实', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M2'] },
+      ]))
+      await service.flushAll()
+
+      const ownerRecords = store.retrieve(ownerRule, 10)
+      const memberRecords = store.retrieve(memberRule, 10)
+      assert(ownerRecords.length === 1 && ownerRecords[0]?.content === '飞行期间主人新事实', 'OWNER scope polluted or missing after in-flight transition')
+      assert(memberRecords.length === 1 && memberRecords[0]?.content === '飞行旧批次合法成员事实', 'old MEMBER flush did not stay isolated in MEMBER scope')
+    } finally {
+      releaseOldMemberFlush('[]')
+      service.close()
+    }
+  }
+}
+
+async function testPersistenceFailureRecoveryBoundedAndPartial(): Promise<void> {
+  const room = 'room-mem03-recovery@chatroom'
+  const userId = 'sig-mem03-member'
+  const memberRule = [{ scopeType: 'MEMBER' as const, scopeId: memberScopeId(room, userId), visibility: 'SHARED' as const }]
+
+  // 1. Single candidate fails initial save, recovers after filesystem unblocks without re-calling extractor
+  {
+    const dir = tempDir()
+    const filePath = memoryFileIn(dir)
+    const blockingTempPath = `${filePath}.tmp-${process.pid}`
+    let extractorCalls = 0
+    const getExtractorCalls = () => extractorCalls
+    const store = new MemoryStore({ filePath, log: () => undefined, pathSource: 'TEST_MEM03_SINGLE' })
+    const service = new MemoryService({
+      store,
+      extractor: new MemoryExtractor(async () => {
+        extractorCalls += 1
+        return JSON.stringify([
+          { scope: 'MEMBER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '我喜欢清晨跑步', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+        ])
+      }),
+      mutate: async () => '{"operation":"NONE"}',
+      log: () => undefined,
+      enableTimer: false,
+    })
+    try {
+      mkdirSync(blockingTempPath, { recursive: true })
+      for (let i = 1; i <= 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem03-single-${i}`, conversationType: 'GROUP', conversationId: room,
+          requesterId: userId, requesterRole: 'MEMBER', speakerLabel: 'MEMBER_1',
+          text: `跑步消息${i}`, timestamp: 1_780_010_000_000 + i, chatTriggered: i === 3,
+        })
+      }
+      await service.flushAll()
+      assert(store.liveRecordCount === 0, 'failed save should roll back in-memory store')
+      assert(getExtractorCalls() === 1, 'initial flush should invoke extractor once')
+
+      // Filesystem recovers -> timer flush recovers the failed candidate without re-calling extractor
+      rmSync(blockingTempPath, { recursive: true, force: true })
+      service.flushPendingBuffers()
+      await service.flushAll()
+      const live = store.retrieve(memberRule, 10)
+      assert(live.length === 1 && live[0]?.content === '我喜欢清晨跑步', 'failed single candidate was permanently lost after recovery')
+      assert(getExtractorCalls() === 1, 'persistence retry unnecessarily re-invoked extractor LLM')
+
+      // Reload from disk confirms durable persistence
+      const restarted = new MemoryStore({ filePath, log: () => undefined, pathSource: 'TEST_MEM03_SINGLE_RELOAD' })
+      assert(restarted.retrieve(memberRule, 10).length === 1, 'recovered candidate was not persisted to disk')
+    } finally {
+      rmSync(blockingTempPath, { recursive: true, force: true })
+      service.close()
+    }
+  }
+
+  // 2. Multi-candidate batch: candidate 1 succeeds, candidate 2 fails save -> only candidate 2 retried, zero duplicates
+  {
+    const dir = tempDir()
+    const filePath = memoryFileIn(dir)
+    const blockingTempPath = `${filePath}.tmp-${process.pid}`
+    let extractorCalls = 0
+    const getExtractorCalls = () => extractorCalls
+    let savePassCount = 0
+    const store = new MemoryStore({
+      filePath,
+      log: (line) => {
+        if (line.includes('operation=SAVE') && line.includes('result=PASS')) {
+          savePassCount += 1
+          if (savePassCount === 1) {
+            // Inject real filesystem failure right before candidate 2 persists
+            mkdirSync(blockingTempPath, { recursive: true })
+          }
+        }
+      },
+      pathSource: 'TEST_MEM03_PARTIAL',
+    })
+    const service = new MemoryService({
+      store,
+      extractor: new MemoryExtractor(async () => {
+        extractorCalls += 1
+        return JSON.stringify([
+          { scope: 'MEMBER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '我喜欢徒步', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+          { scope: 'MEMBER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '我喜欢胶片摄影', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M2'] },
+        ])
+      }),
+      mutate: async () => '{"operation":"NONE"}',
+      log: () => undefined,
+      enableTimer: false,
+    })
+    try {
+      for (let i = 1; i <= 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem03-partial-${i}`, conversationType: 'GROUP', conversationId: room,
+          requesterId: userId, requesterRole: 'MEMBER', speakerLabel: 'MEMBER_1',
+          text: `部分失败消息${i}`, timestamp: 1_780_020_000_000 + i, chatTriggered: i === 3,
+        })
+      }
+      await service.flushAll()
+      const afterPartial = store.retrieve(memberRule, 10)
+      assert(afterPartial.length === 1 && afterPartial[0]?.content === '我喜欢徒步', 'candidate 1 should persist while candidate 2 rolls back')
+
+      // Recover filesystem and drain retry
+      rmSync(blockingTempPath, { recursive: true, force: true })
+      service.flushPendingBuffers()
+      await service.flushAll()
+      const afterRecovery = store.retrieve(memberRule, 10)
+      assert(afterRecovery.length === 2, `expected 2 live records after partial recovery, got ${afterRecovery.length}`)
+      assert(afterRecovery.some((r) => r.content === '我喜欢徒步'), 'candidate 1 missing after recovery')
+      assert(afterRecovery.some((r) => r.content === '我喜欢胶片摄影'), 'candidate 2 not recovered')
+      assert(getExtractorCalls() === 1, 'partial batch recovery must not re-call extractor LLM')
+      assert(savePassCount === 2, `expected exactly 2 successful saves (no duplicate write for candidate 1), got ${savePassCount}`)
+    } finally {
+      rmSync(blockingTempPath, { recursive: true, force: true })
+      service.close()
+    }
+  }
+
+  // 3. Continuous persistence failure is bounded (never infinite retry / busy loop)
+  {
+    const dir = tempDir()
+    const filePath = memoryFileIn(dir)
+    const blockingTempPath = `${filePath}.tmp-${process.pid}`
+    let saveFailCount = 0
+    let extractorCalls = 0
+    const getSaveFailCount = () => saveFailCount
+    const getExtractorCalls = () => extractorCalls
+    const store = new MemoryStore({
+      filePath,
+      log: (line) => {
+        if (line.includes('operation=SAVE') && line.includes('result=FAIL')) {
+          saveFailCount += 1
+        }
+      },
+      pathSource: 'TEST_MEM03_BOUNDED',
+    })
+    const service = new MemoryService({
+      store,
+      extractor: new MemoryExtractor(async () => {
+        extractorCalls += 1
+        return JSON.stringify([
+          { scope: 'MEMBER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '持续失败测试事实', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+        ])
+      }),
+      mutate: async () => '{"operation":"NONE"}',
+      log: () => undefined,
+      enableTimer: false,
+    })
+    try {
+      mkdirSync(blockingTempPath, { recursive: true })
+      for (let i = 1; i <= 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem03-bounded-${i}`, conversationType: 'GROUP', conversationId: room,
+          requesterId: userId, requesterRole: 'MEMBER', speakerLabel: 'MEMBER_1',
+          text: `持续失败${i}`, timestamp: 1_780_030_000_000 + i, chatTriggered: i === 3,
+        })
+      }
+      await service.flushAll()
+      for (let tick = 0; tick < 8; tick += 1) {
+        service.flushPendingBuffers()
+        await service.flushAll()
+      }
+      assert(getSaveFailCount() === 3, `expected bounded 3 total save attempts, got ${getSaveFailCount()}`)
+      assert(getExtractorCalls() === 1, 'bounded persistence retries must not re-call extractor')
+      assert(store.liveRecordCount === 0, 'failed saves must leave store empty')
+    } finally {
+      rmSync(blockingTempPath, { recursive: true, force: true })
+      service.close()
+    }
+  }
+
+  // 4. Duplicate candidates and policy/evidence rejections NEVER enter persistence retry
+  {
+    const dir = tempDir()
+    const filePath = memoryFileIn(dir)
+    const blockingTempPath = `${filePath}.tmp-${process.pid}`
+    let saveAttemptsAfterSeed = 0
+    let seeded = false
+    const store = new MemoryStore({
+      filePath,
+      log: (line) => {
+        if (seeded && line.includes('operation=SAVE')) {
+          saveAttemptsAfterSeed += 1
+        }
+      },
+      pathSource: 'TEST_MEM03_NON_RETRYABLE',
+    })
+    store.add({
+      memoryId: 'mem03-existing-dup',
+      scopeType: 'MEMBER',
+      scopeId: memberScopeId(room, userId),
+      content: '我已经存在这条记忆',
+      contentHash: '',
+      visibility: 'SHARED',
+      origin: 'AUTOMATIC',
+      kind: 'SELF_FACT',
+      subject: 'CURRENT_REQUESTER',
+      sourceConversationType: 'GROUP',
+      sourceConversationId: room,
+      sourceSenderId: userId,
+      createdAt: 1,
+      updatedAt: 1,
+      isDeleted: false,
+    })
+    seeded = true
+
+    const service = new MemoryService({
+      store,
+      extractor: new MemoryExtractor(async () => JSON.stringify([
+        { scope: 'MEMBER', subject: 'CURRENT_REQUESTER', kind: 'SELF_FACT', content: '我已经存在这条记忆', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] },
+        { scope: 'GROUP', subject: 'GROUP', kind: 'EPHEMERAL_CONVENTION', content: '临时群约定', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M2'] },
+        { scope: 'MEMBER', subject: 'CURRENT_REQUESTER', kind: 'SOFT_STYLE_PREFERENCE', content: '似乎喜欢短句', evidenceType: 'INFERRED_PATTERN', evidence: ['M3'] },
+      ])),
+      mutate: async () => '{"operation":"NONE"}',
+      log: () => undefined,
+      enableTimer: false,
+    })
+    try {
+      mkdirSync(blockingTempPath, { recursive: true })
+      for (let i = 1; i <= 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem03-nonretry-${i}`, conversationType: 'GROUP', conversationId: room,
+          requesterId: userId, requesterRole: 'MEMBER', speakerLabel: 'MEMBER_1',
+          text: `忽略候选${i}`, timestamp: 1_780_040_000_000 + i, chatTriggered: i === 3,
+        })
+      }
+      await service.flushAll()
+      rmSync(blockingTempPath, { recursive: true, force: true })
+      service.flushPendingBuffers()
+      await service.flushAll()
+      assert(saveAttemptsAfterSeed === 0, `duplicates and rejections should never retry save, got ${saveAttemptsAfterSeed}`)
+      assert(store.liveRecordCount === 1, 'store count changed unexpectedly')
+    } finally {
+      rmSync(blockingTempPath, { recursive: true, force: true })
+      service.close()
+    }
+  }
+}
+
 // ------------------------------------------------------------------ execution
 
 const CASES: Array<[string, () => Promise<void>]> = [
   ['same-requester-continuity', testSameRequesterContinuity],
+  ['owner-role-transition-after-enrollment', testOwnerRoleTransitionAfterEnrollment],
+  ['persistence-failure-recovery-bounded-and-partial', testPersistenceFailureRecoveryBoundedAndPartial],
   ['restart-persistence', testRestartPersistence],
   ['cross-requester-personal-isolation', testCrossRequesterIsolation],
   ['requester-cross-group-continuity', testCrossGroupPersonalContinuity],

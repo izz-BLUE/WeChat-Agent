@@ -582,9 +582,195 @@ async function testTemporalDiagnosticContainsOnlyEnumsAndCounts(): Promise<void>
   }
 }
 
+async function testOwnerCrossGroupOutOfOrderFactOrdering(): Promise<void> {
+  const ownerId = 'owner-cross-group-temporal'
+  const roomA = 'owner-group-a@chatroom'
+  const roomB = 'owner-group-b@chatroom'
+  const ownerRule = [{ scopeType: 'OWNER' as const, scopeId: ownerId, visibility: 'SHARED' as const }]
+
+  // 1. Out-of-order completion: Group B newer fact (t=2000) saves BEFORE Group A older fact (t=1000) finishes extracting
+  {
+    const filePath = memoryFileIn(tempDir())
+    let releaseOldGroupA!: (value: string) => void
+    const oldGroupADeferred = new Promise<string>((resolve) => { releaseOldGroupA = resolve })
+    let wallClock = 1_780_100_000_000
+    let idIndex = 0
+    const store = new MemoryStore({ filePath, log: () => undefined, pathSource: 'TEST_MEM01_OOO' })
+    const service = new MemoryService({
+      store,
+      extractor: new MemoryExtractor(async (_sys, user) => {
+        if (user.includes('住广州')) {
+          return oldGroupADeferred
+        }
+        return JSON.stringify([{
+          subject: 'CURRENT_REQUESTER',
+          scope: 'OWNER',
+          kind: 'SELF_FACT',
+          content: '我已经搬到深圳住了',
+          memorySlot: 'CURRENT_PRIMARY_RESIDENCE',
+          evidenceType: 'EXPLICIT_SELF_STATEMENT',
+          evidence: ['M1'],
+        }])
+      }),
+      mutate: async () => '{"operation":"NONE"}',
+      now: () => { wallClock += 1_000; return wallClock },
+      idFactory: () => `mem01-ooo-${++idIndex}`,
+      log: () => undefined,
+      enableTimer: false,
+    })
+    try {
+      // Group A: earlier message timestamp (t = 1_780_000_001_000), extraction stays in flight
+      for (let i = 0; i < 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem01-a-${i}`, conversationType: 'GROUP', conversationId: roomA,
+          requesterId: ownerId, requesterRole: 'OWNER', speakerLabel: 'OWNER',
+          text: i === 0 ? '我现在主要住广州' : `群A闲聊${i}`,
+          timestamp: 1_780_000_001_000 + i * 100, chatTriggered: i === 2,
+        })
+      }
+
+      // Group B: later message timestamp (t = 1_780_000_009_000), completes and saves FIRST
+      for (let i = 0; i < 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem01-b-${i}`, conversationType: 'GROUP', conversationId: roomB,
+          requesterId: ownerId, requesterRole: 'OWNER', speakerLabel: 'OWNER',
+          text: i === 0 ? '我已经搬到深圳住了' : `群B闲聊${i}`,
+          timestamp: 1_780_000_009_000 + i * 100, chatTriggered: i === 2,
+        })
+      }
+
+      // Advance wall clock so Group A's extraction completion/persistence time is LATER than Group B's
+      wallClock += 60_000
+      releaseOldGroupA(JSON.stringify([{
+        subject: 'CURRENT_REQUESTER',
+        scope: 'OWNER',
+        kind: 'SELF_FACT',
+        content: '我现在主要住广州',
+        memorySlot: 'CURRENT_PRIMARY_RESIDENCE',
+        evidenceType: 'EXPLICIT_SELF_STATEMENT',
+        evidence: ['M1'],
+      }]))
+      await service.flushAll()
+
+      const live = store.retrieve(ownerRule, 10)
+      assert.equal(live.length, 1, 'expected exactly one live residence record')
+      assert.equal(live[0]?.content, '我已经搬到深圳住了', 'stale Group A fact overwrote newer Group B fact')
+
+      // Owner cross-group sharing still works in BOTH groups
+      const readInA = await service.retrieveForChat({
+        conversationType: 'GROUP', conversationId: roomA, requesterId: ownerId, requesterRole: 'OWNER', question: '我现在住哪',
+      })
+      const readInB = await service.retrieveForChat({
+        conversationType: 'GROUP', conversationId: roomB, requesterId: ownerId, requesterRole: 'OWNER', question: '我现在住哪',
+      })
+      assert.deepEqual(readInA.map((x) => x.content), ['我已经搬到深圳住了'])
+      assert.deepEqual(readInB.map((x) => x.content), ['我已经搬到深圳住了'])
+
+      // Restart reload preserves the newer fact AND its factOccurredAt ordering
+      const restartedStore = new MemoryStore({ filePath, log: () => undefined, pathSource: 'TEST_MEM01_RESTART' })
+      const restartedLive = restartedStore.retrieve(ownerRule, 10)
+      assert.equal(restartedLive.length, 1)
+      assert.equal(restartedLive[0]?.content, '我已经搬到深圳住了')
+
+      // Even after restart, a stale record with earlier factOccurredAt cannot overwrite Shenzhen
+      const stalePostRestart = restartedStore.upsertCurrentSlotDetailed({
+        ...record({
+          memoryId: 'mem01-post-restart-stale',
+          content: '我现在主要住广州',
+          slot: 'CURRENT_PRIMARY_RESIDENCE',
+          scopeType: 'OWNER',
+          scopeId: ownerId,
+        }),
+        updatedAt: wallClock + 120_000,
+        createdAt: wallClock + 120_000,
+        factOccurredAt: 1_780_000_002_000,
+      })
+      assert.equal(stalePostRestart.status, 'SKIPPED', 'post-restart stale fact overwrote reloaded newer fact')
+      assert.equal(restartedStore.retrieve(ownerRule, 10)[0]?.content, '我已经搬到深圳住了')
+
+      // Untimed automatic record also cannot overwrite a timed fact
+      const untimed = restartedStore.upsertCurrentSlotDetailed({
+        ...record({
+          memoryId: 'mem01-post-restart-untimed',
+          content: '我现在主要住杭州',
+          slot: 'CURRENT_PRIMARY_RESIDENCE',
+          scopeType: 'OWNER',
+          scopeId: ownerId,
+        }),
+        updatedAt: wallClock + 130_000,
+        createdAt: wallClock + 130_000,
+      })
+      assert.equal(untimed.status, 'SKIPPED', 'untimed automatic record overwrote timed fact')
+      assert.equal(restartedStore.retrieve(ownerRule, 10)[0]?.content, '我已经搬到深圳住了')
+
+      // Strictly newer fact DOES supersede normally
+      const newer = restartedStore.upsertCurrentSlotDetailed({
+        ...record({
+          memoryId: 'mem01-post-restart-newer',
+          content: '我已经搬到上海住了',
+          slot: 'CURRENT_PRIMARY_RESIDENCE',
+          scopeType: 'OWNER',
+          scopeId: ownerId,
+        }),
+        updatedAt: wallClock + 140_000,
+        createdAt: wallClock + 140_000,
+        factOccurredAt: 1_780_000_020_000,
+      })
+      assert.equal(newer.status, 'WRITTEN')
+      assert.equal(newer.action, 'SUPERSEDE')
+      assert.equal(restartedStore.retrieve(ownerRule, 10)[0]?.content, '我已经搬到上海住了')
+    } finally {
+      releaseOldGroupA('[]')
+      service.close()
+    }
+  }
+
+  // 2. Normal in-order extraction: old fact (t=1000) extracted first, new fact (t=2000) extracted second -> updates normally
+  {
+    const filePath = memoryFileIn(tempDir())
+    let call = 0
+    const responses = [
+      JSON.stringify([{ subject: 'CURRENT_REQUESTER', scope: 'OWNER', kind: 'SELF_FACT', content: '我现在主要住广州', memorySlot: 'CURRENT_PRIMARY_RESIDENCE', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] }]),
+      JSON.stringify([{ subject: 'CURRENT_REQUESTER', scope: 'OWNER', kind: 'SELF_FACT', content: '我已经搬到深圳住了', memorySlot: 'CURRENT_PRIMARY_RESIDENCE', evidenceType: 'EXPLICIT_SELF_STATEMENT', evidence: ['M1'] }]),
+    ]
+    const store = new MemoryStore({ filePath, log: () => undefined, pathSource: 'TEST_MEM01_INORDER' })
+    const service = new MemoryService({
+      store,
+      extractor: new MemoryExtractor(async () => responses[call++] ?? '[]'),
+      mutate: async () => '{"operation":"NONE"}',
+      log: () => undefined,
+      enableTimer: false,
+    })
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem01-io-a-${i}`, conversationType: 'GROUP', conversationId: roomA,
+          requesterId: ownerId, requesterRole: 'OWNER', speakerLabel: 'OWNER',
+          text: '我现在主要住广州', timestamp: 1_780_000_001_000 + i, chatTriggered: i === 2,
+        })
+      }
+      await service.flushAll()
+      assert.equal(store.retrieve(ownerRule, 10)[0]?.content, '我现在主要住广州')
+
+      for (let i = 0; i < 3; i += 1) {
+        service.observeHumanMessage({
+          messageId: `mem01-io-b-${i}`, conversationType: 'GROUP', conversationId: roomB,
+          requesterId: ownerId, requesterRole: 'OWNER', speakerLabel: 'OWNER',
+          text: '我已经搬到深圳住了', timestamp: 1_780_000_005_000 + i, chatTriggered: i === 2,
+        })
+      }
+      await service.flushAll()
+      assert.equal(store.retrieve(ownerRule, 10)[0]?.content, '我已经搬到深圳住了')
+    } finally {
+      service.close()
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const cases: Array<[string, () => void | Promise<void>]> = [
     ['closed-slot-parsing-and-unknown-fallback', testClosedSlotParsingAndUnknownFallback],
+    ['owner-cross-group-out-of-order-fact-ordering', testOwnerCrossGroupOutOfOrderFactOrdering],
     ['residence-supersession-and-same-value-skip', testResidenceSupersessionAndSameValueSkip],
     ['unknown-slot-does-not-supersede', testUnknownSlotDoesNotSupersedeButCandidatePersists],
     ['different-slots-and-unslotted-facts-coexist', testDifferentSlotsAndUnslottedFactsCoexist],

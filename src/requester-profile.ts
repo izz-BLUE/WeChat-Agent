@@ -8,7 +8,9 @@ export function preferredAddressNameFromMemory(
   const names = new Set<string>()
   for (const item of items ?? []) {
     if (item.scope !== 'PERSONAL' || item.kind !== 'ADDRESS_PREFERENCE') continue
-    const name = normalizeStoredSelfAddressPreference(item.content)
+    const name = normalizeStoredSelfAddressPreference(item.content, {
+      trustedStructured: item.structuredAddress === true,
+    })
     if (name !== null) names.add(name)
   }
   return names.size === 1 ? [...names][0] ?? null : null

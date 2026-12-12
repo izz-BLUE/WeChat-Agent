@@ -120,8 +120,10 @@ export interface MemoryRetrieveResult {
 export interface CurrentSlotDetailedWriteResult extends CurrentSlotWriteResult {
   /** Newly written record ID (or matched existing ID when skipped). */
   memoryId?: string
-  /** Matched existing record ID when skipped due to identical content. */
+  /** Matched existing record ID when skipped due to identical or newer content. */
   matchedMemoryId?: string
+  /** Why a slot write was skipped (absent or DUPLICATE_CONTENT for identical value). */
+  skipReason?: 'DUPLICATE_CONTENT' | 'STALE_FACT_TIME' | 'MISSING_FACT_TIME'
   /** Retired record IDs when action is SUPERSEDE. */
   supersededMemoryIds?: readonly string[]
   /** Explicit disk persistence outcome, separate from business decision. */
@@ -302,7 +304,41 @@ export class MemoryStore {
         replacedCount: 0,
         memoryId: matches[0].existing.memoryId,
         matchedMemoryId: matches[0].existing.memoryId,
+        skipReason: 'DUPLICATE_CONTENT',
         saveResult: 'NOT_ATTEMPTED',
+      }
+    }
+
+    if (record.origin === 'AUTOMATIC' && matches.length > 0) {
+      const timedMatches = matches
+        .map(({ existing }) => ({ existing, factTime: factOccurredAtOf(existing) }))
+        .filter((item): item is { existing: MemoryRecord; factTime: number } => item.factTime !== null)
+        .sort((left, right) => right.factTime - left.factTime)
+      const newestExisting = timedMatches[0]
+      if (newestExisting !== undefined) {
+        const incomingFactTime = factOccurredAtOf(record)
+        if (incomingFactTime === null) {
+          return {
+            status: 'SKIPPED',
+            action: 'SKIP',
+            replacedCount: 0,
+            memoryId: newestExisting.existing.memoryId,
+            matchedMemoryId: newestExisting.existing.memoryId,
+            skipReason: 'MISSING_FACT_TIME',
+            saveResult: 'NOT_ATTEMPTED',
+          }
+        }
+        if (incomingFactTime < newestExisting.factTime) {
+          return {
+            status: 'SKIPPED',
+            action: 'SKIP',
+            replacedCount: 0,
+            memoryId: newestExisting.existing.memoryId,
+            matchedMemoryId: newestExisting.existing.memoryId,
+            skipReason: 'STALE_FACT_TIME',
+            saveResult: 'NOT_ATTEMPTED',
+          }
+        }
       }
     }
 
@@ -952,6 +988,8 @@ function parseRecord(value: unknown): MemoryRecord | null {
   if (record.sourceConversationId !== null && typeof record.sourceConversationId !== 'string') return null
   if (record.sourceSenderId !== null && typeof record.sourceSenderId !== 'string') return null
   if (!Number.isFinite(record.createdAt) || !Number.isFinite(record.updatedAt)) return null
+  if (record.factOccurredAt !== undefined &&
+      (typeof record.factOccurredAt !== 'number' || !Number.isFinite(record.factOccurredAt))) return null
   if (typeof record.isDeleted !== 'boolean') return null
 
   const evidence = parseEvidenceFields(record)
@@ -979,10 +1017,30 @@ function parseRecord(value: unknown): MemoryRecord | null {
     sourceSenderId: record.sourceSenderId,
     createdAt: record.createdAt as number,
     updatedAt: record.updatedAt as number,
+    ...(record.factOccurredAt === undefined ? {} : { factOccurredAt: record.factOccurredAt }),
     isDeleted: record.isDeleted,
     ...(evidence === undefined ? {} : evidence),
     ...(provenance === undefined ? {} : { provenance }),
   }
+}
+
+/** Trusted runtime source-message time for current-slot ordering; never inferred from LLM prose. */
+function factOccurredAtOf(record: MemoryRecord): number | null {
+  if (typeof record.factOccurredAt === 'number' && Number.isFinite(record.factOccurredAt)) {
+    return record.factOccurredAt
+  }
+  const refs = record.provenance?.sourceMessageRefs
+  if (refs === undefined || refs.length === 0) {
+    return null
+  }
+  let latest: number | null = null
+  for (const item of refs) {
+    const parsed = Date.parse(item.occurredAt)
+    if (Number.isFinite(parsed) && (latest === null || parsed > latest)) {
+      latest = parsed
+    }
+  }
+  return latest
 }
 
 /** Default runtime data file: `<dir>/memory.json`. */

@@ -95,6 +95,7 @@ export interface MemoryPromptItem {
   scope: 'PERSONAL' | 'GROUP'
   content: string
   kind?: import('./assistant-identity.js').MemoryKind
+  structuredAddress?: boolean
 }
 
 /**
@@ -999,7 +1000,9 @@ interface PreferredAddressResolution {
 }
 
 function resolvePreferredAddress(request: ChatRequestContext): PreferredAddressResolution {
-  const runtimeName = normalizeStoredSelfAddressPreference(request.requesterRuntime?.preferredAddressName ?? '')
+  const runtimeName = normalizeStoredSelfAddressPreference(request.requesterRuntime?.preferredAddressName ?? '', {
+    trustedStructured: request.requesterRuntime?.preferredAddressSource === 'MEMORY_SELF_DECLARED',
+  })
   const memoryName = preferredAddressNameFromMemory(request.memory)
   if (runtimeName === null) {
     // No runtime-supplied address, so the profile's value can only have come
@@ -1129,7 +1132,9 @@ function countMemoryPromptInjection(
   const personalAddressPreferences = personal.filter((item) => item.kind === 'ADDRESS_PREFERENCE')
   const routed = requesterProfileRendered && preferredAddress.fromMemory && preferredAddress.name !== null
     ? personalAddressPreferences.filter((item) =>
-        normalizeStoredSelfAddressPreference(item.content) === preferredAddress.name).length
+        normalizeStoredSelfAddressPreference(item.content, {
+          trustedStructured: item.structuredAddress === true,
+        }) === preferredAddress.name).length
     : 0
   return {
     memorySurface: 'AUTHORIZED_MEMORY_SECTIONS',
@@ -1163,7 +1168,9 @@ function countRequesterContextMemoryInjection(
     item.scope === 'PERSONAL' && item.kind === 'ADDRESS_PREFERENCE')
   const carried = requesterContextRendered && preferredAddress.fromMemory && preferredAddress.name !== null
     ? preferences.filter((item) =>
-        normalizeStoredSelfAddressPreference(item.content) === preferredAddress.name).length
+        normalizeStoredSelfAddressPreference(item.content, {
+          trustedStructured: item.structuredAddress === true,
+        }) === preferredAddress.name).length
     : 0
   return {
     memorySurface: 'REQUESTER_CONTEXT_ONLY',
@@ -1898,8 +1905,7 @@ export class ChatService {
       retrievedPersonalMemoryCount: (effectiveRequest.memory ?? []).filter((item) => item.scope === 'PERSONAL').length,
       assistantRuntime,
       assistantIdentityQuery: isAssistantIdentityQuery(question.text, effectiveRequest.botDisplayName),
-      requesterAddressPreference: normalizeStoredSelfAddressPreference(effectiveRequest.requesterRuntime?.preferredAddressName ?? '') ??
-        preferredAddressNameFromMemory(effectiveRequest.memory),
+      requesterAddressPreference: resolvePreferredAddress(effectiveRequest).name,
       requesterObservedDisplayName: sanitizePublicDisplayName(effectiveRequest.requesterRuntime?.publicDisplayName) ??
         sanitizePublicDisplayName(question.publicDisplayName),
       publicDisplayAliases: presentation.aliases,

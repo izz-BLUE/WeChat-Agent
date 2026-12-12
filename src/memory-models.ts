@@ -173,6 +173,12 @@ export interface MemoryRecord {
   sourceSenderId: string | null
   createdAt: number
   updatedAt: number
+  /**
+   * Optional trusted source-message timestamp (epoch ms) of the supporting
+   * runtime evidence for this fact, separate from extraction/persistence times.
+   * Never derived from LLM-generated time text; absent on legacy records.
+   */
+  factOccurredAt?: number
   isDeleted: boolean
   /**
    * EVIDENCE / CONFIDENCE FOUNDATION (optional backward-compatible extension,
@@ -210,6 +216,8 @@ export interface MemoryContextItem {
   scope: 'PERSONAL' | 'GROUP'
   content: string
   kind?: MemoryKind
+  /** True only for trusted structured `EXPLICIT_SELF_ADDRESS` records; never rendered to providers. */
+  structuredAddress?: boolean
 }
 
 /** One buffered message feeding the automatic extractor. */

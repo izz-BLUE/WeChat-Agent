@@ -88,7 +88,7 @@ if (pipeName) {
   await new Promise<void>((resolve) => { process.stdin.once('data', () => resolve()); process.stdin.once('end', resolve) })
   process.stdin.destroy()
   await server.stop()
-  assert.equal(ttsCalls, 8)
+  assert.equal(ttsCalls, 10)
   assert.equal(textCalls, 7)
   console.log('SYNTHETIC_VOICE_PIPE=PASS')
 } else {
@@ -162,5 +162,136 @@ if (pipeName) {
   await runRawAgentPipeline({ ...inbound, msgId: '504', groupVoiceAuthorized: false }, agent)
   assert.equal(textCalls, 1)
   assert.equal(ttsCalls, 3)
+
+  // VOICE-01 regressions: native/hand-typed/mixed mentions, 99/100/101 rune boundaries,
+  // prefix-similar member names, and exact TTS text parity with Runtime authorization.
+  {
+    const spokenTexts: string[] = []
+    const captureFetch: typeof fetch = async (_url, options) => {
+      const body = JSON.parse(options?.body as string) as { text: string }
+      spokenTexts.push(body.text)
+      return stream(responseBody)
+    }
+    const captureTts = new DoubaoTtsClient('fixture-key', undefined, undefined, captureFetch)
+    const voiceChat = new ChatService('https://unused.invalid', 'fixture', 'fixture')
+    let voiceFallbackTextCalls = 0
+    voiceChat.reply = async () => { voiceFallbackTextCalls++; return '普通回复。' }
+    const voiceAgent = new ProductionChatAgent(voiceChat, { voiceTts: captureTts })
+    let voiceMsgId = 600
+
+    async function runVoiceCase(content: string, options: {
+      nativeSpans?: Array<{ start: number; length: number }>
+      isMentioned?: boolean
+      activationSource?: 'NATIVE_MENTION' | 'TEXT_MENTION'
+      botMentionSpans?: RawHookMessage['botMentionSpans']
+    } = {}) {
+      const prefix = 'synthetic-member:\n'
+      const rawContent = prefix + content
+      const spans = options.nativeSpans?.map((s) => ({ start: prefix.length + s.start, length: s.length }))
+      const isNative = options.isMentioned ?? (spans !== undefined && spans.length > 0)
+      const msg: RawHookMessage = {
+        msgId: String(++voiceMsgId), type: 1, timestamp: Date.now(), from: '123@chatroom', wxid: 'synthetic-member',
+        content: rawContent, conversationType: 'GROUP', conversationId: '123@chatroom', senderId: 'synthetic-member',
+        signature: 'synthetic-member', requesterId: 'synthetic-member', requesterSource: 'Signature',
+        requesterRole: 'MEMBER', ownerConfigured: false,
+        isMentioned: isNative, explicitlyAddressed: true,
+        activationSource: options.activationSource ?? (isNative ? 'NATIVE_MENTION' : 'TEXT_MENTION'),
+        botMentionSpans: options.botMentionSpans !== undefined ? options.botMentionSpans : (spans ?? []),
+        userContentSpan: { start: prefix.length, length: content.length },
+        groupVoiceAuthorized: true,
+      }
+      const before = spokenTexts.length
+      const res = await runRawAgentPipeline(msg, voiceAgent)
+      return {
+        res,
+        spoken: spokenTexts.length > before ? spokenTexts[spokenTexts.length - 1] : null,
+      }
+    }
+
+    const nativeToken = '@椰椰\u2005'
+    // 1. Native @ at start, middle, end
+    {
+      const c1 = `@椰椰\u2005 /语音 你好`
+      const r1 = await runVoiceCase(c1, { nativeSpans: [{ start: 0, length: nativeToken.length }] })
+      assert.equal(r1.spoken, '你好', 'native prefix voice text mismatch')
+
+      const c2 = `/语音 你好 @椰椰\u2005 世界`
+      const r2 = await runVoiceCase(c2, { nativeSpans: [{ start: c2.indexOf(nativeToken), length: nativeToken.length }] })
+      assert.equal(r2.spoken, '你好  世界', 'native middle voice text mismatch')
+
+      const c3 = `/语音 你好 @椰椰\u2005`
+      const r3 = await runVoiceCase(c3, { nativeSpans: [{ start: c3.indexOf(nativeToken), length: nativeToken.length }] })
+      assert.equal(r3.spoken, '你好', 'native suffix voice text mismatch')
+    }
+
+    // 2. Hand-typed @ at start, middle, end
+    {
+      const r1 = await runVoiceCase('@椰椰 /语音 你好')
+      assert.equal(r1.spoken, '你好', 'hand-typed prefix voice text mismatch')
+      assert.equal(r1.res.status === 'AGENT_RESULT' && r1.res.request.mentionState, 'NOT_MENTIONED')
+
+      const r2 = await runVoiceCase('/语音 你好 @椰椰 世界')
+      assert.equal(r2.spoken, '你好  世界', 'hand-typed middle voice text mismatch')
+
+      const r3 = await runVoiceCase('/语音 你好 @椰椰')
+      assert.equal(r3.spoken, '你好', 'hand-typed suffix voice text mismatch')
+    }
+
+    // 3. Mixed native + hand-typed @
+    {
+      const c1 = `@椰椰\u2005 /语音 你好 @椰椰`
+      const r1 = await runVoiceCase(c1, { nativeSpans: [{ start: 0, length: nativeToken.length }] })
+      assert.equal(r1.spoken, '你好', 'mixed native-prefix + hand-suffix voice text mismatch')
+
+      const c2 = `@椰椰 /语音 你好 @椰椰\u2005`
+      const r2 = await runVoiceCase(c2, { nativeSpans: [{ start: c2.indexOf(nativeToken), length: nativeToken.length }] })
+      assert.equal(r2.spoken, '你好', 'mixed hand-prefix + native-suffix voice text mismatch')
+
+      const c3 = `/语音 @椰椰\u2005 你好 @椰椰`
+      const r3 = await runVoiceCase(c3, { nativeSpans: [{ start: c3.indexOf(nativeToken), length: nativeToken.length }] })
+      assert.equal(r3.spoken, '你好', 'mixed native-middle + hand-suffix voice text mismatch')
+    }
+
+    // 4. 99 / 100 / 101 Unicode code points with trailing hand-typed @椰椰
+    {
+      const text99 = '😀'.repeat(99)
+      const r99 = await runVoiceCase(`/语音 ${text99} @椰椰`)
+      assert.equal(r99.spoken, text99, '99-codepoint trailing hand-typed @ failed')
+
+      const text100 = '𠮷'.repeat(100)
+      const r100 = await runVoiceCase(`/语音 ${text100} @椰椰`)
+      assert.equal(r100.spoken, text100, '100-codepoint trailing hand-typed @ failed')
+
+      const text101 = '😀'.repeat(101)
+      const r101 = await runVoiceCase(`/语音 ${text101} @椰椰`)
+      assert.equal(r101.spoken, null, '101-codepoint text should be rejected by TTS length limit')
+      assert(r101.res.status === 'AGENT_RESULT' && !r101.res.outboundCommand)
+    }
+
+    // 5. Prefix-similar group member names must NEVER be stripped
+    {
+      const r1 = await runVoiceCase('@椰椰 /语音 你好 @椰椰奶 @张三')
+      assert.equal(r1.spoken, '你好 @椰椰奶 @张三', 'prefix-similar member name was stripped')
+
+      const c2 = '@椰椰\u2005 /语音 你好 @椰椰子 @椰椰123 @椰椰𠮷'
+      const r2 = await runVoiceCase(c2, { nativeSpans: [{ start: 0, length: nativeToken.length }] })
+      assert.equal(r2.spoken, '你好 @椰椰子 @椰椰123 @椰椰𠮷', 'prefix-similar member name with native mention was stripped')
+
+      const callsBefore = voiceFallbackTextCalls
+      const r3 = await runVoiceCase('@椰椰奶 /语音 你好 @椰椰')
+      assert.equal(r3.spoken, null, 'message starting with @椰椰奶 should not become /语音 command')
+      assert.equal(voiceFallbackTextCalls, callsBefore + 1, 'non-command message starting with @椰椰奶 should fall through to chat')
+    }
+
+    // 6. Native @椰椰\u2005 without valid native span must NOT be stripped as hand-typed mention
+    {
+      const rInvalid = await runVoiceCase('/语音 你好 @椰椰\u2005', {
+        isMentioned: true,
+        activationSource: 'NATIVE_MENTION',
+        botMentionSpans: [{ start: 0, length: 9999 }], // invalid span -> trust=INVALID
+      })
+      assert.equal(rInvalid.spoken, null, 'invalid native mention span should not produce trusted voice command')
+    }
+  }
   console.log('DOUBAO_TTS_OFFLINE=PASS')
 }

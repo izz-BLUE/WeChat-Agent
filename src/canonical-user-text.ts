@@ -265,9 +265,56 @@ export function canonicalUserText(
     ? facts.spans.map((span) => ({ start: span.start - userContentSpan.span!.start, length: span.length }))
     : facts.spans
   const projected = facts.trust === 'VALID' ? removeSpans(body, rebasedSpans) : body
-  const normalized = normalizeNewlines(projected)
-  const withoutTokens = normalized
-  return withoutTokens
+  return normalizeCanonicalLines(projected)
+}
+
+const LONGER_NAME_CONTINUATION = /^[\p{L}\p{N}]/u
+
+/**
+ * Removes hand-typed `@<botDisplayName>` tokens from an already-canonicalized
+ * voice body using the exact same boundary rule as Runtime's
+ * `LegacyMentionClassifier.RemoveHandTypedBotName`:
+ *  - position-independent (prefix, middle, suffix);
+ *  - never removes a longer member name continuing with a Unicode letter/digit
+ *    (e.g. `@椰椰奶`, `@椰椰123`, `@椰椰𠮷`);
+ *  - never removes a native `@<botDisplayName>\u2005` token (native tokens must
+ *    be validated and removed via `botMentionSpans` only).
+ */
+export function removeHandTypedBotMentions(text: string, botDisplayName = '椰椰'): string {
+  const token = `@${botDisplayName}`
+  let result = text
+  for (let index = result.length - token.length; index >= 0; index -= 1) {
+    if (!result.startsWith(token, index)) continue
+    const afterName = index + token.length
+    if (afterName < result.length) {
+      if (result[afterName] === MENTION_SEPARATOR) continue
+      const nextCodePoint = result.codePointAt(afterName)
+      if (nextCodePoint !== undefined && LONGER_NAME_CONTINUATION.test(String.fromCodePoint(nextCodePoint))) {
+        continue
+      }
+    }
+    result = result.slice(0, index) + result.slice(afterName)
+  }
+  return normalizeCanonicalLines(result)
+}
+
+/**
+ * Canonical body for voice command parsing & TTS text extraction.
+ * Reuses `canonicalUserText` for trusted `userContentSpan` and native
+ * `botMentionSpans`, then removes verified hand-typed bot mentions so Agent
+ * TTS text matches Runtime's `RuntimeUserContent.TryExtractCanonicalBody`.
+ */
+export function canonicalVoiceUserText(
+  raw: string,
+  facts: BotMentionSpanFacts = ABSENT_BOT_MENTION_SPANS,
+  userContentSpan: UserContentSpanFacts = ABSENT_USER_CONTENT_SPAN,
+  botDisplayName = '椰椰',
+): string {
+  return removeHandTypedBotMentions(canonicalUserText(raw, facts, userContentSpan), botDisplayName)
+}
+
+function normalizeCanonicalLines(text: string): string {
+  return normalizeNewlines(text)
     .split('\n')
     .map((line) => line.replace(LINE_EDGE, ''))
     .filter((line) => line.length > 0)

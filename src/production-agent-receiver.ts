@@ -29,6 +29,7 @@ import {
   ABSENT_BOT_MENTION_SPANS,
   ABSENT_USER_CONTENT_SPAN,
   canonicalUserText,
+  canonicalVoiceUserText,
   describeUserText,
 } from './canonical-user-text.js'
 import { GroupContext, type GroupMessage } from './context.js'
@@ -878,12 +879,17 @@ export class ProductionChatAgent implements AgentExecutor {
     return !!this.voiceTts && request.groupVoiceAuthorized === true && request.conversationType === 'GROUP' &&
       request.explicitlyAddressed && request.requesterSource === 'Signature' &&
       request.senderId === request.requesterId && request.userContentSpan?.trust === 'VALID' &&
+      (request.mentionState !== 'MENTIONED' ||
+        (request.botMentionSpans?.trust === 'VALID' && request.botMentionSpans.spans.length > 0)) &&
       request.metadata.rawMessageType === SUPPORTED_TEXT_MESSAGE_TYPE && !request.quotedContext
   }
 
   private voiceRequestBody(request: AgentRequest): string {
-    return canonicalUserText(request.rawText ?? request.text, request.botMentionSpans ?? ABSENT_BOT_MENTION_SPANS,
-      request.userContentSpan).replace(/^(?:@椰椰\s*)+/u, '').trimStart()
+    return canonicalVoiceUserText(
+      request.rawText ?? request.text,
+      request.botMentionSpans ?? ABSENT_BOT_MENTION_SPANS,
+      request.userContentSpan,
+    )
   }
 
   public async completeVoice(request: AgentRequest): Promise<OutboundCommand | null | undefined> {

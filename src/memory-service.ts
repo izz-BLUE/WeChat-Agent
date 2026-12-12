@@ -135,6 +135,8 @@ export const MEMORY_MAX_PENDING_MESSAGES = 32
 export const MEMORY_TIMER_INTERVAL_MS = 5 * 60 * 1000
 export const MEMORY_SEEN_MESSAGE_LIMIT = 512
 export const MEMORY_BACKGROUND_TIMEOUT_MS = 8_000
+export const MEMORY_MAX_PERSISTENCE_RETRY_ATTEMPTS = 3
+export const MEMORY_MAX_PENDING_PERSISTENCE_RETRIES = 32
 
 /**
  * Admission diagnostic. It is the one line that answers "did this message enter
@@ -471,6 +473,8 @@ interface BufferedEntry {
   messageId: string
   requestId?: string
   occurredAt: number
+  /** Trusted runtime message timestamp when provided, or null if absent/invalid. */
+  sourceOccurredAt: number | null
   sourceMessageRef: string | null
   message: MemoryInputMessage
   preferenceRevisions: Record<PresentationPreference, number>
@@ -490,6 +494,10 @@ class PendingBuffer {
 
   public get count(): number {
     return this.entries.length
+  }
+
+  public get isFlushing(): boolean {
+    return this.flushing
   }
 
   public tryBeginFlush(minimum: number): BufferedEntry[] | null {
@@ -512,9 +520,20 @@ class PendingBuffer {
   }
 }
 
+interface PendingPersistenceRetry {
+  record: MemoryRecord
+  temporalSlot: boolean
+  preferences: readonly PresentationPreference[]
+  evidencePreferenceRevisions: ReadonlyArray<Record<PresentationPreference, number>>
+  batchId: string
+  candidateId: string
+  attempts: number
+}
+
 interface PendingSlot {
   preferenceRevisions: Record<PresentationPreference, number>
   buffer: PendingBuffer
+  persistenceRetries: PendingPersistenceRetry[]
   conversationType: ConversationType
   conversationId: string
   requesterId: string
@@ -760,9 +779,18 @@ export class MemoryService {
       this.rememberMessage(normalizedMessageId)
     }
 
-    const key = `${observation.conversationId}\u0000${observation.requesterId}`
+    const oppositeRole: RequesterRole = observation.requesterRole === 'OWNER' ? 'MEMBER' : 'OWNER'
+    const oppositeKey = `${observation.conversationId}\u0000${observation.requesterId}\u0000${oppositeRole}`
+    const oppositeSlot = this.slots.get(oppositeKey)
+    if (oppositeSlot !== undefined && oppositeSlot.buffer.count === 0 && !oppositeSlot.buffer.isFlushing &&
+        oppositeSlot.persistenceRetries.length === 0) {
+      this.slots.delete(oppositeKey)
+    }
+
+    const key = `${observation.conversationId}\u0000${observation.requesterId}\u0000${observation.requesterRole}`
     const slot: PendingSlot = this.slots.get(key) ?? {
       buffer: new PendingBuffer(),
+      persistenceRetries: [],
       preferenceRevisions: { ADDRESS: 0, DETAIL: 0, TONE: 0, EMOJI: 0 },
       conversationType: observation.conversationType,
       conversationId: observation.conversationId,
@@ -771,11 +799,15 @@ export class MemoryService {
     }
     this.slots.set(key, slot)
 
-    const occurredAt = Number.isFinite(observation.timestamp) ? observation.timestamp : this.now()
+    const sourceOccurredAt = typeof observation.timestamp === 'number' && Number.isFinite(observation.timestamp)
+      ? observation.timestamp
+      : null
+    const occurredAt = sourceOccurredAt ?? this.now()
     const count = slot.buffer.add({
       messageId: normalizedMessageId,
       requestId: observation.requestId,
       occurredAt,
+      sourceOccurredAt,
       sourceMessageRef: stableRef,
       preferenceRevisions: { ...slot.preferenceRevisions },
       message: {
@@ -985,11 +1017,17 @@ export class MemoryService {
       this.readableRecords(this.store.retrieve(this.personalScopeRules(request), this.store.recordCount)), request,
     ).filter((record) => record.subject === 'CURRENT_REQUESTER')
     if (intent.operation === 'CLEAR') {
+      const readStoredAddress = (record: MemoryRecord | undefined): string | null =>
+        record === undefined
+          ? null
+          : normalizeStoredSelfAddressPreference(record.content, {
+              trustedStructured: record.origin === 'EXPLICIT_SELF_ADDRESS',
+            })
       const targets = authorized.filter((record) => intent.preference === 'ADDRESS'
-        ? record.kind === 'ADDRESS_PREFERENCE' && normalizeStoredSelfAddressPreference(record.content) !== null
+        ? record.kind === 'ADDRESS_PREFERENCE'
         : record.kind !== 'ADDRESS_PREFERENCE' && record.memorySlot === PRESENTATION_STYLE_SLOTS[intent.preference])
       if (intent.preference === 'ADDRESS' && intent.expectedAddress !== undefined &&
-          normalizeStoredSelfAddressPreference(targets[0]?.content ?? '') !== intent.expectedAddress) {
+          readStoredAddress(targets[0]) !== intent.expectedAddress) {
         emit('NOOP', 'ADDRESS_MISMATCH')
         return { handled: true, reply: '没有匹配当前自定义称呼，未作修改。' }
       }
@@ -1009,12 +1047,15 @@ export class MemoryService {
     const provenance = request.sourceMessageId !== undefined
       ? buildMemoryProvenance([{ ref: sourceRef, occurredAt: request.sourceOccurredAt ?? now }])
       : undefined
+    const factOccurredAt = typeof request.sourceOccurredAt === 'number' && Number.isFinite(request.sourceOccurredAt)
+      ? request.sourceOccurredAt
+      : undefined
     const memoryId = this.idFactory()
     const status = this.store.upsertCurrentSlotDetailed({
       memoryId, scopeType: this.personalScope(request.requesterRole), scopeId: this.personalScopeId(request),
       content: setting.content, contentHash: '', visibility: 'SHARED', origin: 'EXPLICIT_SELF_PREFERENCE',
       sourceConversationType: 'GROUP', sourceConversationId: request.conversationId, sourceSenderId: request.requesterId,
-      createdAt: now, updatedAt: now, isDeleted: false, kind: 'SOFT_STYLE_PREFERENCE', subject: 'CURRENT_REQUESTER',
+      createdAt: now, updatedAt: now, ...(factOccurredAt === undefined ? {} : { factOccurredAt }), isDeleted: false, kind: 'SOFT_STYLE_PREFERENCE', subject: 'CURRENT_REQUESTER',
       memorySlot: PRESENTATION_STYLE_SLOTS[intent.preference], evidenceType: 'EXPLICIT_PREFERENCE',
       confidence: deriveMemoryEvidenceConfidence('EXPLICIT_PREFERENCE')!, evidenceCount: 1, firstEvidenceAt: now, lastEvidenceAt: now,
       ...(provenance === undefined ? {} : { provenance }),
@@ -1539,12 +1580,14 @@ export class MemoryService {
     return { handled: true, reply: deleted ? '忘掉了。' : '这条记忆没有删除成功。' }
   }
 
-  /** Historical 5-minute timer body: flush every buffer with >= 3 messages. */
+  /** Historical 5-minute timer body: flush every buffer with >= 3 messages and retry recoverable persistence failures. */
   public flushPendingBuffers(): void {
     for (const slot of this.slots.values()) {
       const batch = slot.buffer.tryBeginFlush(MEMORY_CHAT_FLUSH_MINIMUM)
       if (batch !== null) {
         this.scheduleFlush(slot, batch, 'AUTO_TIMER')
+      } else if (!slot.buffer.isFlushing && slot.persistenceRetries.length > 0) {
+        this.drainPersistenceRetries(slot)
       }
     }
   }
@@ -1647,6 +1690,7 @@ export class MemoryService {
       })
 
       const candidates = extraction.candidates
+      const newlyFailedRetries: PendingPersistenceRetry[] = []
       let acceptedCount = 0
       let rejectedCount = 0
       let written = 0
@@ -1807,7 +1851,7 @@ export class MemoryService {
           reason: status === 'WRITTEN'
             ? 'NONE'
             : status === 'SKIPPED'
-              ? 'DUPLICATE_CONTENT'
+              ? (slotWrite?.skipReason ?? 'DUPLICATE_CONTENT')
               : (failureCategory ?? 'STORE_SAVE_FAILED'),
           memoryId: resolvedMemoryId,
           ...(supersededMemoryIds && supersededMemoryIds.length > 0
@@ -1834,7 +1878,33 @@ export class MemoryService {
         } else {
           failedCount += 1
           skipped += 1
+          if (status === 'FAILED' && saveResult === 'FAIL' && MEMORY_MAX_PERSISTENCE_RETRY_ATTEMPTS > 1) {
+            const evidencePreferenceRevisions: Array<Record<PresentationPreference, number>> = []
+            for (const reference of candidate.evidenceRefs ?? []) {
+              if (typeof reference !== 'string') continue
+              const match = /^M([1-9]\d*)$/u.exec(reference)
+              const entry = match === null ? undefined : batch[Number(match[1]) - 1]
+              if (entry !== undefined) {
+                evidencePreferenceRevisions.push({ ...entry.preferenceRevisions })
+              }
+            }
+            newlyFailedRetries.push({
+              record: built.record,
+              temporalSlot,
+              preferences,
+              evidencePreferenceRevisions,
+              batchId,
+              candidateId,
+              attempts: 1,
+            })
+          }
         }
+      }
+
+      this.drainPersistenceRetries(slot)
+      if (newlyFailedRetries.length > 0) {
+        slot.persistenceRetries = [...slot.persistenceRetries, ...newlyFailedRetries]
+          .slice(-MEMORY_MAX_PENDING_PERSISTENCE_RETRIES)
       }
 
       slot.buffer.complete(batch, true)
@@ -1964,6 +2034,109 @@ export class MemoryService {
     }
   }
 
+  /**
+   * Bounded retry of previously extracted candidates whose `MemoryStore.save()`
+   * failed and rolled back. Never re-invokes the extractor LLM and never retries
+   * duplicates, policy/evidence rejections, or non-recoverable store errors.
+   */
+  private drainPersistenceRetries(slot: PendingSlot): void {
+    if (slot.persistenceRetries.length === 0 || !this.store.isEnabled) {
+      return
+    }
+    const queued = slot.persistenceRetries
+    slot.persistenceRetries = []
+    const remaining: PendingPersistenceRetry[] = []
+
+    for (const item of queued) {
+      const stalePreference = item.preferences.length > 0 && item.evidencePreferenceRevisions.some((revisions) =>
+        item.preferences.some((preference) => revisions[preference] !== slot.preferenceRevisions[preference]),
+      )
+      if (stalePreference) {
+        this.emit('MEMORY_WRITE', {
+          scope: item.record.scopeType,
+          visibility: 'SHARED',
+          result: 'SKIPPED',
+          reason: 'STALE_PRESENTATION_PREFERENCE_EVIDENCE',
+          batchId: item.batchId,
+          candidateId: item.candidateId,
+          operation: 'NONE',
+          saveResult: 'NOT_ATTEMPTED',
+          persistenceRetry: true,
+        })
+        continue
+      }
+
+      const retryRecord: MemoryRecord = {
+        ...item.record,
+        updatedAt: this.now(),
+      }
+      const saveContext = {
+        batchId: item.batchId,
+        candidateId: item.candidateId,
+        memoryId: retryRecord.memoryId,
+      }
+      const slotWrite = item.temporalSlot
+        ? this.store.upsertCurrentSlotDetailed(retryRecord, [], saveContext)
+        : undefined
+      const addWrite = slotWrite === undefined
+        ? this.store.addDetailed(retryRecord, { ...saveContext, mutationOperation: 'ADD' })
+        : undefined
+      const status = slotWrite?.status ?? addWrite!.status
+      const operation = slotWrite !== undefined
+        ? (slotWrite.action === 'SUPERSEDE' ? 'SUPERSEDE' : slotWrite.action === 'INSERT' ? 'ADD' : 'SKIP')
+        : addWrite!.operation
+      const resolvedMemoryId = slotWrite?.memoryId ?? addWrite?.memoryId ?? retryRecord.memoryId
+      const supersededMemoryIds = slotWrite?.supersededMemoryIds
+      const saveResult = slotWrite?.saveResult ?? addWrite?.saveResult ?? (status === 'WRITTEN' ? 'PASS' : status === 'FAILED' ? 'FAIL' : 'NOT_ATTEMPTED')
+      const failureCategory = slotWrite?.failureCategory ?? addWrite?.failureCategory
+      const nextAttempts = item.attempts + 1
+      const retryExhausted = status === 'FAILED' && saveResult === 'FAIL' && nextAttempts >= MEMORY_MAX_PERSISTENCE_RETRY_ATTEMPTS
+
+      if (slotWrite !== undefined) {
+        this.emitTemporalUpdate({
+          slot: retryRecord.memorySlot!,
+          action: slotWrite.action,
+          replacedCount: slotWrite.replacedCount,
+          result: status === 'WRITTEN' || status === 'SKIPPED' ? 'PASS' : 'FAIL',
+        })
+      }
+      this.emit('MEMORY_WRITE', {
+        scope: retryRecord.scopeType,
+        visibility: 'SHARED',
+        result: status,
+        batchId: item.batchId,
+        candidateId: item.candidateId,
+        memoryId: resolvedMemoryId,
+        operation,
+        saveResult,
+        persistenceRetry: true,
+        retryAttempt: nextAttempts,
+        ...(retryExhausted ? { retryExhausted: true } : {}),
+        ...(supersededMemoryIds && supersededMemoryIds.length > 0
+          ? { supersededMemoryIds: supersededMemoryIds.join(',') }
+          : {}),
+        ...(failureCategory ? { failureCategory } : {}),
+      })
+      if (status === 'WRITTEN') {
+        this.emitMemoryEvidence({
+          origin: 'AUTOMATIC',
+          evidenceType: retryRecord.evidenceType,
+          evidenceCount: retryRecord.evidenceCount,
+          confidenceBand: memoryConfidenceBand(retryRecord.confidence),
+          result: 'ADMITTED',
+          reason: 'EVIDENCE_ADMITTED',
+        })
+      } else if (status === 'FAILED' && saveResult === 'FAIL' && !retryExhausted) {
+        remaining.push({ ...item, attempts: nextAttempts })
+      }
+    }
+
+    if (remaining.length > 0) {
+      slot.persistenceRetries = [...remaining, ...slot.persistenceRetries]
+        .slice(-MEMORY_MAX_PENDING_PERSISTENCE_RETRIES)
+    }
+  }
+
   private buildAutomaticRecord(
     slot: PendingSlot,
     candidate: MemoryCandidate,
@@ -2028,6 +2201,7 @@ export class MemoryService {
     const buildRecord = (
       metadata: MemoryEvidenceMetadata,
       provenanceEntries: readonly MemoryProvenanceInputEntry[],
+      factOccurredAt?: number,
     ) => ({
       memoryId: this.idFactory(),
       scopeType,
@@ -2044,6 +2218,7 @@ export class MemoryService {
       sourceSenderId: slot.requesterId,
       createdAt: now,
       updatedAt: now,
+      ...(factOccurredAt === undefined ? {} : { factOccurredAt }),
       isDeleted: false,
       ...(candidate.memorySlot !== undefined &&
           isCurrentSlotKindCompatible(candidate.memorySlot, kind) &&
@@ -2062,11 +2237,16 @@ export class MemoryService {
     // direct phase-1 gate decision, and every policy/scope/content rejection
     // above keeps its original reason.
     if (gate.outcome === 'ADMIT' && gate.metadata.evidenceType !== 'REPEATED_BEHAVIOR') {
-      const supportingEntries: MemoryProvenanceInputEntry[] = gate.validRefs.map((reference) => {
+      const supportingEntries: MemoryProvenanceInputEntry[] = []
+      let factOccurredAt: number | undefined
+      for (const reference of gate.validRefs) {
         const entry = batch[Number(reference.slice(1)) - 1]!
-        return { ref: entry.sourceMessageRef, occurredAt: entry.occurredAt }
-      })
-      return { record: buildRecord(gate.metadata, supportingEntries) }
+        supportingEntries.push({ ref: entry.sourceMessageRef, occurredAt: entry.occurredAt })
+        if (entry.sourceOccurredAt !== null && (factOccurredAt === undefined || entry.sourceOccurredAt > factOccurredAt)) {
+          factOccurredAt = entry.sourceOccurredAt
+        }
+      }
+      return { record: buildRecord(gate.metadata, supportingEntries, factOccurredAt) }
     }
 
     if (gate.outcome === 'SKIP' && gate.reason !== 'INSUFFICIENT_EVIDENCE') {
@@ -2708,7 +2888,9 @@ function findExplicitMutationTargets(
           record.kind !== 'ADDRESS_PREFERENCE') {
         return false
       }
-      const value = normalizeStoredSelfAddressPreference(record.content)
+      const value = normalizeStoredSelfAddressPreference(record.content, {
+        trustedStructured: record.origin === 'EXPLICIT_SELF_ADDRESS',
+      })
       return value !== null && (specified === null || value === specified[2]?.trim())
     })
     if (targetsAddress) {

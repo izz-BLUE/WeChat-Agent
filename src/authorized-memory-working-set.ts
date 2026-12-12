@@ -134,10 +134,14 @@ export function buildAuthorizedMemoryWorkingSet(
     if (items.length > 0 && chars + content.length > maxChars) {
       break
     }
+    const kind = classifyMemoryKind(record.content, record.kind)
     items.push({
       scope: scopeClassOf(record),
       content,
-      kind: classifyMemoryKind(record.content, record.kind),
+      kind,
+      ...(kind === 'ADDRESS_PREFERENCE' && record.origin === 'EXPLICIT_SELF_ADDRESS'
+        ? { structuredAddress: true }
+        : {}),
     })
     chars += content.length
   }

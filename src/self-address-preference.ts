@@ -76,12 +76,41 @@ export function parseSelfAddressPreference(text: string): SelfAddressPreferenceP
   return { outcome: 'MATCH', nickname }
 }
 
+export interface NormalizeStoredAddressOptions {
+  /**
+   * True only for records produced by the deterministic structured self-address
+   * contract (`EXPLICIT_SELF_ADDRESS`). Legacy / free-form records keep the
+   * conservative natural-language parser so third-party prose is never bound.
+   */
+  trustedStructured?: boolean
+}
+
+/**
+ * Validates a trusted structured bare nickname using the exact same structural
+ * and safety contract enforced at write time by `parseSelfAddressPreference`.
+ */
+export function normalizeTrustedSelfAddressNickname(content: string): string | null {
+  const canonical = content.normalize('NFC').trim()
+  if (canonical.length === 0) return null
+  if (validateNicknameStructure(canonical) !== null) return null
+  if (!AddressPreferenceSafetyPolicy.evaluate(canonical).safe) return null
+  return canonical
+}
+
 /**
  * Reads a stored requester-scoped address preference into its canonical value.
- * New records contain only the nickname; older records may contain one of the
- * narrow self-address sentences. Ambiguous prose is deliberately not bound.
+ * Trusted structured records use the same bare-nickname contract as write time;
+ * older natural-language records keep conservative parsing so ambiguous prose
+ * is deliberately not bound.
  */
-export function normalizeStoredSelfAddressPreference(content: string): string | null {
+export function normalizeStoredSelfAddressPreference(
+  content: string,
+  options?: NormalizeStoredAddressOptions,
+): string | null {
+  if (options?.trustedStructured === true) {
+    return normalizeTrustedSelfAddressNickname(content)
+  }
+
   const canonical = content.normalize('NFC').trim().replace(/[。！？!?]+$/u, '').trim()
   if (canonical.length === 0) return null
 

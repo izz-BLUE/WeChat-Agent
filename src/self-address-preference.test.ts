@@ -9,6 +9,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChatService, buildSystemPrompt, buildUserPrompt, type ChatRequestContext } from './chat.js'
+import { preferredAddressNameFromMemory } from './requester-profile.js'
 import type { GroupMessage } from './context.js'
 import { MENTION_SEPARATOR } from './canonical-user-text.js'
 import { deriveMemberInteractionProfile } from './member-interaction-profile.js'
@@ -687,6 +688,162 @@ async function testRequesterProfileDiagnosticContainsOnlyTokensAndPresence(): Pr
   }
 }
 
+async function testStructuredAddressFullRoundTripAndLegacyProtection(): Promise<void> {
+  const validNicknames = ['小林', '小林同学', '小和', '和风', '张老师'] as const
+  for (const nickname of validNicknames) {
+    const harness = createHarness()
+    try {
+      // 1. Save via deterministic self-address fast path
+      const saved = harness.service.tryHandleSelfAddressPreference(request(MEMBER_A, 'MEMBER', `以后叫我${nickname}`))
+      assert.deepEqual(saved, { handled: true, reply: `好，以后叫你${nickname}。` }, `failed to save ${nickname}`)
+
+      // 2. Read via retrieveForChat -> preferredAddressNameFromMemory & prompt rendering
+      const retrieved = await harness.service.retrieveForChat({
+        conversationType: 'GROUP',
+        conversationId: ROOM,
+        requesterId: MEMBER_A,
+        requesterRole: 'MEMBER',
+        question: '早上好',
+      })
+      assert.equal(preferredAddressNameFromMemory(retrieved), nickname, `preferredAddressNameFromMemory returned wrong value for ${nickname}`)
+
+      const prompt = buildUserPrompt([], {
+        senderId: MEMBER_A,
+        senderName: 'MEMBER_1',
+        publicDisplayName: '原始群名',
+        text: '早上好',
+        timestamp: 10,
+      }, {
+        botDisplayName: '椰椰',
+        mention: 'MENTIONED',
+        requesterRole: 'MEMBER',
+        ownerConfigured: false,
+        conversationType: 'GROUP',
+        currentSpeakerLabel: 'MEMBER_1',
+        memory: retrieved,
+        requesterRuntime: {
+          conversationType: 'GROUP',
+          conversationId: ROOM,
+          requesterId: MEMBER_A,
+          requesterSource: 'Signature',
+          speakerLabel: 'MEMBER_1',
+          publicDisplayName: '原始群名',
+          publicDisplayNameSource: 'ROOM_DATA',
+          preferredAddressName: nickname,
+          preferredAddressSource: 'MEMORY_SELF_DECLARED',
+        },
+      })
+      assert.ok(prompt.includes(`preferredAddressName=${JSON.stringify(nickname)}`), `prompt did not bind ${nickname}`)
+      assert.ok(prompt.includes(`preferredFormOfAddress=${JSON.stringify(nickname)}`), `prompt preferredFormOfAddress did not use ${nickname}`)
+
+      // 3. Reload from disk (restart) and verify read + named clear
+      const restartedStore = new MemoryStore({ filePath: harness.filePath, log: () => undefined, pathSource: 'TEST_RESTART' })
+      const restartedService = new MemoryService({
+        store: restartedStore,
+        extractor: new MemoryExtractor(async () => '[]'),
+        mutate: async () => '{"operation":"NONE"}',
+        log: () => undefined,
+        enableTimer: false,
+      })
+      try {
+        const reloaded = await restartedService.retrieveForChat({
+          conversationType: 'GROUP',
+          conversationId: ROOM,
+          requesterId: MEMBER_A,
+          requesterRole: 'MEMBER',
+          question: '早上好',
+        })
+        assert.equal(preferredAddressNameFromMemory(reloaded), nickname, `restarted read failed for ${nickname}`)
+
+        // Other requester must NOT be affected when clearing MEMBER_A
+        const otherSaved = restartedService.tryHandleSelfAddressPreference(request(MEMBER_B, 'MEMBER', '以后叫我小绿'))
+        assert.equal(otherSaved.reply, '好，以后叫你小绿。')
+
+        // Mismatched named clear must NOT clear
+        const mismatch = restartedService.tryHandleRequesterPreference(request(MEMBER_A, 'MEMBER', '以后别叫我错误名字了'))
+        assert.equal(mismatch.reply, '没有匹配当前自定义称呼，未作修改。')
+
+        // Exact named clear succeeds
+        const cleared = restartedService.tryHandleRequesterPreference(request(MEMBER_A, 'MEMBER', `以后别叫我${nickname}了`))
+        assert.equal(cleared.reply, '已取消自定义称呼。', `named clear failed for ${nickname}`)
+        const afterClear = await restartedService.retrieveForChat({
+          conversationType: 'GROUP',
+          conversationId: ROOM,
+          requesterId: MEMBER_A,
+          requesterRole: 'MEMBER',
+          question: '早上好',
+        })
+        assert.equal(preferredAddressNameFromMemory(afterClear), null, `nickname remained after named clear: ${nickname}`)
+
+        // Re-save and verify unnamed clear succeeds too
+        assert.equal(
+          restartedService.tryHandleSelfAddressPreference(request(MEMBER_A, 'MEMBER', `记住我叫${nickname}`)).reply,
+          `好，以后叫你${nickname}。`,
+        )
+        const unnamedClear = restartedService.tryHandleRequesterPreference(request(MEMBER_A, 'MEMBER', '取消我的称呼'))
+        assert.equal(unnamedClear.reply, '已取消自定义称呼。', `unnamed clear failed for ${nickname}`)
+        assert.equal(readPersonal(restartedStore, 'MEMBER', MEMBER_A).length, 0, `record remained after unnamed clear for ${nickname}`)
+
+        // MEMBER_B untouched
+        assert.equal(readPersonal(restartedStore, 'MEMBER', MEMBER_B)[0]?.content, '小绿')
+      } finally {
+        restartedService.close()
+      }
+    } finally {
+      harness.dispose()
+    }
+  }
+
+  // Legacy ambiguous natural-language records remain conservatively unbound on read,
+  // while the user can still explicitly clear their own authorized ADDRESS_PREFERENCE record.
+  for (const ambiguous of ['我朋友叫咪宝', '昵称是咪宝和小耳朵']) {
+    assert.equal(normalizeStoredSelfAddressPreference(ambiguous), null, `ambiguous legacy sample was bound: ${ambiguous}`)
+    const harness = createHarness()
+    try {
+      const legacyId = 'legacy-ambiguous-addr-1'
+      harness.store.add({
+        memoryId: legacyId,
+        scopeType: 'MEMBER',
+        scopeId: memberScopeId(ROOM, MEMBER_A),
+        content: ambiguous,
+        contentHash: '',
+        visibility: 'SHARED',
+        origin: 'AUTOMATIC',
+        kind: 'ADDRESS_PREFERENCE',
+        subject: 'CURRENT_REQUESTER',
+        sourceConversationType: 'GROUP',
+        sourceConversationId: ROOM,
+        sourceSenderId: MEMBER_A,
+        createdAt: 1,
+        updatedAt: 1,
+        isDeleted: false,
+      })
+      const retrieved = await harness.service.retrieveForChat({
+        conversationType: 'GROUP',
+        conversationId: ROOM,
+        requesterId: MEMBER_A,
+        requesterRole: 'MEMBER',
+        question: '早上好',
+      })
+      assert.equal(preferredAddressNameFromMemory(retrieved), null, `ambiguous legacy record leaked into preferred address: ${ambiguous}`)
+
+      // Named clear must not match an unbound legacy alias
+      assert.equal(
+        harness.service.tryHandleRequesterPreference(request(MEMBER_A, 'MEMBER', '以后别叫我咪宝了')).reply,
+        '没有匹配当前自定义称呼，未作修改。',
+      )
+      // Unnamed clear must still allow the requester to clean up their own stuck record
+      assert.equal(
+        harness.service.tryHandleRequesterPreference(request(MEMBER_A, 'MEMBER', '取消我的称呼')).reply,
+        '已取消自定义称呼。',
+      )
+      assert.equal(readPersonal(harness.store, 'MEMBER', MEMBER_A).length, 0)
+    } finally {
+      harness.dispose()
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const cases: Array<[string, () => Promise<void>]> = [
     ['parser-and-safety-boundary', testParserAndSafetyBoundary],
@@ -699,6 +856,7 @@ async function main(): Promise<void> {
     ['persistence-failure-truthfulness', testPersistenceFailureIsTruthful],
     ['restart-and-production-fast-path', testRestartAndProductionFastPath],
     ['requester-profile-diagnostic-is-token-only', testRequesterProfileDiagnosticContainsOnlyTokensAndPresence],
+    ['structured-address-full-round-trip-and-legacy-protection', testStructuredAddressFullRoundTripAndLegacyProtection],
   ]
   let failures = 0
   for (const [name, run] of cases) {
