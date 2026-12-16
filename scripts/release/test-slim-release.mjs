@@ -26,7 +26,7 @@ function sandbox(evidence) {
 const net = require('node:net')
 const dgram = require('node:dgram')
 const tls = require('node:tls')
-const pipe = /^\\\\\.\\pipe\\(?:dsh-(?:ambient|memory-log-persist)-|wechat-agent-ack-|owner-chat-test-|owner-(?:alias|private|dispatch|delivery)-|synthetic-image-(?:admission|intent)-|image-outbound-e2e-|summary-|response-write-|ambient-intent-)[a-z0-9_-]+$/i
+const pipe = /^\\\\\.\\pipe\\(?:dsh-(?:ambient|memory-log-persist)-|wechat-agent-ack-|owner-chat-test-|owner-(?:alias|private|dispatch|delivery)-|synthetic-image-(?:admission|intent)-|image-outbound-e2e-|summary-|response-write-|ambient-intent-|contextual-generation-test-|gflow-failure-test-|group-flow-test-|group-creation-(?:test|restart)-|group-edit-test-)[a-z0-9_-]+$/i
 const loopback = new Set(['localhost', '::1', '127.0.0.1'])
 const connect = net.Socket.prototype.connect
 net.Socket.prototype.connect = function (...args) {
@@ -79,11 +79,18 @@ function sourceTest(args) {
   delete installEnv.NODE_OPTIONS
   capture(env.ComSpec, ['/d', '/c', 'npm.cmd', 'ci', '--include=dev', '--ignore-scripts', '--no-audit', '--no-fund'],
     path.join(evidence, 'source-install.log'), { cwd: source, env: installEnv })
-  capture(env.ComSpec, ['/d', '/c', 'npm.cmd', 'test'], path.join(evidence, 'source-npm-test.log'), { cwd: source, env })
-  for (const suite of ['doubao-tts', 'doubao-tts-preview', 'natural-voice-reply']) {
-    capture(process.execPath, [path.join(source, 'dist', suite + '.test.js')],
-      path.join(evidence, 'source-' + suite + '.log'), { cwd: source, env })
+  const pkg = json(path.join(source, 'package.json'))
+  const testScript = String(pkg?.scripts?.test ?? '')
+  for (const requiredSuite of [
+    'dist/google-flow-image-generation.test.js',
+    'dist/memory-quality-eval-v1.test.js',
+    'dist/doubao-tts.test.js',
+    'dist/doubao-tts-preview.test.js',
+    'dist/natural-voice-reply.test.js',
+  ]) {
+    assert(testScript.includes(requiredSuite), 'package.json scripts.test missing required suite: ' + requiredSuite)
   }
+  capture(env.ComSpec, ['/d', '/c', 'npm.cmd', 'test'], path.join(evidence, 'source-npm-test.log'), { cwd: source, env })
   checkSource(repo, source, agentSha, true)
   const receipt = { result: 'PASS', source, agentSha, node: process.version, buildFingerprint: buildFingerprint(source) }
   save(path.join(evidence, 'source-test.json'), receipt)
