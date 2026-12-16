@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 export const entry = 'dist/production-agent-receiver.js'
 const scripts = ['Start-Yeye.ps1', 'Start-YeyeAgent.ps1', 'Start-ReleaseAgent.ps1', 'Start-ReleaseRuntime.ps1']
+const templateDir = fileURLToPath(new URL('./templates', import.meta.url))
+const forbiddenPowerShell = /[\\/]\.cache[\\/]codex-runtimes[\\/]/iu
 const shaPattern = /^[0-9a-f]{40}$/u
 const hashPattern = /^[0-9A-F]{64}$/u
 const checksumName = 'payload.sha256'
@@ -161,7 +163,18 @@ function runtimeIdentity(root, manifest) {
   }
   return descriptor.CreatedFromCommit
 }
-function checkPair(root, data, expectedAgent, expectedRuntime) {
+function hasUtf8Bom(file) {
+  const bytes = fs.readFileSync(file)
+  return bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+}
+export function resolveStablePowerShell(requested) {
+  const candidate = requested ?? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  assert(path.isAbsolute(candidate), 'PowerShell path must be absolute: ' + candidate)
+  assert(!forbiddenPowerShell.test(candidate), 'PowerShell must not reference transient Codex cache: ' + candidate)
+  assert(fs.existsSync(candidate) && fs.statSync(candidate).isFile(), 'PowerShell executable not found: ' + candidate)
+  return candidate
+}
+function checkPair(root, data, expectedAgent, expectedRuntime, { allowLegacyPowerShell = false } = {}) {
   assert.equal(data.SchemaVersion, 1)
   assert.equal(data.PipeName, 'WeChat-Agent-Production')
   assert.equal(data.PairId, path.basename(root))
@@ -195,14 +208,19 @@ function checkPair(root, data, expectedAgent, expectedRuntime) {
     assert.equal(fs.statSync(file).size, item.Size, item.Name)
     assert.equal(sha256(file), item.Sha256, item.Name)
   }
-  for (const key of ['Node', 'PowerShell', 'AgentWorkingDirectory', 'AgentDotenv', 'BaseProfile', 'ImageOverrides']) {
+  for (const key of ['Node', 'AgentWorkingDirectory', 'AgentDotenv', 'BaseProfile', 'ImageOverrides']) {
     assert(path.isAbsolute(data[key]) && fs.existsSync(data[key]), 'Invalid machine configuration reference: ' + key)
+  }
+  assert(path.isAbsolute(data.PowerShell), 'Invalid machine configuration reference: PowerShell')
+  if (!allowLegacyPowerShell) {
+    assert(!forbiddenPowerShell.test(data.PowerShell), 'PowerShell must not reference transient Codex cache: ' + data.PowerShell)
+    assert(fs.existsSync(data.PowerShell), 'Invalid machine configuration reference: PowerShell')
   }
 }
 function approved(root) {
   const data = json(regular(root, 'release.json'))
   assert(data.ReleaseKind === 'FINAL_DISK_RELEASE' && !data.IsolatedCandidate, 'Expected an approved formal pair: ' + root)
-  checkPair(root, data)
+  checkPair(root, data, undefined, undefined, { allowLegacyPowerShell: true })
   return { data, hashes: payload(root) }
 }
 const runtimeRows = hashes => [...hashes].filter(([rel]) => rel.startsWith('runtime/')).sort(([a], [b]) => order(a, b))
@@ -228,7 +246,11 @@ export function verifyRelease(root, runtimeSource, previous, expectedAgent, expe
   assert.equal(rollback.PairId, rollbackSource.data.PairId)
   assert.equal(rollback.AgentMainSha, rollbackSource.data.AgentMainSha)
   assert.equal(rollback.RuntimeMainSha, rollbackSource.data.RuntimeMainSha)
-  for (const script of scripts) assert.equal(hashes.get(script), rollbackSource.hashes.get(script), script)
+  for (const script of scripts) {
+    const templateFile = regular(templateDir, script)
+    assert(hasUtf8Bom(templateFile), 'Launcher template missing UTF-8 BOM: ' + script)
+    assert.equal(hashes.get(script), sha256(templateFile), script)
+  }
   return {
     pairId: data.PairId, agentSha: data.AgentMainSha, runtimeSha: data.RuntimeMainSha, previous, runtimeSource,
     releaseDir: root, releaseManifestSha256: sha256(path.join(root, 'release.json')),
@@ -322,7 +344,11 @@ function build(args) {
   for (const [index, item] of rows.entries()) copy(regular(source, item.path.slice(6)), item.path, hashLines[index].slice(0, 64))
   copy(regular(source, 'LICENSE'), 'agent/LICENSE')
   for (const [rel, hash] of runtimeRows(runtime.hashes)) copy(regular(runtimeSource, rel), rel, hash)
-  for (const script of scripts) copy(regular(previous, script), script, prior.hashes.get(script))
+  for (const script of scripts) {
+    const templateFile = regular(templateDir, script)
+    assert(hasUtf8Bom(templateFile), 'Launcher template missing UTF-8 BOM: ' + script)
+    copy(templateFile, script, sha256(templateFile))
+  }
   const agent = path.join(target, 'agent')
   const agentManifest = path.join(target, 'agent-artifacts.json')
   save(agentManifest, {
@@ -347,7 +373,7 @@ function build(args) {
     RuntimeManifestFile: runtime.data.RuntimeManifestFile, RuntimeManifestSha256: runtime.data.RuntimeManifestSha256,
     RuntimeFreezeFile: runtime.data.RuntimeFreezeFile, RuntimeFreezeSha256: runtime.data.RuntimeFreezeSha256,
     AgentRoot: agent, AgentEntry: path.join(agent, entry), RuntimeRoot: path.join(target, 'runtime'),
-    Node: config.Node, PowerShell: config.PowerShell, AgentWorkingDirectory: config.AgentWorkingDirectory,
+    Node: config.Node, PowerShell: resolveStablePowerShell(args.powershell), AgentWorkingDirectory: config.AgentWorkingDirectory,
     AgentDotenv: config.AgentDotenv, BaseProfile: config.BaseProfile, ImageOverrides: config.ImageOverrides,
     PipeName: config.PipeName, Scope: config.Scope, StartupEntrypoint: 'Start-Yeye.ps1',
     AgentDpapiEntrypoint: 'Start-YeyeAgent.ps1', ArtifactChecksumFile: checksumName,
@@ -365,7 +391,7 @@ function build(args) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const [mode, ...args] = process.argv.slice(2)
-  if (mode === 'build') build(options(args, ['repo', 'source', 'agent-sha', 'runtime-sha', 'runtime-source', 'previous-release', 'pair-id', 'dest', 'evidence'], ['isolated']))
+  if (mode === 'build') build(options(args, ['repo', 'source', 'agent-sha', 'runtime-sha', 'runtime-source', 'previous-release', 'pair-id', 'dest', 'evidence', 'powershell'], ['isolated']))
   else if (mode === 'verify') verify(options(args, ['release', 'runtime-source', 'previous-release', 'expected-agent-sha', 'expected-runtime-sha', 'evidence']))
   else throw new Error('Expected build or verify')
 }

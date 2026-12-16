@@ -223,7 +223,7 @@ async function smoke(args) {
 function checkOnly(data, script, components, expectedPair, evidence, label) {
   for (const [args, marker] of components) {
     const log = path.join(evidence, label + '-' + marker.toLowerCase() + '.log')
-    capture(data.PowerShell, ['-NoProfile', '-NonInteractive', '-File', script, ...args, '-CheckOnly'], log, {})
+    capture(data.PowerShell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, ...args, '-CheckOnly'], log, {})
     const lines = fs.readFileSync(log, 'utf8').split(/\r?\n/u)
     assert(lines.includes(marker + '=PASS PAIR=' + expectedPair), 'CheckOnly result missing: ' + label + ' / ' + marker)
   }

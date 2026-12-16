@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ReleaseDir,
     [Parameter(Mandatory)][string]$PreviousReleaseDir,
@@ -19,7 +19,7 @@ function Get-RegularDirectory([string]$Name) {
 $release = Get-RegularDirectory $ReleaseDir
 $previous = Get-RegularDirectory $PreviousReleaseDir
 $evidence = Get-RegularDirectory $EvidenceDir
-$manifest = Get-Content -Raw -LiteralPath (Join-Path $release 'release.json') | ConvertFrom-Json
+$manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $release 'release.json') | ConvertFrom-Json
 if ($manifest.PairId -cne (Split-Path -Leaf $release) -or $manifest.PairId -notmatch '^[a-z0-9][a-z0-9-]{10,95}$') {
     throw 'RELEASE_PAIR_ID_INVALID'
 }
@@ -67,7 +67,7 @@ function Read-Link([string]$file) {
 function Same-Fields($a, $b) { ($a | ConvertTo-Json -Compress) -ceq ($b | ConvertTo-Json -Compress) }
 function Get-Hash([string]$file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash }
 function Confirm-CheckOnly([string]$file) {
-    $lines = @(& $manifest.PowerShell -NoProfile -NonInteractive -File $file -CheckOnly)
+    $lines = @(& $manifest.PowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file -CheckOnly)
     if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains ('AGENT_CHECK_ONLY=PASS PAIR=' + $manifest.PairId)) {
         throw 'DPAPI_WRAPPER_CHECKONLY_FAILED'
     }
@@ -83,7 +83,7 @@ if ($beforeAgent.Working -ine $previous -or $beforeHook.Working -ine $previous -
     throw 'CURRENT_ENTRIES_NOT_BOUND_TO_PREVIOUS_PAIR'
 }
 
-$raw = [IO.File]::ReadAllText($wrapper)
+$raw = [IO.File]::ReadAllText($wrapper, [Text.UTF8Encoding]::new($false, $true))
 $entryLine = '(?m)^(?<prefix>[ \t]*\$releaseEntry\s*=\s*Join-Path[ \t]+)''' + [regex]::Escape($previous) +
     '''(?=[ \t]+''Start-Yeye\.ps1''[ \t]*\r?$)'
 $pattern = [regex]::new($entryLine)
@@ -94,9 +94,10 @@ $next = $pattern.Replace($raw, [Text.RegularExpressions.MatchEvaluator]{
     $hit.Groups['prefix'].Value + '''' + $release.Replace("'", "''") + ''''
 }, 1)
 $bytes = [IO.File]::ReadAllBytes($wrapper)
-$encoding = [Text.UTF8Encoding]::new(($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191), $true)
 if ($bytes.Length -ge 2 -and (($bytes[0] -eq 255 -and $bytes[1] -eq 254) -or
     ($bytes[0] -eq 254 -and $bytes[1] -eq 255))) { throw 'EXPECTED_UTF8_AGENT_WRAPPER' }
+# Always write UTF-8 with BOM so Windows PowerShell 5.1 and PowerShell 7 both decode Chinese text safely.
+$encoding = [Text.UTF8Encoding]::new($true, $true)
 $priorHashes = @($liveFiles | ForEach-Object { Get-Hash $_ })
 
 $backupRoot = Join-Path $startup 'backups'
@@ -113,29 +114,34 @@ for ($i = 0; $i -lt $liveFiles.Count; $i++) {
     if ((Get-Hash $liveFiles[$i]) -cne $priorHashes[$i]) { throw 'ENTRY_CHANGED_DURING_PRECHECK' }
 }
 $expectedAgent = Read-Link $agentFile
+$expectedAgent.Target = [string]$manifest.PowerShell
 $expectedAgent.Working = $release
 $expectedHook = Read-Link $hookFile
+$expectedHook.Target = [string]$manifest.PowerShell
 $expectedHook.Args = $expectedHook.Args.Replace('"' + $oldHookEntry + '"', '"' + $newHookEntry + '"')
 $expectedHook.Working = $release
 
 try {
     [IO.File]::Replace($staged, $wrapper, (Join-Path $backup 'Start-YeyeAgent.before-swap.ps1'))
     $link = $shell.CreateShortcut($agentFile)
+    $link.TargetPath = $expectedAgent.Target
     $link.WorkingDirectory = $expectedAgent.Working
     $link.Save()
     $link = $shell.CreateShortcut($hookFile)
+    $link.TargetPath = $expectedHook.Target
     $link.Arguments = $expectedHook.Args
     $link.WorkingDirectory = $expectedHook.Working
     $link.Save()
     $afterAgent = Read-Link $agentFile
     $afterHook = Read-Link $hookFile
     if (!(Same-Fields $afterAgent $expectedAgent) -or !(Same-Fields $afterHook $expectedHook) -or
-        [IO.File]::ReadAllText($wrapper) -cne $next) { throw 'DESKTOP_ENTRY_READBACK_FAILED' }
+        [IO.File]::ReadAllText($wrapper, [Text.UTF8Encoding]::new($true, $true)) -cne $next) { throw 'DESKTOP_ENTRY_READBACK_FAILED' }
     Confirm-CheckOnly $wrapper
     Confirm-Acceptance
-    [ordered]@{ Result = 'PASS'; PairId = $manifest.PairId; Fixture = [bool]$FixtureRoot;
+    $readbackJson = ([ordered]@{ Result = 'PASS'; PairId = $manifest.PairId; Fixture = [bool]$FixtureRoot;
         BeforeAgent = $beforeAgent; BeforeHook = $beforeHook; AfterAgent = $afterAgent; AfterHook = $afterHook } |
-        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $backup 'desktop-readback.json') -Encoding utf8NoBOM
+        ConvertTo-Json -Depth 5) + "`n"
+    [IO.File]::WriteAllText((Join-Path $backup 'desktop-readback.json'), $readbackJson, [Text.UTF8Encoding]::new($false))
     'DESKTOP_ENTRY_READBACK=PASS'
 } catch {
     $failure = $_
