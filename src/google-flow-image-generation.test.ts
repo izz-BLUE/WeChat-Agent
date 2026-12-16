@@ -75,6 +75,9 @@ function testYeyeSelfReference(): void {
     '让椰椰坐在桌角', '在这张图里加一个你自己', '参考你画的那张图，再把你加进去',
     '画一下你穿女仆装的样子', '你能画一下你穿女仆装的样子吗😺', '我想看看椰椰穿西装的样子，画一张',
     '我想看看你穿女仆装是什么样', '你能不能穿着女仆装给我画一张', '给你换一套黑色西装',
+    '把图片中的机器人改成椰椰', '把图里的机器人改为椰椰', '把机器人替换成你自己',
+    '画一张你自己的图片', '画一张椰椰的图片', '画一张你自己的照片', '画一张你的自拍',
+    '生成一张你自己的图给我看看',
     YEYE_CODE_PROMPT, YEYE_CAT_PROMPT, YEYE_HUMAN_PROMPT,
   ]) assert.equal(refersToYeyeSelfInImagePrompt(prompt), true, prompt)
   for (const prompt of [
@@ -82,6 +85,9 @@ function testYeyeSelfReference(): void {
     '画一个椰椰风的团子', '你来画一只猫', '你能画一只猫吗', '画你喜欢的猫', '把你画的猫加入画面',
     '椰椰，帮我画一只猫', '画一只猫送给你', '把椰椰两个字加进去', '加上标题「椰椰和猫」',
     '不要把椰椰画进去', '画一只猫，不要画你',
+    '把你的图片改成红色', '参考椰椰的图片画一只猫', '画一张椰椰的猫',
+    '画一张椰椰画的图', '不要画一张你自己的图片', '把图里的字改成椰椰两个字',
+    '画一张你的图片的背景', '看看你刚发的图片',
   ]) assert.equal(refersToYeyeSelfInImagePrompt(prompt), false, prompt)
 
   // Production regression (2026-12-02): '画一下你穿女仆装的样子' reached Flow with the

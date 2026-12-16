@@ -53,8 +53,10 @@ export function requiresGroupImageContext(text: string): boolean {
 }
 
 const SELF_SUBJECT = /(?:椰椰|你)(?:自己|本人)?(?:的(?:形象|样子|头像|肖像|拟人版))?/gu
-const SUBJECT_POSITION = /(?:画(?:一?[下张幅个]|上|出|成)?|绘制|生成|设计|做[出个]?|(?:想|要|来)?看看?|(?:给我)?来(?=\s*一[张幅])|加[上入进个]?|添加|放[上入进]?|让|把|换成|变成|带上|和|与|跟|以及|还有|有|、)\s*(?:(?:一个|一只|一位|一名|一张|一幅|个)\s*)?$/u
-const NON_SUBJECT_PREFIX = /(?:参考|参照|借鉴|模仿|仿照|类似|像|不要|别|不必|不用|避免|没有|排除|去掉|移除|删掉|去除|写|印|标注|署名)(?:\s*(?:画|加|加入|出现|绘制|把|让|上|着|成|一个|一只|一位)){0,3}\s*$/u
+const SUBJECT_POSITION = /(?:画(?:一?[下张幅个]|上|出|成)?|绘制|生成|设计|做[出个]?|(?:想|要|来)?看看?|(?:给我)?来(?=\s*一[张幅])|加[上入进个]?|添加|放[上入进]?|让|把|换成|改成|改为|替换成|替换为|变成|带上|和|与|跟|以及|还有|有|、)\s*(?:(?:一个|一只|一位|一名|一张|一幅|个)\s*)?$/u
+const CREATION_POSITION = /(?:画(?:一?[下张幅个]|出)?|绘制|生成|设计|做(?:出|一?[张幅个])?|(?:想|要|来)?看看?|(?:给我)?来)\s*(?:(?:一张|一幅|一个|个)\s*)?$/u
+const SELF_PICTURE_SUFFIX = /^的(?:图片|照片|画像|自拍|立绘|图|画)(?:$|[\s，。！？,.!?]|(?:给我)?(?:看|瞧)|吧|呀|呗|吗)/u
+const NON_SUBJECT_PREFIX = /(?:参考|参照|借鉴|模仿|仿照|类似|像|不要|别|不必|不用|避免|没有|排除|去掉|移除|删掉|去除|写|印|标注|署名)(?:\s*(?:画|加|加入|出现|绘制|把|让|上|着|成|一个|一只|一位|一张|一幅)){0,3}\s*$/u
 const NON_SUBJECT_SUFFIX = /^(?:[的们]|[这那](?:种|样)|风(?:格|味|的|$)|同款|汁|元素|感觉|(?:(?:[一二两三几]|\d+)\s*)?个?字|(?:这个)?(?:名字|昵称|文字|标志)|刚[才刚]?|上次|之前|帮|来[画做]|会|能|喜欢|推荐|亲[手自]|动手|(?:画|绘制|做|生成|发)的)/u
 const SUBJECT_PREDICATE = /^(?:[和与跟在正向坐站躺穿戴拿抱吃喝跑跳入进出]|一起|做成|变成|改成|拟人|也(?:加|放|坐|在|要|入)|(?:能不能|可不可以|能|可以)?(?:穿着|戴着))/u
 const NAME_VARIANT = /(?:宇航员|程序员|拟人(?:化)?|人形|度假的|版的?|装扮的?|风(?:格)?的|cosplay的?)$/iu
@@ -70,6 +72,7 @@ export function refersToYeyeSelfInImagePrompt(prompt: string): boolean {
       const after = clause.slice(match.index + match[0].length).trimStart()
       if (NON_SUBJECT_PREFIX.test(before)) return false
       if (!before.trim() && /^(?:能不能|可不可以|能|可以)?(?:穿着|戴着)/u.test(after)) return true
+      if (CREATION_POSITION.test(before) && SELF_PICTURE_SUFFIX.test(after)) return true
       if (NON_SUBJECT_SUFFIX.test(after)) return false
       return SUBJECT_POSITION.test(before) || (!before.trim() && SUBJECT_PREDICATE.test(after)) ||
         (/给$/u.test(before) && /^(?:戴|穿|加|换(?:上|一?[套身件顶条双副个])?)/u.test(after)) ||
