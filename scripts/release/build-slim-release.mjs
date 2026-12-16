@@ -172,7 +172,7 @@ export function resolveStablePowerShell(requested) {
   assert(path.isAbsolute(candidate), 'PowerShell path must be absolute: ' + candidate)
   assert(!forbiddenPowerShell.test(candidate), 'PowerShell must not reference transient Codex cache: ' + candidate)
   assert(fs.existsSync(candidate) && fs.statSync(candidate).isFile(), 'PowerShell executable not found: ' + candidate)
-  return candidate
+  return fs.realpathSync.native(candidate)
 }
 function checkPair(root, data, expectedAgent, expectedRuntime, { allowLegacyPowerShell = false } = {}) {
   assert.equal(data.SchemaVersion, 1)
