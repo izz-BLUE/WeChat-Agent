@@ -25,6 +25,8 @@ import {
 } from './persistent-runtime-log.js'
 import {
   identityToken,
+  messageIdToken,
+  NONE_TOKEN,
   setProcessSaltOverride,
   tokenCorrelationMode,
   TOKEN_SALT_ENV,
@@ -155,6 +157,35 @@ try {
     log1.shortIdFor('1234567890', 6) === identityToken('1234567890').slice(0, 6) &&
       log1.shortIdFor('1234567890', 6) === 'B63A86',
     `got ${log1.shortIdFor('1234567890', 6)}`,
+  )
+  // Frozen cross-language vectors for the unified 16-hex domain-separated
+  // messageIdToken contract (domain="wechat-agent:message-id-token:v1", NUL
+  // separator, UTF-8 bytes, HMAC-SHA256, 16 uppercase hex chars). Mirrors
+  // WeixinHook.Bridge.TestHost/PersistentRuntimeLogTests.cs bit-for-bit.
+  assert(
+    'cross-language: domain-separated messageIdToken matches C# for numeric string',
+    messageIdToken('1234567890') === 'AC9A1A2C4BC7C45D' &&
+      messageIdToken(1234567890) === 'AC9A1A2C4BC7C45D' &&
+      messageIdToken('  1234567890  ') === 'AC9A1A2C4BC7C45D' &&
+      log1.messageIdTokenFor('1234567890') === 'AC9A1A2C4BC7C45D',
+    `got ${messageIdToken('1234567890')}`,
+  )
+  assert(
+    'cross-language: messageIdToken matches C# for 64-bit numeric bounds and UTF-8',
+    messageIdToken('9007199254740991') === '7FE2974A676A42FF' &&
+      messageIdToken(9007199254740991) === '7FE2974A676A42FF' &&
+      messageIdToken('18446744073709551615') === 'C8C855FBDCC2873D' &&
+      messageIdToken('msg-utf8-椰椰-42') === 'D280DDB0610886D3',
+    `got ${messageIdToken('9007199254740991')}/${messageIdToken('18446744073709551615')}/${messageIdToken('msg-utf8-椰椰-42')}`,
+  )
+  assert(
+    'cross-language: messageIdToken maps empty/blank/null to NONE and separates domain from identityToken',
+    messageIdToken('') === NONE_TOKEN &&
+      messageIdToken('   ') === NONE_TOKEN &&
+      messageIdToken(null) === NONE_TOKEN &&
+      messageIdToken(undefined) === NONE_TOKEN &&
+      messageIdToken('1234567890') !== identityToken('1234567890'),
+    `got ${messageIdToken('')}/${messageIdToken('1234567890')}`,
   )
   assert('mode reports SHARED while the override is pinned', tokenCorrelationMode(process.env) === 'SHARED')
   setProcessSaltOverride(null)

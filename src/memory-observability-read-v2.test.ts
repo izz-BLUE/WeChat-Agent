@@ -615,11 +615,20 @@ try {
         'the final-answer line lost the internal correlation id')
       assert.equal(finalAnswer.includes(OWNER_CHAT_UI_UUID), false, 'the final-answer line carried the raw id')
 
-      // (4) The business message association is untouched: the same UI id still
-      // produces the short message token the reply path always produced.
+      // (4) The business message association uses the unified 16-hex
+      // domain-separated messageIdToken contract across all ChatService events.
       for (const line of events) {
-        assert.equal(fieldOf(line, 'msgIdToken'), identityToken(OWNER_CHAT_UI_UUID).slice(0, 6),
-          'the raw UI id must still drive the business message token')
+        assert.equal(fieldOf(line, 'msgIdToken'), messageIdToken(OWNER_CHAT_UI_UUID),
+          'the raw UI id must drive the unified 16-hex messageIdToken')
+      }
+      for (const boundaryEvent of ['MEMORY_TRUTHFULNESS_BOUNDARY', 'ASSISTANT_IDENTITY_BOUNDARY', 'ANSWER_GUARD', 'CHAT_RENDERER'] as const) {
+        const matched = ofEvent(lines, boundaryEvent)
+        assert.ok(matched.length > 0, `expected ${boundaryEvent} for owner chat turn`)
+        for (const line of matched) {
+          assert.equal(fieldOf(line, 'requestId'), correlationId, `${boundaryEvent} missing requestId`)
+          assert.equal(fieldOf(line, 'msgIdToken'), messageIdToken(OWNER_CHAT_UI_UUID),
+            `${boundaryEvent} must use the unified 16-hex messageIdToken`)
+        }
       }
       console.log('OWNER_CHAT_UUID_PRIVACY=PASS')
     } finally {
@@ -837,12 +846,28 @@ try {
       assert.ok(finalAnswer.length > 0, 'no AGENT_FINAL_ANSWER line')
       assert.equal(stdoutField(finalAnswer, 'requestId'), requestId)
 
+      // Every ChatService boundary event joins the same requestId and unified 16-hex msgIdToken.
+      const expectedMsgToken = messageIdToken(RAW_MESSAGE_ID)
+      for (const boundaryEvent of [
+        'HUMAN_STYLE', 'MEMORY_TRUTHFULNESS_BOUNDARY', 'ASSISTANT_IDENTITY_BOUNDARY', 'ANSWER_GUARD',
+        'GROUP_CONVERSATIONAL_RESTRAINT', 'GROUP_REPLY_LENGTH', 'CHAT_RENDERER',
+        'GROUP_REQUESTER_ADDRESSING', 'GROUP_SOCIAL_OUTPUT_BOUNDARY',
+      ] as const) {
+        const matched = ofEvent(lines, boundaryEvent)
+        assert.ok(matched.length > 0, `${boundaryEvent} was never emitted for this request`)
+        for (const line of matched) {
+          assert.equal(fieldOf(line, 'requestId'), requestId, `${boundaryEvent} carries a different requestId`)
+          assert.equal(fieldOf(line, 'msgIdToken'), expectedMsgToken, `${boundaryEvent} msgIdToken diverged from unified messageIdToken`)
+        }
+      }
+
       // msgIdToken is preserved and is NOT a substitute for requestId.
       for (const line of [...ofEvent(lines, 'PROVIDER_CALL'), ...ofEvent(lines, 'PROVIDER_CACHE_USAGE')]) {
         const token = fieldOf(line, 'msgIdToken')
         assert.ok(token.length > 0, 'msgIdToken disappeared from a provider event')
+        assert.equal(token, expectedMsgToken, 'provider event msgIdToken diverged from unified 16-hex messageIdToken')
         assert.notEqual(token, requestId, 'msgIdToken must not be reused as requestId')
-        assert.ok(token.length < requestId.length, 'msgIdToken must stay the short HMAC token')
+        assert.ok(token.length < requestId.length, 'msgIdToken must stay shorter than requestId')
       }
       console.log('REQUEST_ID_CORRELATION=PASS')
     } finally {

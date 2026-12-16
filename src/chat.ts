@@ -53,7 +53,7 @@ import { applyGroupRequesterAddress, resolveGroupRequesterAddress } from './grou
 import { formatRequesterRuntimeFacts, type RequesterRuntimeContext } from './requester-runtime.js'
 import { preferredAddressNameFromMemory } from './requester-profile.js'
 import { normalizeStoredSelfAddressPreference } from './self-address-preference.js'
-import { identityToken, messageIdToken } from './identity-observer.js'
+import { messageIdToken } from './identity-observer.js'
 import { isRequestDeadlineExceeded, type RequestDeadline, withRequestDeadline } from './request-deadline.js'
 import { parseProviderCacheUsage, type ProviderPhase } from './provider-cache-usage.js'
 import {
@@ -843,12 +843,14 @@ function logOptionalStageBudgetSkip(
   deadline: RequestDeadline,
   requiredMs: number,
   msgIdToken: string,
+  requestId?: string,
 ): void {
   emitDiagnostic(
     (line: string) => console.log(line),
     persistentSink,
     'OPTIONAL_STAGE_BUDGET',
     {
+      ...(requestId === undefined ? {} : { requestId }),
       stage,
       remainingMs: deadline.remainingMs(),
       requiredMs,
@@ -1712,7 +1714,7 @@ export class ChatService {
       if (currentRequestMedia.kind === 'IMAGE') this.assertImageAdmission(currentRequestMedia)
     }
     const startedAt = Date.now()
-    const msgIdToken = identityToken(messageId).slice(0, 6)
+    const msgIdToken = messageIdToken(messageId)
     // Every provider call and every prompt build for this turn carries the same
     // correlation id; a phase may repeat the id, never invent a new one.
     const correlation = requestId === undefined ? {} : { requestId }
@@ -1744,6 +1746,7 @@ export class ChatService {
       persistentSink,
       'HUMAN_STYLE',
       {
+        ...correlation,
         sampleCount: groupStyle.sampleCount,
         messageLength: groupStyle.messageLength,
         lineBreakDensity: groupStyle.lineBreakDensity,
@@ -1751,6 +1754,7 @@ export class ChatService {
         punctuationDensity: groupStyle.punctuationDensity,
         latinMix: groupStyle.latinMix,
         strategySource: 'FINAL_LLM',
+        msgIdToken,
       },
     )
     persistentSink?.writeStructured(
@@ -1800,7 +1804,7 @@ export class ChatService {
         (line: string) => console.log(line),
         persistentSink,
         'PROVIDER_CONTROL_BOUNDARY',
-        { stage: 'FINAL', result: 'BLOCKED', kinds: firstKinds },
+        { ...correlation, stage: 'FINAL', result: 'BLOCKED', kinds: firstKinds, msgIdToken },
       )
 
       if (deadline !== undefined && deadline.remainingMs() < MIN_FINAL_ANSWER_BUDGET_MS) {
@@ -1810,6 +1814,7 @@ export class ChatService {
           deadline,
           MIN_FINAL_ANSWER_BUDGET_MS,
           msgIdToken,
+          requestId,
         )
         throw new Error('Provider control markup was blocked')
       }
@@ -1831,7 +1836,7 @@ export class ChatService {
           (line: string) => console.log(line),
           persistentSink,
           'PROVIDER_CONTROL_BOUNDARY',
-          { stage: 'FINAL', result: 'REGENERATED', kinds: firstKinds },
+          { ...correlation, stage: 'FINAL', result: 'REGENERATED', kinds: firstKinds, msgIdToken },
         )
       } catch (repairError) {
         if (isRequestDeadlineExceeded(repairError)) {
@@ -1844,7 +1849,7 @@ export class ChatService {
           (line: string) => console.log(line),
           persistentSink,
           'PROVIDER_CONTROL_BOUNDARY',
-          { stage: 'FINAL', result: 'FAILED_CLOSED', kinds: secondKinds },
+          { ...correlation, stage: 'FINAL', result: 'FAILED_CLOSED', kinds: secondKinds, msgIdToken },
         )
         if (repairError instanceof ProviderControlMarkupError) {
           throw new Error('Provider control markup was blocked')
@@ -1880,7 +1885,7 @@ export class ChatService {
               (line: string) => console.log(line),
               persistentSink,
               'ADAPTIVE_SEARCH_RECOVERY',
-              { candidate: true, decision: 'SEARCH', result: 'FAILED', reason: 'FINAL_REGENERATION', msgIdToken },
+              { ...correlation, candidate: true, decision: 'SEARCH', result: 'FAILED', reason: 'FINAL_REGENERATION', msgIdToken },
             )
           }
         }
@@ -1892,7 +1897,7 @@ export class ChatService {
           (line: string) => console.log(line),
           persistentSink,
           'ADAPTIVE_SEARCH_RECOVERY',
-          { candidate: true, decision: 'SEARCH', result: 'FAILED', reason: 'RECOVERY_EXCEPTION', msgIdToken },
+          { ...correlation, candidate: true, decision: 'SEARCH', result: 'FAILED', reason: 'RECOVERY_EXCEPTION', msgIdToken },
         )
       }
     }
@@ -1947,6 +1952,7 @@ export class ChatService {
           deadline,
           MIN_FINAL_ANSWER_BUDGET_MS,
           msgIdToken,
+          requestId,
         )
       } else {
         try {
@@ -1970,11 +1976,13 @@ export class ChatService {
           }
           // A re-generation that fails or returns nothing keeps the draft blocked.
           console.log(formatDiagnosticLine('AGENT_ANSWER_GUARD', {
+            ...correlation,
             outcome: 'BLOCKED',
             result: 'REGENERATION_FAILED',
             msgIdToken,
           }))
           persistentSink?.writeStructured('ANSWER_GUARD', {
+            ...correlation,
             result: 'BLOCKED',
             phase: 'regeneration',
             errorCode: 'REGENERATION_FAILED',
@@ -1996,6 +2004,7 @@ export class ChatService {
       persistentSink,
       'MEMORY_TRUTHFULNESS_BOUNDARY',
       {
+        ...correlation,
         mutationThisTurn: guardFacts.memoryMutationThisTurn ?? 'UNKNOWN',
         claimDetected: initialMemoryTruthfulnessDetection || finalMemoryTruthfulnessDetection,
         result: memoryTruthfulnessResult,
@@ -2017,6 +2026,7 @@ export class ChatService {
       persistentSink,
       'ASSISTANT_IDENTITY_BOUNDARY',
       {
+        ...correlation,
         identityMutation: assistantRuntime.botIdentityMutationThisTurn,
         relationshipFactsProvided: assistantRuntime.assistantRelationshipFactsProvided,
         result: assistantIdentityBoundaryResult,
@@ -2027,6 +2037,7 @@ export class ChatService {
 
     const guardLatencyMs = Date.now() - startedAt
     const guardDiagnostic = {
+      ...correlation,
       outcome: guard.outcome,
       detections: formatGuardDetections(guard.detections),
       regenerable: guard.regenerable,
@@ -2038,6 +2049,7 @@ export class ChatService {
     // structured event on ANSWER_GUARD.
     console.log(formatDiagnosticLine('AGENT_ANSWER_GUARD', guardDiagnostic))
     persistentSink?.writeStructured('ANSWER_GUARD', {
+      ...correlation,
       result: guard.outcome,
       phase: 'guard',
       latencyMs: guardLatencyMs,
@@ -2079,6 +2091,7 @@ export class ChatService {
         persistentSink,
         'GROUP_SOCIAL_OUTPUT_BOUNDARY',
         {
+          ...correlation,
           stage,
           responseDepth: social.responseDepth,
           beforeChars: social.beforeChars,
@@ -2095,6 +2108,7 @@ export class ChatService {
     const groupRestraintDiagnostic = groupRestraint === undefined
       ? undefined
       : {
+          ...correlation,
           mode: groupRestraint.mode,
           profileResponseDepth: profileResponseDepth ?? 'NONE',
           effectiveResponseDepth: responseDepth,
@@ -2138,6 +2152,7 @@ export class ChatService {
         persistentSink,
         'GROUP_REPLY_LENGTH',
         {
+          ...correlation,
           responseDepth,
           groupReplyPressure: effectiveRequest.conversationType === 'GROUP' ? groupReplyPressure ?? 'MEDIUM' : 'NONE',
           beforeChars: bound.beforeChars,
@@ -2154,6 +2169,7 @@ export class ChatService {
           persistentSink,
           'GROUP_BULK_OUTPUT_BOUNDARY',
           {
+            ...correlation,
             kind: bound.bulkOutput.kind,
             detected: bound.bulkOutput.detected,
             beforeChars: bound.bulkOutput.beforeChars,
@@ -2203,6 +2219,7 @@ export class ChatService {
         persistentSink,
         'GROUP_REQUESTER_ADDRESSING',
         {
+          ...correlation,
           applicable: requiredDisplayName !== null,
           displayNamePresent: sanitizePublicDisplayName(effectiveRequest.requesterRuntime?.publicDisplayName) !== null,
           alreadyAddressed: addressed.alreadyAddressed,
@@ -2262,6 +2279,7 @@ export class ChatService {
       persistentSink,
       'CHAT_RENDERER',
       {
+        ...correlation,
         changed: rendered !== guard.text,
         beforeChars: guard.text.length,
         afterChars: rendered.length,
@@ -2284,7 +2302,7 @@ export class ChatService {
         (line: string) => console.log(line),
         persistentSink,
         'WEB_SEARCH_SOURCE_USAGE',
-        { ...usage, msgIdToken },
+        { ...correlation, ...usage, msgIdToken },
       )
     }
 
@@ -2298,6 +2316,7 @@ export class ChatService {
         persistentSink,
         'WEB_SEARCH_GROUNDING_GATE',
         {
+          ...correlation,
           phase,
           validReferencedSourceCount: usage.validReferencedSourceCount,
           availableSourceCount: usage.availableSourceCount,
@@ -2340,6 +2359,7 @@ export class ChatService {
             persistentSink,
             'WEB_SEARCH_GROUNDING_REPAIR',
             {
+              ...correlation,
               attempt: 0,
               result: 'SKIPPED',
               reason: 'REQUEST_DEADLINE_BUDGET',
@@ -2419,6 +2439,7 @@ export class ChatService {
           persistentSink,
           'WEB_SEARCH_GROUNDING_REPAIR',
           {
+            ...correlation,
             attempt: 1,
             result: repairPassed ? 'PASS' : 'FAIL',
             groupReplyPressure: groupReplyPressure ?? 'NONE',
@@ -2499,6 +2520,7 @@ export class ChatService {
       }
       const elapsedMs = Date.now() - startedAt
       console.log(formatDiagnosticLine('AGENT_STRUCTURED_ANSWER', {
+        ...(requestId === undefined ? {} : { requestId }),
         contentPresent: finalAnswer.contentPresent,
         reasoningFields: finalAnswer.reasoningFields.join('|') || 'NONE',
         removedThinkingBlocks: finalAnswer.removedBlocks,
@@ -2566,7 +2588,7 @@ export class ChatService {
       { type: 'image_url', image_url: { url: `data:${currentRequestMedia.mime};base64,${Buffer.from(currentRequestMedia.bytes.buffer, currentRequestMedia.bytes.byteOffset, currentRequestMedia.bytes.byteLength).toString('base64')}` } },
     ]
     const startedAt = Date.now()
-    const msgIdToken = identityToken(messageId).slice(0, 6)
+    const msgIdToken = messageIdToken(messageId)
     deadline?.mark(phase)
     const execute = async (signal?: AbortSignal): Promise<ChatCompletionResponse> => {
       const response = await fetch(`${this.apiBase}/chat/completions`, {
