@@ -130,21 +130,31 @@ function parseFields(text) {
     return [line.slice(0, index), line.slice(index + 1)]
   }))
 }
-function runtimeIdentity(root, manifest) {
-  const runtime = path.join(root, 'runtime')
-  assert.equal(manifest.RuntimeRoot, runtime)
-  const manifestPath = regular(runtime, manifest.RuntimeManifestFile)
-  const freezePath = regular(runtime, manifest.RuntimeFreezeFile)
+function verifyRuntimeDir(runtime, {
+  manifestFile = 'manifest.txt',
+  freezeFile = 'freeze.txt',
+  expectedRuntimeSha,
+  expectedManifestSha256,
+  expectedFreezeSha256,
+  requireFrozenCandidateGates = false,
+  requireExactFileSet = false,
+} = {}) {
+  const manifestPath = regular(runtime, manifestFile)
+  const freezePath = regular(runtime, freezeFile)
   const text = fs.readFileSync(manifestPath, 'utf8')
-  const [header, ...artifacts] = text.trim().split(/\r?\n\r?\n|\r?\n\s*\r?\n/u)
-  const descriptor = parseFields(header)
+  const blocks = text.trim().split(/\r?\n\r?\n|\r?\n\s*\r?\n/u)
+  const header = parseFields(blocks[0])
+  const artifacts = blocks.slice(1).filter(block => /(?:^|\r?\n)ArtifactPath=/u.test(block))
+  const footer = Object.assign({}, ...blocks.slice(1).filter(block => !/(?:^|\r?\n)ArtifactPath=/u.test(block)).map(parseFields))
+  const descriptor = { ...header, ...footer }
   const freeze = parseFields(fs.readFileSync(freezePath, 'utf8'))
   const hash = sha256(manifestPath)
-  assert.equal(hash, manifest.RuntimeManifestSha256)
-  assert.equal(sha256(freezePath), manifest.RuntimeFreezeSha256)
+  const freezeHash = sha256(freezePath)
+  if (expectedManifestSha256) assert.equal(hash, expectedManifestSha256)
+  if (expectedFreezeSha256) assert.equal(freezeHash, expectedFreezeSha256)
   assert.equal(descriptor.CandidateType, 'ACCEPTANCE_CANDIDATE')
   assert(shaPattern.test(descriptor.CreatedFromCommit))
-  assert.equal(descriptor.CreatedFromCommit, manifest.RuntimeMainSha)
+  if (expectedRuntimeSha) assert.equal(descriptor.CreatedFromCommit, expectedRuntimeSha)
   assert.equal(freeze.CreatedFromCommit, descriptor.CreatedFromCommit)
   assert.equal(freeze.CandidateId, descriptor.CandidateId)
   assert.equal(freeze.ManifestSHA256 ?? freeze.ManifestSha256, hash)
@@ -152,7 +162,19 @@ function runtimeIdentity(root, manifest) {
   assert.equal(freeze.CandidateContentSHA256, descriptor.CandidateContentSHA256)
   assert(artifacts.length >= 16)
   assert.equal(artifacts.length, Number(descriptor.ArtifactCount))
+  if (requireFrozenCandidateGates) {
+    assert.equal(descriptor.WorkingTreeDirty, 'NO', 'Runtime candidate must come from a clean commit')
+    assert.equal(freeze.WorkingTreeDirty, 'NO', 'Runtime freeze must come from a clean commit')
+    assert.equal(freeze.NATIVE_LOADABILITY, 'PASS', 'Runtime candidate native loadability gate did not pass')
+    assert.equal(freeze.APPHOST_LOADABILITY, 'PASS', 'Runtime candidate apphost loadability gate did not pass')
+    assert.equal(freeze.WEBVIEW2_RUNTIME_GATE, 'PASS', 'Runtime candidate WebView2 runtime gate did not pass')
+  }
   const seen = new Set()
+  const contentRows = []
+  const fileHashes = new Map([
+    ['runtime/' + manifestFile, hash],
+    ['runtime/' + freezeFile, freezeHash],
+  ])
   for (const block of artifacts) {
     const item = parseFields(block)
     assert(!seen.has(item.ArtifactPath), 'Duplicate Runtime entry')
@@ -160,8 +182,36 @@ function runtimeIdentity(root, manifest) {
     const file = regular(runtime, item.ArtifactPath)
     assert.equal(fs.statSync(file).size, Number(item.Size), item.ArtifactPath)
     assert.equal(sha256(file), item.SHA256, item.ArtifactPath)
+    contentRows.push(`${item.ArtifactPath}|${item.Size}|${item.SHA256}`)
+    fileHashes.set('runtime/' + item.ArtifactPath, item.SHA256)
   }
-  return descriptor.CreatedFromCommit
+  const computedContentHash = createHash('sha256').update(contentRows.sort(order).join('\n')).digest('hex').toUpperCase()
+  assert.equal(computedContentHash, descriptor.CandidateContentSHA256, 'Runtime CandidateContentSHA256 mismatch')
+  if (requireExactFileSet) {
+    const expectedFiles = [...seen, manifestFile, freezeFile].sort(order)
+    assert.deepEqual(files(runtime), expectedFiles, 'Runtime candidate contains unaccounted files')
+  }
+  return {
+    runtimeSha: descriptor.CreatedFromCommit,
+    candidateId: descriptor.CandidateId,
+    manifestFile,
+    manifestSha256: hash,
+    freezeFile,
+    freezeSha256: freezeHash,
+    runtimeNativeOrigin: descriptor.RuntimeNativeOrigin ?? descriptor.CreatedFromCommit,
+    runtimeRows: [...fileHashes.entries()].sort(([a], [b]) => order(a, b)),
+  }
+}
+function runtimeIdentity(root, manifest) {
+  const runtime = path.join(root, 'runtime')
+  assert.equal(manifest.RuntimeRoot, runtime)
+  return verifyRuntimeDir(runtime, {
+    manifestFile: manifest.RuntimeManifestFile,
+    freezeFile: manifest.RuntimeFreezeFile,
+    expectedRuntimeSha: manifest.RuntimeMainSha,
+    expectedManifestSha256: manifest.RuntimeManifestSha256,
+    expectedFreezeSha256: manifest.RuntimeFreezeSha256,
+  }).runtimeSha
 }
 function hasUtf8Bom(file) {
   const bytes = fs.readFileSync(file)
@@ -224,6 +274,46 @@ function approved(root) {
   return { data, hashes: payload(root) }
 }
 const runtimeRows = hashes => [...hashes].filter(([rel]) => rel.startsWith('runtime/')).sort(([a], [b]) => order(a, b))
+function loadRuntimeSource(runtimeSource) {
+  if (fs.existsSync(path.join(runtimeSource, 'release.json'))) {
+    const src = approved(runtimeSource)
+    return {
+      kind: 'APPROVED_PAIR',
+      pairId: src.data.PairId,
+      runtimeSha: src.data.RuntimeMainSha,
+      protocol: src.data.Protocol,
+      runtimeNativeOrigin: src.data.RuntimeNativeOrigin,
+      manifestFile: src.data.RuntimeManifestFile,
+      manifestSha256: src.data.RuntimeManifestSha256,
+      freezeFile: src.data.RuntimeFreezeFile,
+      freezeSha256: src.data.RuntimeFreezeSha256,
+      runtimeRows: runtimeRows(src.hashes),
+      copyFrom: rel => regular(runtimeSource, rel),
+      approvedPair: src,
+    }
+  }
+  const cand = verifyRuntimeDir(runtimeSource, {
+    manifestFile: 'manifest.txt',
+    freezeFile: 'freeze.txt',
+    requireFrozenCandidateGates: true,
+    requireExactFileSet: true,
+  })
+  return {
+    kind: 'ACCEPTANCE_CANDIDATE',
+    pairId: null,
+    candidateId: cand.candidateId,
+    runtimeSha: cand.runtimeSha,
+    protocol: null,
+    runtimeNativeOrigin: cand.runtimeNativeOrigin,
+    manifestFile: cand.manifestFile,
+    manifestSha256: cand.manifestSha256,
+    freezeFile: cand.freezeFile,
+    freezeSha256: cand.freezeSha256,
+    runtimeRows: cand.runtimeRows,
+    copyFrom: rel => regular(runtimeSource, rel.slice('runtime/'.length)),
+    approvedPair: null,
+  }
+}
 
 export function verifyRelease(root, runtimeSource, previous, expectedAgent, expectedRuntime) {
   const data = json(regular(root, 'release.json'))
@@ -233,13 +323,13 @@ export function verifyRelease(root, runtimeSource, previous, expectedAgent, expe
   regular(root, 'agent/LICENSE')
   assert.equal(data.ArtifactChecksumFile, checksumName)
   const hashes = payload(root)
-  const source = approved(runtimeSource)
-  const rollbackSource = previous === runtimeSource ? source : approved(previous)
-  assert(data.PairId !== source.data.PairId && data.PairId !== rollbackSource.data.PairId, 'Reused release ID')
-  assert.equal(data.RuntimeMainSha, source.data.RuntimeMainSha)
-  assert.equal(data.Protocol, source.data.Protocol)
+  const source = loadRuntimeSource(runtimeSource)
+  const rollbackSource = previous === runtimeSource && source.approvedPair ? source.approvedPair : approved(previous)
+  assert(data.PairId !== rollbackSource.data.PairId && (source.pairId === null || data.PairId !== source.pairId), 'Reused release ID')
+  assert.equal(data.RuntimeMainSha, source.runtimeSha)
+  if (source.protocol) assert.equal(data.Protocol, source.protocol)
   assert.equal(data.Protocol, rollbackSource.data.Protocol)
-  assert.deepEqual(runtimeRows(hashes), runtimeRows(source.hashes))
+  assert.deepEqual(runtimeRows(hashes), source.runtimeRows)
   const rollback = data.Rollback
   assert.equal(rollback.ReleaseManifest, path.join(previous, 'release.json'))
   assert.equal(rollback.ReleaseManifestSha256, sha256(rollback.ReleaseManifest))
@@ -308,10 +398,11 @@ function build(args) {
   assert.equal(tested.source, source)
   assert.equal(tested.buildFingerprint, buildFingerprint(source))
 
-  const runtime = approved(runtimeSource)
-  const prior = runtimeSource === previous ? runtime : approved(previous)
-  assert.equal(runtime.data.RuntimeMainSha, required(args, 'runtime-sha'), 'Requested Runtime differs from binary provenance')
-  assert.equal(runtime.data.Protocol, prior.data.Protocol)
+  const runtime = loadRuntimeSource(runtimeSource)
+  const prior = runtimeSource === previous && runtime.approvedPair ? runtime.approvedPair : approved(previous)
+  assert.equal(runtime.runtimeSha, required(args, 'runtime-sha'), 'Requested Runtime differs from binary provenance')
+  if (runtime.protocol) assert.equal(runtime.protocol, prior.data.Protocol)
+  const protocol = runtime.protocol ?? prior.data.Protocol
   const selection = path.join(evidence, 'selection')
   fs.mkdirSync(selection)
   execFileSync(process.execPath, ['--experimental-import-meta-resolve',
@@ -331,7 +422,7 @@ function build(args) {
     /^agent\/dist\/.*\.test(?:-fixture)?\.js$/u.test(item.path) ||
     /^agent\/node_modules\/(?:@wechaty\/|wechaty(?:[-/]|$))/u.test(item.path)), 'Unexpected legacy or test file')
   assert(rows.some(item => item.path === 'agent/' + entry))
-  assert(pairId !== prior.data.PairId && pairId !== runtime.data.PairId)
+  assert(pairId !== prior.data.PairId && (runtime.pairId === null || pairId !== runtime.pairId))
 
   // No files outside the exclusively created destination are ever replaced.
   fs.mkdirSync(target)
@@ -343,7 +434,7 @@ function build(args) {
   }
   for (const [index, item] of rows.entries()) copy(regular(source, item.path.slice(6)), item.path, hashLines[index].slice(0, 64))
   copy(regular(source, 'LICENSE'), 'agent/LICENSE')
-  for (const [rel, hash] of runtimeRows(runtime.hashes)) copy(regular(runtimeSource, rel), rel, hash)
+  for (const [rel, hash] of runtime.runtimeRows) copy(runtime.copyFrom(rel), rel, hash)
   for (const script of scripts) {
     const templateFile = regular(templateDir, script)
     assert(hasUtf8Bom(templateFile), 'Launcher template missing UTF-8 BOM: ' + script)
@@ -352,8 +443,8 @@ function build(args) {
   const agent = path.join(target, 'agent')
   const agentManifest = path.join(target, 'agent-artifacts.json')
   save(agentManifest, {
-    SchemaVersion: 1, PairId: pairId, Protocol: runtime.data.Protocol, Component: 'Agent',
-    Commit: commit, PairedCommit: runtime.data.RuntimeMainSha, Entry: entry,
+    SchemaVersion: 1, PairId: pairId, Protocol: protocol, Component: 'Agent',
+    Commit: commit, PairedCommit: runtime.runtimeSha, Entry: entry,
     PackageJsonSha256: sha256(path.join(agent, 'package.json')),
     PackageLockSha256: sha256(path.join(agent, 'package-lock.json')),
     Artifacts: files(path.join(agent, 'dist')).map(rel => {
@@ -364,14 +455,18 @@ function build(args) {
   })
   const config = prior.data
   save(path.join(target, 'release.json'), {
-    SchemaVersion: 1, PairId: pairId, ReleaseId: pairId, Protocol: runtime.data.Protocol,
+    SchemaVersion: 1, PairId: pairId, ReleaseId: pairId, Protocol: protocol,
     ReleaseKind: args.isolated ? 'ISOLATED_CANDIDATE' : 'FINAL_DISK_RELEASE',
     ...(args.isolated ? { IsolatedCandidate: true } : {}),
     AgentMainSha: commit, BuildSourceCommit: commit, AgentBaseSha: config.AgentMainSha,
-    RuntimeMainSha: runtime.data.RuntimeMainSha, AgentManifestSha256: sha256(agentManifest),
-    RuntimeComponentUnchanged: runtime.data.PairId, RuntimeNativeOrigin: runtime.data.RuntimeNativeOrigin,
-    RuntimeManifestFile: runtime.data.RuntimeManifestFile, RuntimeManifestSha256: runtime.data.RuntimeManifestSha256,
-    RuntimeFreezeFile: runtime.data.RuntimeFreezeFile, RuntimeFreezeSha256: runtime.data.RuntimeFreezeSha256,
+    RuntimeMainSha: runtime.runtimeSha, RuntimeBaseSha: config.RuntimeMainSha,
+    AgentManifestSha256: sha256(agentManifest),
+    ...(runtime.kind === 'APPROVED_PAIR'
+      ? { RuntimeComponentUnchanged: runtime.pairId }
+      : { RuntimeCandidateId: runtime.candidateId, PayloadOrigin: 'SLIM_AGENT_CLEAN_BUILD_WITH_FROZEN_RUNTIME_CANDIDATE' }),
+    RuntimeNativeOrigin: runtime.runtimeNativeOrigin,
+    RuntimeManifestFile: runtime.manifestFile, RuntimeManifestSha256: runtime.manifestSha256,
+    RuntimeFreezeFile: runtime.freezeFile, RuntimeFreezeSha256: runtime.freezeSha256,
     AgentRoot: agent, AgentEntry: path.join(agent, entry), RuntimeRoot: path.join(target, 'runtime'),
     Node: config.Node, PowerShell: resolveStablePowerShell(args.powershell), AgentWorkingDirectory: config.AgentWorkingDirectory,
     AgentDotenv: config.AgentDotenv, BaseProfile: config.BaseProfile, ImageOverrides: config.ImageOverrides,
@@ -382,11 +477,11 @@ function build(args) {
       ReleaseManifest: path.join(previous, 'release.json'), ReleaseManifestSha256: prior.hashes.get('release.json') },
   })
   fs.writeFileSync(path.join(target, 'RELEASE-NOTES.md'),
-    '# ' + pairId + '\n\nAgent ' + commit + '\n\nRuntime ' + runtime.data.RuntimeMainSha +
+    '# ' + pairId + '\n\nAgent ' + commit + '\n\nRuntime ' + runtime.runtimeSha +
     '\n\nProduction entry: agent/' + entry + '\n\nPrevious pair: ' + config.PairId + '\n', { flag: 'wx' })
   fs.writeFileSync(path.join(target, checksumName), files(target).map(file =>
     sha256(regular(target, file)) + '  ' + file).join('\n') + '\n', { flag: 'wx' })
-  console.log(JSON.stringify(verifyRelease(target, runtimeSource, previous, commit, runtime.data.RuntimeMainSha)))
+  console.log(JSON.stringify(verifyRelease(target, runtimeSource, previous, commit, runtime.runtimeSha)))
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
