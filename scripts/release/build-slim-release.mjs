@@ -147,7 +147,7 @@ function runtimeIdentity(root, manifest) {
   assert.equal(descriptor.CreatedFromCommit, manifest.RuntimeMainSha)
   assert.equal(freeze.CreatedFromCommit, descriptor.CreatedFromCommit)
   assert.equal(freeze.CandidateId, descriptor.CandidateId)
-  assert.equal(freeze.ManifestSha256, hash)
+  assert.equal(freeze.ManifestSHA256 ?? freeze.ManifestSha256, hash)
   assert(hashPattern.test(descriptor.CandidateContentSHA256))
   assert.equal(freeze.CandidateContentSHA256, descriptor.CandidateContentSHA256)
   assert(artifacts.length >= 16)
