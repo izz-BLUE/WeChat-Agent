@@ -75,6 +75,15 @@ class SnapshotError(Exception):
         self.stage = stage
 
 
+def configure_stdio_utf8():
+    """Ensure redirected pipes on Windows always emit UTF-8 JSON lines regardless of ACP."""
+    for stream_name, error_mode in (("stdout", "strict"), ("stderr", "backslashreplace")):
+        stream = getattr(sys, stream_name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors=error_mode)
+
+
 def emit(payload):
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -500,6 +509,7 @@ def run_check(config_path, source_override=None, keys_override=None):
 
 
 def main():
+    configure_stdio_utf8()
     parser = argparse.ArgumentParser(description="生成并校验微信历史消息明文快照版本")
     parser.add_argument("--config", default=None, help="快照生成配置 JSON 路径")
     subparsers = parser.add_subparsers(dest="command")
