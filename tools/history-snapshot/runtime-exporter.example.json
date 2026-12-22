@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "command": "C://Program Files//Python311//python.exe",
+  "arguments": [
+    "C://path//to//WeChat-Agent//tools//history-snapshot//history_snapshot.py",
+    "--config", "C://path//to//WeChat-Agent//.local//history-snapshot//exporter.config.json"
+  ],
+  "timeoutSeconds": 180
+}

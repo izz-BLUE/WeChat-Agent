@@ -22,3 +22,13 @@ interaction-corpus/
 **/v1/*/*.jsonl
 __pycache__/
 *.pyc
+
+# 本地授权数据提供器：密钥获取工具、密钥材料、真实快照与聊天记录禁止进入 Git
+tools/WeChatDbProbe/extract_keys.py
+tools/WeChatDbProbe/scan_key.py
+**/keys.json
+**/*.dec.db
+**/*.enc.db
+**/current.json
+**/versions/
+**/snapshot-manifest.json
